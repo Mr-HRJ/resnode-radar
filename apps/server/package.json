@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/server.js",
     "./stats-store": "./src/visit-stats-store.js",
-    "./stats-client": "./src/stats-client.js"
+    "./stats-client": "./src/stats-client.js",
+    "./tg-bot": "./src/tg-bot.js"
   },
   "dependencies": {
     "@resnode-radar/contracts": "*"

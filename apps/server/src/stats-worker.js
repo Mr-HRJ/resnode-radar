@@ -78,6 +78,35 @@ parentPort?.on("message", (msg) => {
 
   try {
     const nowMs = Number.isFinite(msg.nowMs) ? msg.nowMs : Date.now();
+
+    if (msg.op === "click") {
+      const result = store.recordOutboundClick({
+        providerId: msg.providerId,
+        productId: msg.productId,
+        src: msg.src,
+        userAgent: msg.userAgent,
+        nowMs
+      });
+      parentPort?.postMessage({ id: msg.id, ok: true, result });
+      return;
+    }
+
+    if (msg.op === "clicks_summary") {
+      const result = store.getClickSummary(nowMs);
+      parentPort?.postMessage({ id: msg.id, ok: true, result });
+      return;
+    }
+
+    if (msg.op === "submit") {
+      const result = store.createSubmission({
+        payload: msg.payload,
+        ip: msg.ip,
+        nowMs
+      });
+      parentPort?.postMessage({ id: msg.id, ok: true, result });
+      return;
+    }
+
     const raw =
       msg.op === "record"
         ? store.recordVisit({ ip: msg.ip, userAgent: msg.userAgent, nowMs })

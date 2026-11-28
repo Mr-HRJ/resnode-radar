@@ -140,6 +140,24 @@ export class StatsWorkerClient {
     return this.#dispatch("record", { ip, userAgent, nowMs });
   }
 
+  recordOutboundClick({
+    providerId,
+    productId = "",
+    src = "web",
+    userAgent = "",
+    nowMs = Date.now()
+  } = {}) {
+    return this.#dispatch("click", { providerId, productId, src, userAgent, nowMs });
+  }
+
+  getClickSummary(nowMs = Date.now()) {
+    return this.#dispatch("clicks_summary", { nowMs });
+  }
+
+  createSubmission({ payload, ip, nowMs = Date.now() } = {}) {
+    return this.#dispatch("submit", { payload, ip, nowMs });
+  }
+
   async close() {
     this.closed = true;
     if (this.respawnTimer) {

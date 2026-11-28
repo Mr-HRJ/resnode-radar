@@ -41,7 +41,11 @@
     "serve:static": "node scripts/serve-static.mjs --port 4173",
     "service:install": "node scripts/macos-service.mjs install",
     "service:status": "node scripts/macos-service.mjs status",
-    "service:uninstall": "node scripts/macos-service.mjs uninstall"
+    "service:uninstall": "node scripts/macos-service.mjs uninstall",
+    "aff:scan": "node scripts/affiliate-helper.mjs --scan",
+    "aff:assist": "node scripts/affiliate-helper.mjs --assist",
+    "social:digest": "node scripts/generate-social-digest.mjs",
+    "seo:indexnow": "node scripts/indexnow-push.mjs"
   },
   "dependencies": {
     "impers": "0.1.3",

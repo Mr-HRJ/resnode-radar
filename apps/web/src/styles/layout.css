@@ -678,7 +678,8 @@
 }
 
 @media (max-width: 640px) {
-  .header-compare-btn {
+  .cmd-utils .header-compare-btn.el-button,
+  .cmd-utils .header-compare-btn {
     display: none;
   }
   .ws-tab-count {

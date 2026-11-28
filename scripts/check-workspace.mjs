@@ -8,6 +8,7 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const EXCLUDED_DIRS = new Set([
   ".git",
   ".agents",
+  ".local",
   "node_modules",
   "dist",
   "logs",

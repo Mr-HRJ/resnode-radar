@@ -10,6 +10,7 @@ Type=simple
 User=resnode-radar
 Group=resnode-radar
 WorkingDirectory=/opt/resnode-radar/current
+EnvironmentFile=-/etc/default/resnode-radar
 Environment=NODE_ENV=production
 Environment=MONITOR_GIT_PUSH=0
 ExecStart=/opt/resnode-radar/node/bin/node scripts/monitor-daemon.mjs --interval 20

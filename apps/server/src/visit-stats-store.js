@@ -7,6 +7,8 @@ export const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 export const BURST_WINDOW_MS = 500;
 export const RETENTION_DAYS = 2;
 export const MAX_BODY_BYTES = 1024;
+export const SUBMISSION_WINDOW_MS = 3_600_000;
+export const SUBMISSION_MAX_PER_WINDOW = 5;
 
 const BOT_UA_PATTERN =
   /(?:[a-z0-9_-]*(?:bot|spider|crawler)\b|\b(?:slurp|archiver|curl|wget|python-requests|python-urllib|aiohttp|httpx|go-http-client|java\/|okhttp|axios|node-fetch|undici|headlesschrome|phantomjs|playwright|puppeteer|selenium|lighthouse|pagespeed|uptimerobot|pingdom|statuscake|datadog|newrelic|globalping|censys|shodan|zgrab|masscan|nmap|facebookexternalhit|bingpreview)\b)/i;
@@ -66,6 +68,31 @@ export class VisitStatsStore {
         last_hit_ms INTEGER NOT NULL,
         PRIMARY KEY (day, visitor_hash)
       );
+      CREATE TABLE IF NOT EXISTS outbound_clicks (
+        day TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        product_id TEXT NOT NULL DEFAULT '',
+        src TEXT NOT NULL DEFAULT 'web',
+        clicks INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (day, provider_id, product_id, src)
+      );
+      CREATE TABLE IF NOT EXISTS submissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        website_url TEXT NOT NULL,
+        contact_channel TEXT NOT NULL,
+        contact_value TEXT NOT NULL,
+        panel_type TEXT NOT NULL DEFAULT '',
+        promo_info TEXT NOT NULL DEFAULT '',
+        message TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_submissions_ip_created
+        ON submissions (ip_hash, created_ms);
     `);
 
     this.stmtGetSalt = this.db.prepare("SELECT salt FROM daily_salts WHERE day = ?");
@@ -96,6 +123,48 @@ export class VisitStatsStore {
     this.stmtGetTotals = this.db.prepare(
       "SELECT COALESCE(SUM(pv), 0) AS totalPv, COALESCE(SUM(uv), 0) AS totalUv, MAX(updated_at) AS latestAt FROM daily_stats"
     );
+
+    this.stmtUpsertClick = this.db.prepare(`
+      INSERT INTO outbound_clicks (day, provider_id, product_id, src, clicks, updated_at)
+      VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(day, provider_id, product_id, src)
+      DO UPDATE SET clicks = clicks + 1, updated_at = excluded.updated_at
+    `);
+    this.stmtGetTodayClicks = this.db.prepare(
+      "SELECT COALESCE(SUM(clicks), 0) AS todayClicks FROM outbound_clicks WHERE day = ?"
+    );
+    this.stmtGetTotalClicks = this.db.prepare(
+      "SELECT COALESCE(SUM(clicks), 0) AS totalClicks FROM outbound_clicks"
+    );
+    this.stmtGetTopProviders = this.db.prepare(`
+      SELECT
+        provider_id AS providerId,
+        COALESCE(SUM(CASE WHEN day = ? THEN clicks ELSE 0 END), 0) AS todayClicks,
+        COALESCE(SUM(clicks), 0) AS totalClicks
+      FROM outbound_clicks
+      GROUP BY provider_id
+      ORDER BY totalClicks DESC, todayClicks DESC, provider_id ASC
+      LIMIT 20
+    `);
+
+    this.stmtCountRecentSubmissions = this.db.prepare(
+      "SELECT COUNT(*) AS cnt FROM submissions WHERE ip_hash = ? AND created_ms > ?"
+    );
+    this.stmtInsertSubmission = this.db.prepare(`
+      INSERT INTO submissions (
+        type,
+        provider_name,
+        website_url,
+        contact_channel,
+        contact_value,
+        panel_type,
+        promo_info,
+        message,
+        ip_hash,
+        created_ms,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
   }
 
   close() {
@@ -116,6 +185,18 @@ export class VisitStatsStore {
       }
       throw err;
     }
+  }
+
+  #ensureDailySalt(day, nowMs) {
+    let saltRow = this.stmtGetSalt.get(day);
+    if (!saltRow) {
+      const keepAfterDay = beijingDayKey(nowMs - RETENTION_DAYS * 86_400 * 1000);
+      this.stmtPruneVisitors.run(keepAfterDay);
+      this.stmtPruneSalts.run(keepAfterDay);
+      this.stmtInsertSalt.run(day, randomBytes(32).toString("hex"));
+      saltRow = this.stmtGetSalt.get(day);
+    }
+    return saltRow.salt;
   }
 
   getSnapshot(nowMs = Date.now()) {
@@ -145,16 +226,8 @@ export class VisitStatsStore {
     const cleanUa = String(userAgent ?? "").trim().slice(0, 240);
 
     const outcome = this.transaction(() => {
-      let saltRow = this.stmtGetSalt.get(day);
-      if (!saltRow) {
-        const keepAfterDay = beijingDayKey(nowMs - RETENTION_DAYS * 86_400 * 1000);
-        this.stmtPruneVisitors.run(keepAfterDay);
-        this.stmtPruneSalts.run(keepAfterDay);
-        this.stmtInsertSalt.run(day, randomBytes(32).toString("hex"));
-        saltRow = this.stmtGetSalt.get(day);
-      }
-
-      const visitorHash = createHmac("sha256", saltRow.salt)
+      const salt = this.#ensureDailySalt(day, nowMs);
+      const visitorHash = createHmac("sha256", salt)
         .update(`${cleanIp}|${cleanUa}`)
         .digest("hex");
       const existing = this.stmtGetVisitor.get(day, visitorHash);
@@ -176,5 +249,93 @@ export class VisitStatsStore {
     });
 
     return { ...this.getSnapshot(nowMs), ...outcome };
+  }
+
+  recordOutboundClick({
+    providerId,
+    productId = "",
+    src = "web",
+    userAgent = "",
+    nowMs = Date.now()
+  } = {}) {
+    const day = beijingDayKey(nowMs);
+    const cleanProviderId = String(providerId ?? "")
+      .trim()
+      .toLowerCase()
+      .slice(0, 64);
+    if (!cleanProviderId) {
+      return { recorded: false, reason: "invalid_provider", day, providerId: "" };
+    }
+    if (isBotUserAgent(userAgent)) {
+      return { recorded: false, reason: "bot", day, providerId: cleanProviderId };
+    }
+
+    const cleanProductId = String(productId ?? "").trim().slice(0, 120);
+    const cleanSrc =
+      String(src || "web")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "")
+        .slice(0, 24) || "web";
+    const isoNow = new Date(nowMs).toISOString();
+
+    this.stmtUpsertClick.run(day, cleanProviderId, cleanProductId, cleanSrc, isoNow);
+    return { recorded: true, day, providerId: cleanProviderId };
+  }
+
+  getClickSummary(nowMs = Date.now()) {
+    const day = beijingDayKey(nowMs);
+    const todayRow = this.stmtGetTodayClicks.get(day);
+    const totalRow = this.stmtGetTotalClicks.get();
+    const topRows = this.stmtGetTopProviders.all(day);
+    return {
+      day,
+      todayClicks: Number(todayRow?.todayClicks ?? 0),
+      totalClicks: Number(totalRow?.totalClicks ?? 0),
+      topProviders: topRows.map((row) => ({
+        providerId: String(row.providerId),
+        clicks: Number(row.totalClicks ?? 0),
+        todayClicks: Number(row.todayClicks ?? 0),
+        totalClicks: Number(row.totalClicks ?? 0)
+      }))
+    };
+  }
+
+  createSubmission({ payload, ip, nowMs = Date.now() } = {}) {
+    const day = beijingDayKey(nowMs);
+    const isoNow = new Date(nowMs).toISOString();
+    const cleanIp = normalizeClientIp(ip);
+    const cutoffMs = nowMs - SUBMISSION_WINDOW_MS;
+
+    return this.transaction(() => {
+      const salt = this.#ensureDailySalt(day, nowMs);
+      const ipHash = createHmac("sha256", salt).update(`submission|${cleanIp}`).digest("hex");
+
+      const recent = this.stmtCountRecentSubmissions.get(ipHash, cutoffMs);
+      if (Number(recent?.cnt ?? 0) >= SUBMISSION_MAX_PER_WINDOW) {
+        throw Object.assign(new Error("Submission rate limit exceeded"), {
+          code: "RATE_LIMITED"
+        });
+      }
+
+      const info = this.stmtInsertSubmission.run(
+        String(payload?.type ?? ""),
+        String(payload?.providerName ?? ""),
+        String(payload?.websiteUrl ?? ""),
+        String(payload?.contactChannel ?? ""),
+        String(payload?.contactValue ?? ""),
+        String(payload?.panelType ?? ""),
+        String(payload?.promoInfo ?? ""),
+        String(payload?.message ?? ""),
+        ipHash,
+        nowMs,
+        isoNow
+      );
+
+      return {
+        id: Number(info.lastInsertRowid),
+        createdAt: isoNow
+      };
+    });
   }
 }

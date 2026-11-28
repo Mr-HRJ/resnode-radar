@@ -14,7 +14,10 @@ import { fileURLToPath } from "node:url";
 import { createRadarApiHandler, StatsWorkerClient } from "@resnode-radar/server";
 import { validateMonitorPayload } from "./validate.js";
 import { reconcilePublishedState } from "./publisher/index.js";
+import { broadcastSnapshotEvents } from "./notify/telegram-broadcaster.js";
 import { publishSnapshot } from "../../../scripts/publish-snapshot.mjs";
+import { refreshLiveGeoFiles } from "../../../scripts/build-seo-pages.mjs";
+import { pushIndexNow } from "../../../scripts/indexnow-push.mjs";
 
 const projectRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -44,11 +47,18 @@ const STATIC_ALLOW_PREFIXES = [
   "assets",
   "reviews",
   "LICENSE",
+  "llms.txt",
+  "llms-full.txt",
+  "vps",
+  "topic",
+  "vs",
+  "en",
   "data/products.json",
   "data/fx.json",
   "data/daemon-status.json",
   "data/v2/latest.json",
   "data/snapshots",
+  "data/community",
   "sitemap.xml",
   "robots.txt"
 ];
@@ -146,9 +156,14 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
   const statsClient = new StatsWorkerClient({
     dbPath: options.statsDbPath ?? join(safeRoot, "data/visits.sqlite")
   });
-  const apiHandler = createRadarApiHandler(statsClient, {
-    latestJsonPath: join(safeRoot, "data/v2/latest.json")
-  });
+  const apiHandler =
+    options.apiHandler ??
+    createRadarApiHandler(statsClient, {
+      latestJsonPath: join(safeRoot, "data/v2/latest.json"),
+      rootDir: safeRoot,
+      dataDir: join(safeRoot, "data"),
+      ...options
+    });
 
   const server = createServer((req, res) => {
     let rawUrlPath = "/";
@@ -163,7 +178,11 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
     if (
       rawUrlPath === "/api/stats" ||
       rawUrlPath === "/api/v1/stats" ||
-      rawUrlPath === "/api/v1/pulse"
+      rawUrlPath === "/api/v1/pulse" ||
+      rawUrlPath === "/go" ||
+      rawUrlPath.startsWith("/go/") ||
+      rawUrlPath === "/api/v1/submissions" ||
+      rawUrlPath === "/api/v1/tg/webhook"
     ) {
       void apiHandler(req, res);
       return;
@@ -331,6 +350,7 @@ export async function startMonitorDaemon(
     logger = console,
     runScript = runNodeScript,
     reconcilePublished = reconcilePublishedState,
+    broadcastEvents = broadcastSnapshotEvents,
     reconcileRetryMs = 30_000
   } = {}
 ) {
@@ -469,6 +489,64 @@ export async function startMonitorDaemon(
       logger.log(
         `[daemon] Cycle #${state.runCount} succeeded in ${(durationMs / 1000).toFixed(1)}s (${payload.summary?.available ?? 0} available / ${payload.summary?.total ?? 0} total).`
       );
+
+      // 1) Self-maintaining live GEO refresh (/data/llms.txt & /data/llms-full.txt) + daily IndexNow ping
+      if (!stopped) {
+        try {
+          const siteUrlRaw = process.env.SITE_URL || process.env.SITE_ORIGIN || "https://vpsld.com/";
+          const normalizedSiteUrl = siteUrlRaw.endsWith("/") ? siteUrlRaw : `${siteUrlRaw}/`;
+          refreshLiveGeoFiles(join(cwd, "data"), {
+            siteUrl: normalizedSiteUrl,
+            productsPath: join(cwd, "data/products.json")
+          });
+
+          if (process.env.INDEXNOW_KEY) {
+            const stateDir = join(cwd, "data/state");
+            mkdirSync(stateDir, { recursive: true });
+            const indexNowStampPath = join(stateDir, "indexnow-last-day.txt");
+            const todayKey = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+            const lastDay = existsSync(indexNowStampPath)
+              ? readFileSync(indexNowStampPath, "utf8").trim()
+              : "";
+            if (lastDay !== todayKey) {
+              const distSitemap = join(cwd, "dist/sitemap.xml");
+              await pushIndexNow({
+                sitemapPath: existsSync(distSitemap) ? distSitemap : null,
+                key: process.env.INDEXNOW_KEY,
+                siteUrl: normalizedSiteUrl
+              });
+              writeFileSync(indexNowStampPath, `${todayKey}\n`, "utf8");
+              logger.log?.(`[daemon] Daily IndexNow ping succeeded for ${todayKey}.`);
+            }
+          }
+        } catch (geoErr) {
+          const msg = geoErr instanceof Error ? geoErr.message : String(geoErr);
+          logger.error?.(`[daemon] Live GEO / IndexNow maintenance failed (non-fatal): ${msg}`);
+        }
+      }
+
+      if (
+        !stopped &&
+        process.env.TG_BOT_TOKEN &&
+        (process.env.TG_CHANNEL_ID || process.env.TG_ADMIN_CHAT_ID)
+      ) {
+        try {
+          const broadcastPayload = JSON.parse(
+            readFileSync(join(cwd, "data/products.json"), "utf8")
+          );
+          await broadcastEvents(broadcastPayload, {
+            stateDir: join(cwd, "data/state"),
+            botToken: process.env.TG_BOT_TOKEN,
+            channelId: process.env.TG_CHANNEL_ID,
+            adminChatId: process.env.TG_ADMIN_CHAT_ID,
+            siteOrigin: process.env.SITE_ORIGIN || "https://vpsld.com",
+            logger
+          });
+        } catch (notifyErr) {
+          const msg = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
+          logger.error?.(`[daemon] Telegram broadcast failed (non-fatal): ${msg}`);
+        }
+      }
     } catch (error) {
       activeChild = null;
       if (stopped) return;

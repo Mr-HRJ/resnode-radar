@@ -1,7 +1,14 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { ElButton } from "element-plus";
 import { useWindowVirtualizer } from "@tanstack/vue-virtual";
-import { formatEventDelta, plain, safeUrl } from "@resnode-radar/contracts";
+import {
+  buildGoUrl,
+  formatEventDelta,
+  getAffiliateMeta,
+  plain,
+  safeUrl
+} from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import PlanCard from "./PlanCard.vue";
 import {
@@ -265,6 +272,29 @@ function getPriceMeta(plan) {
   };
 }
 
+const affCache = new Map();
+
+function getAffMeta(plan) {
+  const pid = plan?._providerId || plan?.providerId || "";
+  if (!pid) return { hasPromo: false, promoCode: "", promoLabel: "" };
+  let meta = affCache.get(pid);
+  if (!meta) {
+    meta = getAffiliateMeta(pid);
+    affCache.set(pid, meta);
+  }
+  return meta;
+}
+
+function getOrderHref(plan) {
+  const raw = safeUrl(plan?.orderUrl);
+  if (!raw) return "";
+  return buildGoUrl(plan._providerId || plan.providerId || plan, {
+    targetUrl: raw,
+    productId: plan.id || "",
+    src: "table"
+  });
+}
+
 function handleRowClick(event, planId) {
   if (event?.target?.closest?.("[data-stop-row]")) return;
   props.store.openInspector(planId);
@@ -386,6 +416,23 @@ function cardsForVirtualRow(rowIndex) {
                     >
                       {{ getEventSpark(items[vRow.index]).text }}
                     </span>
+                    <button
+                      v-if="getAffMeta(items[vRow.index]).hasPromo"
+                      type="button"
+                      class="promo-copy-chip"
+                      data-stop-row
+                      data-action="copy-promo"
+                      :data-promo-code="getAffMeta(items[vRow.index]).promoCode"
+                      :title="`${getAffMeta(items[vRow.index]).promoLabel} · 点击复制`"
+                      @click.stop="
+                        store.copyPromoCode(
+                          getAffMeta(items[vRow.index]).promoCode,
+                          items[vRow.index]._providerName
+                        )
+                      "
+                    >
+                      优惠码 {{ getAffMeta(items[vRow.index]).promoCode }}
+                    </button>
                   </div>
                   <div class="plan-title" :title="plain(items[vRow.index].name)">
                     {{ plain(items[vRow.index].name) }}
@@ -579,9 +626,9 @@ function cardsForVirtualRow(rowIndex) {
             <!-- Col 8: Actions -->
             <td class="col-act">
               <div class="row-actions" data-stop-row @click.stop>
-                <button
-                  type="button"
-                  class="btn btn-icon btn-xs btn-star"
+                <ElButton
+                  size="small"
+                  class="radar-row-btn btn btn-icon btn-xs btn-star"
                   :class="{
                     'is-active': store.state.savedKeys.has(items[vRow.index]._key)
                   }"
@@ -599,10 +646,10 @@ function cardsForVirtualRow(rowIndex) {
                   @click.stop="store.toggleSave(items[vRow.index]._key)"
                 >
                   ★
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-icon btn-xs"
+                </ElButton>
+                <ElButton
+                  size="small"
+                  class="radar-row-btn btn btn-icon btn-xs"
                   :class="{
                     'is-active': store.state.compareKeys.includes(items[vRow.index]._key)
                   }"
@@ -624,28 +671,28 @@ function cardsForVirtualRow(rowIndex) {
                   @click.stop="store.toggleCompare(items[vRow.index]._key)"
                 >
                   ⇄
-                </button>
+                </ElButton>
                 <a
-                  v-if="safeUrl(items[vRow.index].orderUrl)"
+                  v-if="getOrderHref(items[vRow.index])"
                   class="btn-buy-cta"
-                  :href="safeUrl(items[vRow.index].orderUrl)"
+                  :href="getOrderHref(items[vRow.index])"
                   target="_blank"
-                  rel="nofollow noopener noreferrer"
+                  rel="sponsored nofollow noopener noreferrer"
                   aria-label="直达官方订购页"
                   @click.stop
                 >
                   直达 ↗
                 </a>
-                <button
+                <ElButton
                   v-else
-                  type="button"
-                  class="btn btn-xs"
+                  size="small"
+                  class="radar-row-btn btn btn-xs"
                   data-action="inspect-plan"
                   :data-product-id="items[vRow.index].id"
                   @click.stop="store.openInspector(items[vRow.index].id)"
                 >
                   详情
-                </button>
+                </ElButton>
               </div>
             </td>
           </tr>

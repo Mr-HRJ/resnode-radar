@@ -14,7 +14,10 @@
     "./format": "./src/format.js",
     "./catalog": "./src/catalog.js",
     "./url-state": "./src/url-state.js",
-    "./providers": "./src/providers-catalog.js"
+    "./providers": "./src/providers-catalog.js",
+    "./affiliates": "./src/affiliates-catalog.js",
+    "./community": "./src/community-config.js",
+    "./sponsors": "./src/sponsors-catalog.js"
   },
   "dependencies": {
     "zod": "^4.6.7"

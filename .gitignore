@@ -10,5 +10,8 @@ data/*.gz
 data/*.lock
 data/*.tmp
 data/*.sqlite*
+data/social/
+data/community/
+.local/
 docs/server-connection.md
 logs/

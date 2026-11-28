@@ -1,6 +1,11 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  resolveSafeGoRedirect,
+  validateSubmissionPayload
+} from "@resnode-radar/contracts";
 import {
   MAX_BODY_BYTES,
   VisitStatsStore,
@@ -12,6 +17,14 @@ import {
 } from "./visit-stats-store.js";
 import { StatsWorkerClient } from "./stats-client.js";
 import { createPulseReader } from "./pulse.js";
+import {
+  clearTelegramInventoryCache,
+  handleTelegramUpdate,
+  notifyAdminSubmission
+} from "./tg-bot.js";
+
+export const MAX_SUBMISSION_BODY_BYTES = 8192;
+export const MAX_TG_WEBHOOK_BODY_BYTES = 16384;
 
 export {
   MAX_BODY_BYTES,
@@ -20,7 +33,10 @@ export {
   beijingDayKey,
   isBotUserAgent,
   isLoopbackAddress,
-  normalizeClientIp
+  normalizeClientIp,
+  handleTelegramUpdate,
+  notifyAdminSubmission,
+  clearTelegramInventoryCache
 };
 
 function sendJson(res, status, payload, method = "GET", extraHeaders = {}) {
@@ -32,6 +48,74 @@ function sendJson(res, status, payload, method = "GET", extraHeaders = {}) {
     ...extraHeaders
   });
   res.end(body);
+}
+
+function extractClientIp(req) {
+  const remoteAddr = req.socket?.remoteAddress || "";
+  const forwardedRealIp = isLoopbackAddress(remoteAddr) ? req.headers["x-real-ip"] : "";
+  return typeof forwardedRealIp === "string" && forwardedRealIp.trim()
+    ? forwardedRealIp.trim()
+    : remoteAddr;
+}
+
+function verifySecretToken(providedHeader, expectedSecret) {
+  if (typeof providedHeader !== "string" || !providedHeader || !expectedSecret) {
+    return false;
+  }
+  const providedBuf = Buffer.from(providedHeader, "utf8");
+  const expectedBuf = Buffer.from(expectedSecret, "utf8");
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function readJsonBody(req, res, maxBytes) {
+  return new Promise((resolveBody) => {
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        settled = true;
+        res.once("finish", () => req.destroy());
+        sendJson(res, 413, { error: "Payload too large" }, "POST");
+        resolveBody({ ok: false, handled: true });
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("error", () => {
+      if (settled) return;
+      settled = true;
+      if (!res.headersSent) {
+        sendJson(res, 400, { error: "Malformed request stream" }, "POST");
+      }
+      resolveBody({ ok: false, handled: true });
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw.trim()) {
+        sendJson(res, 400, { error: "Invalid JSON payload" }, "POST");
+        resolveBody({ ok: false, handled: true });
+        return;
+      }
+      try {
+        const data = JSON.parse(raw);
+        resolveBody({ ok: true, data });
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON payload" }, "POST");
+        resolveBody({ ok: false, handled: true });
+      }
+    });
+  });
 }
 
 const STATS_PATHS = new Set(["/api/stats", "/api/v1/stats"]);
@@ -96,12 +180,7 @@ export function createVisitStatsHandler(store, options = {}) {
     });
     req.on("end", () => {
       if (aborted) return;
-      const remoteAddr = req.socket?.remoteAddress || "";
-      const forwardedRealIp = isLoopbackAddress(remoteAddr) ? req.headers["x-real-ip"] : "";
-      const clientIp =
-        typeof forwardedRealIp === "string" && forwardedRealIp.trim()
-          ? forwardedRealIp
-          : remoteAddr;
+      const clientIp = extractClientIp(req);
       const userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
       void respondWithStats(req, res, () =>
         store.recordVisit({ ip: clientIp, userAgent, nowMs: clock() })
@@ -112,29 +191,34 @@ export function createVisitStatsHandler(store, options = {}) {
 }
 
 /**
- * Creates the full v2 HTTP handler serving both:
+ * Creates the full v2 HTTP handler serving:
  * - `GET/HEAD /api/v1/pulse` (pure non-blocking memory stats + async latest.json pointer)
  * - `GET/HEAD/POST /api/v1/stats` & `/api/stats` (worker_threads SQLite isolated)
+ * - `GET/HEAD /go/:providerId` (safe outbound redirect + non-blocking click tracking)
+ * - `POST /api/v1/submissions` (merchant inclusion/sponsor submissions + IP rate limit)
+ * - `POST /api/v1/tg/webhook` (Telegram Bot webhook handler)
  */
 export function createRadarApiHandler(statsClient, options = {}) {
   const clock = options.now || (() => Date.now());
+  const latestJsonPath =
+    options.latestJsonPath ??
+    process.env.PULSE_LATEST_JSON ??
+    "data/v2/latest.json";
   const readPulsePointer = createPulseReader({
-    latestJsonPath:
-      options.latestJsonPath ??
-      process.env.PULSE_LATEST_JSON ??
-      "data/v2/latest.json",
+    latestJsonPath,
     ttlMs: options.pulseTtlMs ?? 500
   });
   const statsHandler = createVisitStatsHandler(statsClient, options);
 
   return async (req, res) => {
-    let pathname = "/";
+    let parsedUrl;
     try {
-      pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
     } catch {
       sendJson(res, 400, { error: "Malformed request URL" }, req.method);
       return;
     }
+    const { pathname } = parsedUrl;
 
     if (pathname === "/api/v1/pulse") {
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -161,6 +245,166 @@ export function createRadarApiHandler(statsClient, options = {}) {
 
     if (STATS_PATHS.has(pathname)) {
       statsHandler(req, res);
+      return;
+    }
+
+    if (pathname === "/go" || pathname.startsWith("/go/")) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "Method not allowed" }, req.method, { allow: "GET, HEAD" });
+        return;
+      }
+      const rawSegment = pathname === "/go" ? "" : pathname.slice(4);
+      if (rawSegment.includes("/")) {
+        sendJson(res, 404, { error: "Not found" }, req.method);
+        return;
+      }
+      let providerId = "";
+      try {
+        providerId = decodeURIComponent(rawSegment);
+      } catch {
+        sendJson(res, 400, { error: "Malformed provider identifier" }, req.method);
+        return;
+      }
+
+      const redirect = resolveSafeGoRedirect(providerId, parsedUrl.searchParams, {
+        overrides: options.affiliateOverrides
+      });
+      if (!redirect.ok) {
+        sendJson(
+          res,
+          redirect.status || 400,
+          { error: redirect.error || "Invalid redirect request" },
+          req.method
+        );
+        return;
+      }
+
+      if (req.method === "GET" && typeof statsClient?.recordOutboundClick === "function") {
+        const userAgent =
+          typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
+        try {
+          Promise.resolve(
+            statsClient.recordOutboundClick({
+              providerId: redirect.providerId,
+              productId: redirect.productId || "",
+              src: redirect.src || "web",
+              userAgent,
+              nowMs: clock()
+            })
+          ).catch(() => {});
+        } catch {
+          // Swallow any DB error so redirects NEVER fail even if SQLite is busy or unavailable
+        }
+      }
+
+      res.writeHead(302, {
+        location: redirect.location,
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex, nofollow",
+        "x-content-type-options": "nosniff"
+      });
+      res.end();
+      return;
+    }
+
+    if (pathname === "/api/v1/submissions") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" }, req.method, { allow: "POST" });
+        return;
+      }
+      const bodyResult = await readJsonBody(req, res, MAX_SUBMISSION_BODY_BYTES);
+      if (!bodyResult.ok) return;
+
+      const validation = validateSubmissionPayload(bodyResult.data);
+      if (validation.honeypot) {
+        sendJson(res, 200, { ok: true, accepted: true }, "POST");
+        return;
+      }
+      if (!validation.ok) {
+        sendJson(res, 400, { error: validation.error || "Invalid submission payload" }, "POST");
+        return;
+      }
+
+      if (typeof statsClient?.createSubmission !== "function") {
+        sendJson(res, 503, { error: "Submissions storage unavailable" }, "POST");
+        return;
+      }
+
+      try {
+        const created = await statsClient.createSubmission({
+          payload: validation.data,
+          ip: extractClientIp(req),
+          nowMs: clock()
+        });
+
+        Promise.resolve()
+          .then(() =>
+            notifyAdminSubmission(
+              { ...validation.data, id: created.id, createdAt: created.createdAt },
+              {
+                botToken: options.tgBotToken ?? process.env.TG_BOT_TOKEN,
+                adminChatId: options.tgAdminChatId ?? process.env.TG_ADMIN_CHAT_ID,
+                fetchImpl: options.fetchImpl
+              }
+            )
+          )
+          .catch(() => {});
+
+        sendJson(res, 201, { ok: true, id: created.id, createdAt: created.createdAt }, "POST");
+      } catch (err) {
+        if (err?.code === "RATE_LIMITED") {
+          sendJson(res, 429, { error: "提交过于频繁，请稍后再试" }, "POST");
+          return;
+        }
+        console.error("Submission write failed:", err?.code || err?.message || "UNKNOWN");
+        sendJson(res, 503, { error: "Submissions temporarily unavailable" }, "POST");
+      }
+      return;
+    }
+
+    if (pathname === "/api/v1/tg/webhook") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" }, req.method, { allow: "POST" });
+        return;
+      }
+
+      const tgWebhookSecret = String(
+        options.tgWebhookSecret ?? process.env.TG_WEBHOOK_SECRET ?? ""
+      ).trim();
+      if (!tgWebhookSecret) {
+        sendJson(res, 503, { error: "Telegram webhook not configured" }, "POST");
+        return;
+      }
+
+      const providedSecret = req.headers["x-telegram-bot-api-secret-token"];
+      if (!verifySecretToken(providedSecret, tgWebhookSecret)) {
+        sendJson(res, 401, { error: "Unauthorized webhook token" }, "POST");
+        return;
+      }
+
+      const bodyResult = await readJsonBody(req, res, MAX_TG_WEBHOOK_BODY_BYTES);
+      if (!bodyResult.ok) return;
+
+      try {
+        const tgReply = await handleTelegramUpdate(bodyResult.data, {
+          latestJsonPath: options.latestJsonPath,
+          productsJsonPath: options.productsJsonPath ?? process.env.PRODUCTS_JSON,
+          dataRoot: options.dataRoot,
+          siteOrigin: options.siteOrigin ?? process.env.SITE_ORIGIN ?? "https://vpsld.com",
+          affiliateOverrides: options.affiliateOverrides,
+          botToken: options.tgBotToken ?? process.env.TG_BOT_TOKEN ?? "",
+          botUsername: options.tgBotUsername ?? process.env.TG_BOT_USERNAME ?? "",
+          sendViaApi: Boolean(options.tgSendViaApi),
+          webhookMode: true,
+          fetchImpl: options.fetchImpl,
+          cacheTtlMs: options.tgCacheTtlMs ?? 15_000,
+          now: clock
+        });
+        sendJson(res, 200, tgReply, "POST");
+      } catch (err) {
+        console.error("Telegram webhook failed:", err?.message || "UNKNOWN");
+        sendJson(res, 200, { ok: false, error: "Webhook processing failed" }, "POST");
+      }
       return;
     }
 

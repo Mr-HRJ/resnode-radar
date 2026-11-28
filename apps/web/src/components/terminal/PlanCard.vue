@@ -1,6 +1,13 @@
 <script setup>
 import { computed } from "vue";
-import { formatEventDelta, plain, safeUrl } from "@resnode-radar/contracts";
+import { ElButton } from "element-plus";
+import {
+  buildGoUrl,
+  formatEventDelta,
+  getAffiliateMeta,
+  plain,
+  safeUrl
+} from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import {
   renderSpecsParts,
@@ -28,7 +35,18 @@ const isCompared = computed(() => props.store.state.compareKeys.includes(props.p
 const isInspected = computed(() => props.store.state.inspectId === props.plan.id);
 const isSoldout = computed(() => props.plan.status === "unavailable");
 const sp = computed(() => renderSpecsParts(props.plan));
-const orderHref = computed(() => safeUrl(props.plan.orderUrl));
+const affMeta = computed(() =>
+  getAffiliateMeta(props.plan._providerId || props.plan.providerId)
+);
+const orderHref = computed(() => {
+  const raw = safeUrl(props.plan.orderUrl);
+  if (!raw) return "";
+  return buildGoUrl(props.plan._providerId || props.plan.providerId || props.plan, {
+    targetUrl: raw,
+    productId: props.plan.id || "",
+    src: "card"
+  });
+});
 
 const dealBadge = computed(() => {
   const tags = props.plan?._planTags || [];
@@ -239,6 +257,18 @@ function handleCardClick(event) {
       >
         {{ eventSpark.text }}
       </span>
+      <button
+        v-if="affMeta.hasPromo"
+        type="button"
+        class="promo-copy-chip"
+        data-stop-row
+        data-action="copy-promo"
+        :data-promo-code="affMeta.promoCode"
+        :title="`${affMeta.promoLabel} · 点击复制`"
+        @click.stop="store.copyPromoCode(affMeta.promoCode, plan._providerName)"
+      >
+        优惠码 {{ affMeta.promoCode }}
+      </button>
     </div>
 
     <div class="plan-card-specs">
@@ -261,9 +291,9 @@ function handleCardClick(event) {
       </div>
 
       <div class="row-actions" data-stop-row @click.stop>
-        <button
-          type="button"
-          class="btn btn-sm btn-star"
+        <ElButton
+          size="small"
+          class="radar-row-btn btn btn-sm btn-star"
           :class="{ 'is-active': isSaved }"
           data-action="toggle-save"
           :data-key="plan._key"
@@ -272,10 +302,10 @@ function handleCardClick(event) {
           @click.stop="store.toggleSave(plan._key)"
         >
           ★
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
+        </ElButton>
+        <ElButton
+          size="small"
+          class="radar-row-btn btn btn-sm"
           :class="{ 'is-active': isCompared }"
           data-action="toggle-compare"
           :data-key="plan._key"
@@ -284,28 +314,28 @@ function handleCardClick(event) {
           @click.stop="store.toggleCompare(plan._key)"
         >
           ⇄
-        </button>
+        </ElButton>
         <a
           v-if="orderHref"
           class="btn-buy-cta"
           style="height: 30px; padding: 0 12px"
           :href="orderHref"
           target="_blank"
-          rel="nofollow noopener noreferrer"
+          rel="sponsored nofollow noopener noreferrer"
           @click.stop
         >
           直达购买 ↗
         </a>
-        <button
+        <ElButton
           v-else
-          type="button"
-          class="btn btn-sm"
+          size="small"
+          class="radar-row-btn btn btn-sm"
           data-action="inspect-plan"
           :data-product-id="plan.id"
           @click.stop="store.openInspector(plan.id)"
         >
           证据
-        </button>
+        </ElButton>
       </div>
     </div>
   </article>

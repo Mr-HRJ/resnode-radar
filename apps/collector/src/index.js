@@ -7,5 +7,6 @@ export * from "./feeds/announcements.js";
 export * from "./adapters/registry.js";
 export * from "./validate.js";
 export * from "./publisher/index.js";
+export * from "./notify/telegram-broadcaster.js";
 export * from "./runner.js";
 export * from "./daemon.js";

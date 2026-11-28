@@ -54,21 +54,32 @@ export function buildVps(outputDirectory, siteUrl = "https://vpsld.com/") {
     }
   }
 
-  const pages = [
-    "index.html",
-    ...readdirSync(join(output, "reviews"))
-      .filter((name) => name.endsWith(".html"))
-      .map((name) => `reviews/${name}`)
-  ];
+  function collectHtmlFiles(dirPath, relPrefix = "") {
+    const found = [];
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (rel === "static" || rel === "assets") continue;
+        found.push(...collectHtmlFiles(join(dirPath, entry.name), rel));
+      } else if (entry.isFile() && entry.name.endsWith(".html")) {
+        found.push(rel);
+      }
+    }
+    return found;
+  }
+
+  const pages = collectHtmlFiles(output);
 
   for (const page of pages) {
     const htmlPath = join(output, page);
     writeFileSync(
       htmlPath,
-      readFileSync(htmlPath, "utf8").replace(
-        /\b(src|href)="(?:\.\.\/|\.\/)?((?:static|assets)\/[^"?#]+|favicon\.svg)"/g,
-        `$1="/static/${revision}/$2"`
-      )
+      readFileSync(htmlPath, "utf8")
+        .replace(
+          /\b(src|href)="(?:\.\.\/|\.\/)?((?:static|assets)\/[^"?#]+|favicon\.svg)"/g,
+          `$1="/static/${revision}/$2"`
+        )
+        .replace(/\bhref="\/favicon\.svg"/g, `href="/static/${revision}/favicon.svg"`)
     );
   }
 

@@ -9,6 +9,7 @@ Type=simple
 User=resnode-radar
 Group=resnode-radar
 WorkingDirectory=/opt/resnode-radar/current
+EnvironmentFile=-/etc/default/resnode-radar
 Environment=NODE_ENV=production
 Environment=STATS_HOST=127.0.0.1
 Environment=STATS_PORT=18920

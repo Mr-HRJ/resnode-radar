@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { generateSeoAndGeoAssets } from "./build-seo-pages.mjs";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 const webRoot = join(projectRoot, "apps/web");
@@ -58,15 +59,7 @@ export function buildCloudflare(outputDirectory = join(projectRoot, "dist"), { s
     writeFileSync(htmlPath, html);
   }
 
-  // Only include indexable canonical URLs in sitemap.xml (draft review pages carry noindex)
-  writeFileSync(
-    join(outDir, "sitemap.xml"),
-    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${site.href}</loc></url></urlset>\n`
-  );
-  writeFileSync(
-    join(outDir, "robots.txt"),
-    `User-agent: *\nAllow: /\nSitemap: ${site.href}sitemap.xml\n`
-  );
+  generateSeoAndGeoAssets(outDir, { siteUrl: site.href });
   console.log(`Browser assets ready: ${outDir}`);
 }
 
