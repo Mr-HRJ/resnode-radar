@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { ElButton, ElIcon, ElInput, ElSegmented, ElSwitch } from "element-plus";
 import { RefreshLeft, Search, Share } from "@element-plus/icons-vue";
 import {
@@ -49,6 +49,8 @@ const props = defineProps({
 });
 
 const shopSearchRef = ref(null);
+const mobileSheetRef = ref(null);
+let mobileRailOpenerEl = null;
 const f = computed(() => props.store.state.filters);
 
 const regionSelectOptions = computed(() =>
@@ -345,6 +347,176 @@ function handleDesktopDockKeydownBubble(event) {
   }
 }
 
+function openMobileRail(event) {
+  const doc = globalThis.document;
+  const active = doc?.activeElement;
+  mobileRailOpenerEl =
+    event?.currentTarget && typeof event.currentTarget.focus === "function"
+      ? event.currentTarget
+      : active && active !== doc?.body && active !== doc?.documentElement
+        ? active
+        : doc?.querySelector?.("[data-action='open-mobile-rail']") || null;
+  props.store.setMobileRailOpen(true);
+}
+
+function getMobileSheetFocusables(sheet) {
+  if (!sheet) return [];
+  const hasLayout = (sheet.getClientRects?.().length || 0) > 0;
+  return [
+    ...sheet.querySelectorAll(
+      "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
+    )
+  ].filter((el) => {
+    if (el.disabled || el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest?.("[hidden], [aria-hidden='true']")) return false;
+    if (hasLayout && (el.getClientRects?.().length || 0) === 0) return false;
+    if (typeof globalThis.window?.getComputedStyle === "function") {
+      const style = globalThis.window.getComputedStyle(el);
+      if (style?.display === "none" || style?.visibility === "hidden") return false;
+    }
+    return true;
+  });
+}
+
+let mobileFocusSeq = 0;
+let mobileFocusRafId = 0;
+
+function cancelPendingMobileFocus() {
+  mobileFocusSeq += 1;
+  const cancelRaf =
+    globalThis.window?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+  if (mobileFocusRafId && typeof cancelRaf === "function") {
+    cancelRaf(mobileFocusRafId);
+  }
+  mobileFocusRafId = 0;
+}
+
+function isElementVisibleForFocus(el) {
+  if (!el || el.isConnected === false || el.hidden) return false;
+  if (el.getAttribute?.("aria-hidden") === "true") return false;
+  if (typeof globalThis.window?.getComputedStyle === "function") {
+    const style = globalThis.window.getComputedStyle(el);
+    if (style?.display === "none" || style?.visibility === "hidden") return false;
+  }
+  return true;
+}
+
+function tryFocusMobileSheet(sheet) {
+  const doc = globalThis.document;
+  if (!isElementVisibleForFocus(sheet)) return false;
+  const active = doc?.activeElement;
+  if (active && sheet.contains(active) && active !== sheet) return true;
+  const closeBtn = sheet.querySelector("[data-action='close-mobile-rail']");
+  const firstFocusable =
+    closeBtn && !closeBtn.disabled && isElementVisibleForFocus(closeBtn)
+      ? closeBtn
+      : getMobileSheetFocusables(sheet)[0];
+  const target = firstFocusable || sheet;
+  target?.focus?.();
+  const nextActive = doc?.activeElement;
+  return Boolean(
+    nextActive && sheet.contains(nextActive) && (target === sheet || nextActive === target)
+  );
+}
+
+watch(
+  () => Boolean(props.store.state.mobileRailOpen && props.store.state.view === "terminal"),
+  async (isOpen, wasOpen) => {
+    const doc = globalThis.document;
+    if (isOpen && !wasOpen) {
+      cancelPendingMobileFocus();
+      const focusSeq = mobileFocusSeq;
+      if (!mobileRailOpenerEl || mobileRailOpenerEl.isConnected === false) {
+        const active = doc?.activeElement;
+        const sheet = mobileSheetRef.value;
+        mobileRailOpenerEl =
+          active &&
+          active !== doc?.body &&
+          active !== doc?.documentElement &&
+          (!sheet || !sheet.contains(active))
+            ? active
+            : doc?.querySelector?.("[data-action='open-mobile-rail']") || null;
+      }
+      await nextTick();
+      if (
+        focusSeq !== mobileFocusSeq ||
+        !props.store.state.mobileRailOpen ||
+        props.store.state.view !== "terminal"
+      ) {
+        return;
+      }
+      const sheet = mobileSheetRef.value;
+      if (!sheet) return;
+
+      // Focus immediately only if computed visibility is already visible; then verify/focus
+      // on requestAnimationFrame so Chromium never attempts focus while visibility: hidden.
+      const focusedNow = tryFocusMobileSheet(sheet);
+      const raf =
+        globalThis.window?.requestAnimationFrame ?? globalThis.requestAnimationFrame;
+      if (typeof raf === "function") {
+        mobileFocusRafId = raf(() => {
+          mobileFocusRafId = 0;
+          if (
+            focusSeq !== mobileFocusSeq ||
+            !props.store.state.mobileRailOpen ||
+            props.store.state.view !== "terminal"
+          ) {
+            return;
+          }
+          const currentSheet = mobileSheetRef.value;
+          if (!currentSheet) return;
+          const activeNow = doc?.activeElement;
+          if (
+            !activeNow ||
+            !currentSheet.contains(activeNow) ||
+            activeNow === currentSheet
+          ) {
+            if (!tryFocusMobileSheet(currentSheet)) {
+              mobileFocusRafId = raf(() => {
+                mobileFocusRafId = 0;
+                if (
+                  focusSeq !== mobileFocusSeq ||
+                  !props.store.state.mobileRailOpen ||
+                  props.store.state.view !== "terminal"
+                ) {
+                  return;
+                }
+                const retrySheet = mobileSheetRef.value;
+                if (retrySheet) tryFocusMobileSheet(retrySheet);
+              });
+            }
+          }
+        });
+      } else if (!focusedNow) {
+        tryFocusMobileSheet(sheet);
+      }
+    } else if (!isOpen && wasOpen) {
+      cancelPendingMobileFocus();
+      const opener = mobileRailOpenerEl;
+      mobileRailOpenerEl = null;
+      await nextTick();
+      if (props.store.state.mobileRailOpen) return;
+      const sheet = mobileSheetRef.value;
+      const active = doc?.activeElement;
+      const shouldRestore =
+        !active ||
+        active === doc?.body ||
+        active === doc?.documentElement ||
+        Boolean(sheet && sheet.contains(active));
+      if (!shouldRestore) return;
+      const target =
+        (opener && opener.isConnected !== false ? opener : null) ||
+        doc?.querySelector?.("[data-action='open-mobile-rail']") ||
+        null;
+      target?.focus?.();
+    }
+  }
+);
+
+onBeforeUnmount(() => {
+  cancelPendingMobileFocus();
+});
+
 function handleMobileRailKeydownCapture(event) {
   suppressMobileEscBubble = false;
   if (isImeKeyEvent(event, "mobile")) {
@@ -355,8 +527,7 @@ function handleMobileRailKeydownCapture(event) {
   }
   if (event.key !== "Escape" || !props.store.state.mobileRailOpen) return;
   const combobox = resolveSelectCombobox(event.target);
-  if (!combobox) return;
-  if (combobox.getAttribute("aria-expanded") === "true") {
+  if (combobox && combobox.getAttribute("aria-expanded") === "true") {
     // Allow ElSelect to receive Escape and collapse its dropdown, then block bubble to App.vue
     suppressMobileEscBubble = true;
     return;
@@ -370,6 +541,30 @@ function handleMobileRailKeydownBubble(event) {
   if ((event.key === "Escape" || event.code === "Escape") && suppressMobileEscBubble) {
     suppressMobileEscBubble = false;
     event.stopPropagation();
+    return;
+  }
+  if (event.key === "Tab" && props.store.state.mobileRailOpen) {
+    const sheet = mobileSheetRef.value;
+    if (!sheet) return;
+    const focusables = getMobileSheetFocusables(sheet);
+    if (focusables.length === 0) {
+      event.preventDefault();
+      sheet.focus?.();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = globalThis.document?.activeElement;
+    if (!event.shiftKey && (active === last || !sheet.contains(active))) {
+      event.preventDefault();
+      first.focus?.();
+    } else if (
+      event.shiftKey &&
+      (active === first || active === sheet || !sheet.contains(active))
+    ) {
+      event.preventDefault();
+      last.focus?.();
+    }
   }
 }
 </script>
@@ -384,7 +579,7 @@ function handleMobileRailKeydownBubble(event) {
         :type="activeBadges.length ? 'primary' : 'default'"
         :plain="!activeBadges.length"
         data-action="open-mobile-rail"
-        @click="store.setMobileRailOpen(true)"
+        @click="openMobileRail($event)"
       >
         <span>配置筛选</span>
         <span v-if="activeBadges.length" class="num">({{ activeBadges.length }})</span>
@@ -1131,9 +1326,14 @@ function handleMobileRailKeydownBubble(event) {
 
   <!-- Mobile full-dimension filter drawer -->
   <aside
+    ref="mobileSheetRef"
     class="mobile-filter-sheet"
     :class="{ 'is-mobile-open': store.state.mobileRailOpen }"
+    role="dialog"
+    aria-modal="true"
+    :aria-hidden="store.state.mobileRailOpen ? undefined : 'true'"
     aria-label="移动端全维筛选抽屉"
+    tabindex="-1"
     data-mobile-filter-sheet
     @compositionstart.capture="mobileComposingTarget = $event.target || null"
     @compositionend.capture="mobileComposingTarget = null"

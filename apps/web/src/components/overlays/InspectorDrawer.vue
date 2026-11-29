@@ -4,7 +4,6 @@ import { ElAlert, ElButton, ElDrawer, ElIcon, ElSkeleton } from "element-plus";
 import { Close, Link, Star, StarFilled, Switch } from "@element-plus/icons-vue";
 import {
   RISK_EXPLANATIONS,
-  buildGoUrl,
   featureEntries,
   formatDateTime,
   formatEventDelta,
@@ -15,6 +14,7 @@ import {
   safeUrl
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
+import { resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -66,7 +66,7 @@ const orderHref = computed(() => {
   if (!plan.value) return "";
   const raw = safeUrl(plan.value.orderUrl);
   if (!raw) return "";
-  return buildGoUrl(plan.value._providerId || plan.value.providerId || plan.value, {
+  return resolveGoHref(plan.value._providerId || plan.value.providerId || plan.value, {
     targetUrl: raw,
     productId: plan.value.id || "",
     src: "inspector"

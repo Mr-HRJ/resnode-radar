@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ElButton, ElEmpty, ElIcon, ElSkeleton, ElSkeletonItem } from "element-plus";
 import { Refresh } from "@element-plus/icons-vue";
 import {
-  buildGoUrl,
   computeFacetCounts,
   diagnoseZeroResults,
   listActiveFilterBadges,
@@ -14,6 +13,7 @@ import LiveTickerRibbon from "./LiveTickerRibbon.vue";
 import SponsorStrip from "./SponsorStrip.vue";
 import FilterDock from "./FilterDock.vue";
 import VirtualPlanTable from "./VirtualPlanTable.vue";
+import { resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -72,7 +72,7 @@ const pendingProviderEmpty = computed(() => {
   return {
     provider: prov,
     blocked,
-    websiteHref: rawWeb ? buildGoUrl(prov, { targetUrl: rawWeb, src: "terminal" }) : ""
+    websiteHref: rawWeb ? resolveGoHref(prov, { targetUrl: rawWeb, src: "terminal" }) : ""
   };
 });
 

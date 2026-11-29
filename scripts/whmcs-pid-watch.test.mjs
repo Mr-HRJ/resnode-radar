@@ -162,3 +162,36 @@ test("stock keywords in scripts and comments do not prove a sellout", async () =
   });
   assert.equal(records[0].status, 'unknown');
 });
+
+test("parseWhmcsConfProduct resolves complete currency prefixes before defaulting bare $ to USD", () => {
+  for (const [price, expectedCurrency, expectedLabel] of [
+    ["CA$10 Monthly", "CAD", "CAD 10 Monthly"],
+    ["C$12.50 Annually", "CAD", "CAD 12.5 Annually"],
+    ["A$15.00 Quarterly", "AUD", "AUD 15 Quarterly"],
+    ["HK$88.00 Monthly", "HKD", "HKD 88 Monthly"],
+    ["NT$300 Monthly", "TWD", "TWD 300 Monthly"],
+    ["US$19.99 Annually", "USD", "USD 19.99 Annually"],
+    ["EUR 9.99 Monthly", "EUR", "EUR 9.99 Monthly"],
+    ["£7.50 Monthly", "GBP", "GBP 7.5 Monthly"]
+  ]) {
+    const parsed = parseWhmcsConfProduct(confHtml({ title: "Currency Test", price }));
+    assert.equal(parsed.currency, expectedCurrency, price);
+    assert.equal(parsed.price, expectedLabel, price);
+  }
+});
+
+test("monitorWhmcsPidWatch enforces streaming decoded-byte cap on oversized responses", async () => {
+  const hugeBody = "X".repeat(6 * 1024 * 1024 + 512);
+  const records = await monitorWhmcsPidWatch({ ...source, plans: source.plans.slice(0, 1) }, {
+    waitForRequestSlot: async () => {},
+    userAgent: "test",
+    isAntiBotResult: () => false,
+    baseRecord,
+    blockedRecord,
+    errorRecord,
+    fetchImpl: async () => new Response(hugeBody, { status: 200 })
+  });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, "error");
+  assert.match(records[0].error, /exceeds size limit/i);
+});

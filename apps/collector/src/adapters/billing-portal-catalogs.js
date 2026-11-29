@@ -10,6 +10,32 @@ import { parse } from "node-html-parser";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 
+function parseStrictInt(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && Number.isSafeInteger(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function parseStrictFiniteNumber(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 const regionOptions = [
   ["香港", /香港|Hong\s*Kong|\bHKG?\b/i],
   ["台湾", /台湾|台灣|Taiwan|Taipei/i],
@@ -51,8 +77,12 @@ export function parseHaloCloudCatalog(source, result, { baseRecord }) {
     const status = count === 0 ? "unavailable" : "available";
     const order = new URL("/cart.php", result.finalUrl);
     order.search = new URLSearchParams({ a: "add", pid: String(plan.id), billingcycle: cycle, skipconfig: "1", carttpl: "halocloud-studio-cart" }).toString();
-    const setupFee = Number(plan.setupFees?.[cycle] || 0);
-    if (!Number.isFinite(setupFee) || setupFee < 0) throw new Error("HaloCloud setup fee changed");
+    const rawSetupFee = plan.setupFees?.[cycle];
+    const setupFee =
+      rawSetupFee === undefined || rawSetupFee === null || rawSetupFee === ""
+        ? 0
+        : parseStrictFiniteNumber(rawSetupFee);
+    if (setupFee === null || setupFee < 0) throw new Error("HaloCloud setup fee changed");
     return [baseRecord(source, result, {
       id: `${source.id}:plan:${plan.id}`, sourceUrl: result.finalUrl, name: plan.name, category: "vps",
       region: regionFrom(payload.data.regions.find((region) => region.id === node.region_id)?.name || plan.group_name), route: node.name,
@@ -202,32 +232,50 @@ function shandunSpecs(html) {
 export function parseShandunCatalog(source, result, { baseRecord }) {
   let payload;
   try { payload = JSON.parse(result.html); } catch { throw new Error("ShanDun product API did not return JSON"); }
-  if (Number(payload?.status) !== 200 || !Array.isArray(payload?.data?.list)) {
+  if (parseStrictInt(payload?.status) !== 200 || !Array.isArray(payload?.data?.list)) {
     throw new Error(`ShanDun product API schema changed (status=${payload?.status ?? "missing"})`);
   }
   const page = new URL(result.finalUrl || source.url);
-  const firstGroup = Number(source.firstGroupId ?? 1);
+  const firstGroup = parseStrictInt(source.firstGroupId ?? 1) ?? 1;
   const storeUrl = new URL(source.storePath ?? "/store/cloud-servers.html", page.origin).href;
-  return payload.data.list.filter((item) => Number(item.product_group_id_first) === firstGroup).map((item) => {
-    const id = Number(item.id);
-    const name = clean(item.name);
-    const amount = Number(item.price);
-    if (!Number.isInteger(id) || !name || !("stock_control" in item) || !("qty" in item)) {
+  return payload.data.list.filter((item) => parseStrictInt(item?.product_group_id_first) === firstGroup).map((item) => {
+    const id = parseStrictInt(item?.id);
+    const name = clean(item?.name);
+    const amount = parseStrictFiniteNumber(item?.price);
+    const stockControl = parseStrictInt(item?.stock_control);
+    if (
+      id === null ||
+      id <= 0 ||
+      !name ||
+      (stockControl !== 0 && stockControl !== 1)
+    ) {
       throw new Error("ShanDun product entry is missing id, name or stock fields");
     }
-    // Mirrors the official store's isProductSoldOut: only stock_control=1 with qty<=0 is sold out.
-    const controlled = Number(item.stock_control) === 1;
-    const qty = item.qty === null || item.qty === undefined || item.qty === "" ? null : Number(item.qty);
-    const count = controlled && Number.isFinite(qty) ? Math.max(0, Math.trunc(qty)) : null;
-    const soldOut = count === 0;
+    // Mirrors the official store's isProductSoldOut: stock_control=1 with qty<=0 is sold out;
+    // when stock_control=1 and qty is missing/malformed/non-integer, do not claim availability or sellout.
+    const controlled = stockControl === 1;
+    const qty = parseStrictInt(item.qty);
+    const validQty = qty !== null;
+    const count = controlled && validQty ? Math.max(0, qty) : null;
+    const soldOut = controlled && count === 0;
+    const missingControlledQty = controlled && !validQty;
+    const status = soldOut ? "unavailable" : missingControlledQty ? "unknown" : "available";
+    const statusLabel = soldOut
+      ? "售罄（官方库存 0）"
+      : missingControlledQty
+        ? "库存未明示"
+        : count !== null
+          ? `库存 ${count}`
+          : "可订购入口";
     const specs = shandunSpecs(item.description).slice(0, 8);
     const hardware = specs.filter((line) => /處理器|处理器|CPU|EPYC|Xeon|Platinum|NVMe|SSD|內存|内存|RAM/i.test(line)).join(" / ");
     const bandwidth = specs.filter((line) => /Mbps|Gbps|頻寬|频宽|带宽|流量|IPv4|IPv6|\bIP\b|DDoS|防禦|防御/i.test(line)).join(" / ");
     const routes = [...new Set(`${name} ${specs.join(" ")}`.match(/CN2\s*GIA|CN2|CMIN2|9929|4837|BGP/gi) ?? [])].map((r) => r.toUpperCase()).join(" / ");
     const cycle = clean(item.cycle) || "1個月";
-    const priced = Number.isFinite(amount) && amount > 0;
+    const priced = amount !== null && amount > 0;
     const orderUrl = `${storeUrl}?id=${encodeURIComponent(id)}`;
     const regionName = clean(item.product_group_name_second);
+    const regionGroupId = parseStrictInt(item.product_group_id_second);
     return baseRecord(source, result, {
       id: `${source.id}:plan:${id}`,
       sourceUrl: page.href,
@@ -241,12 +289,12 @@ export function parseShandunCatalog(source, result, { baseRecord }) {
       price: priced ? `US$${item.price} 起/${cycle}` : `定制/${cycle}`,
       priceValue: priced ? amount : null,
       currency: source.currency ?? "USD",
-      status: soldOut ? "unavailable" : "available",
-      statusLabel: soldOut ? "售罄（官方库存 0）" : count !== null ? `库存 ${count}` : "可订购入口",
+      status,
+      statusLabel,
       stockCount: count,
       orderUrl,
-      evidence: `Official ShanDun product API; stock_control=${item.stock_control}; qty=${item.qty ?? "null"}`,
-      raw: { productId: id, regionGroupId: Number(item.product_group_id_second), regionGroup: regionName || null, module: item.module ?? null, stockControl: Number(item.stock_control), qty: item.qty ?? null, billingCycle: /^1\s*[個个]?月$/.test(cycle) ? "Monthly" : cycle, configurable: true }
+      evidence: `Official ShanDun product API; stock_control=${stockControl}; qty=${validQty ? qty : "invalid_or_null"}`,
+      raw: { productId: id, regionGroupId, regionGroup: regionName || null, module: item.module ?? null, stockControl, qty: item.qty ?? null, billingCycle: /^1\s*[個个]?月$/.test(cycle) ? "Monthly" : cycle, configurable: true }
     });
   });
 }

@@ -13,6 +13,7 @@ import {
   loadSaved,
   loadTheme,
   matchesFilters,
+  monitorFreshness,
   normalizeCommunityConfig,
   parseUrlState,
   saveSaved,
@@ -30,8 +31,10 @@ import {
   hasRecordedSessionVisit,
   loadSessionVisitStats,
   markSessionVisitRecorded,
-  saveSessionVisitStats
+  saveSessionVisitStats,
+  visitStatsDay
 } from "../services/visits-client.js";
+import { safeGetStorage } from "../utils/safe-storage.js";
 
 export function createRadarStore(options = {}) {
   const win = options.window ?? globalThis.window;
@@ -41,9 +44,13 @@ export function createRadarStore(options = {}) {
   const statsEndpoint = options.statsEndpoint === undefined ? null : options.statsEndpoint;
   const statsEnabled = options.enableVisitStats !== false && statsEndpoint !== "";
   const initialHref = options.initialUrl ?? win?.location?.href ?? "https://vpsld.com/";
+  const safeLocalStorage = () => safeGetStorage("localStorage", win);
+  const safeSessionStorage = () => safeGetStorage("sessionStorage", win);
 
   const fromUrl = parseUrlState(initialHref);
   const nowMs = ref(options.initialNowMs ?? Date.now());
+  const initialLocalStorage = safeLocalStorage();
+  const initialSessionStorage = safeSessionStorage();
 
   const state = reactive({
     loadState: "loading", // "loading" | "ready" | "error"
@@ -53,7 +60,7 @@ export function createRadarStore(options = {}) {
     protocolMode: "v2", // "v2" | "v1"
     snapshotId: null,
     lastFetchAt: null,
-    visitStats: loadSessionVisitStats(win?.sessionStorage, nowMs.value),
+    visitStats: loadSessionVisitStats(initialSessionStorage, nowMs.value),
 
     view: fromUrl.view,
     layout: fromUrl.layout,
@@ -62,7 +69,7 @@ export function createRadarStore(options = {}) {
     providersFilter: { ...fromUrl.providersFilter },
     pageLimit: PAGE_STEP,
 
-    savedKeys: loadSaved(win?.localStorage),
+    savedKeys: loadSaved(initialLocalStorage),
     compareKeys: [...fromUrl.compareKeys],
     compareOpen: fromUrl.compareOpen,
     compareDiffOnly: false,
@@ -74,7 +81,7 @@ export function createRadarStore(options = {}) {
     shopsExpanded: false,
     shopQuery: "",
     shopTab: "all",
-    providersSort: "recommended",
+    providersSort: fromUrl.providersSort,
     guideRouteTab: "all",
     guideChecked: new Set(),
     specsExpanded: false,
@@ -83,9 +90,10 @@ export function createRadarStore(options = {}) {
     communityModalOpen: false,
     communityConfig: normalizeCommunityConfig(),
     communityConfigLoaded: false,
+    communityConfigLoading: false,
     partnerModalOpen: false,
     partnerInitialTab: "inclusion",
-    theme: applyTheme(loadTheme(win?.localStorage)),
+    theme: applyTheme(loadTheme(initialLocalStorage), initialLocalStorage, doc),
     toastMessage: "",
     toastType: "success",
     toastSeq: 0
@@ -111,6 +119,7 @@ export function createRadarStore(options = {}) {
   let statsAbort = null;
   let pendingStatsPromise = null;
   let pendingStatsRecord = false;
+  let recordedVisitDay = null;
   let pollTimer = null;
   let clockTimer = null;
   let fxBoundaryTimer = null;
@@ -220,10 +229,11 @@ export function createRadarStore(options = {}) {
 
         if (result.stats) {
           state.visitStats = result.stats;
-          saveSessionVisitStats(result.stats, win?.sessionStorage);
+          saveSessionVisitStats(result.stats, safeSessionStorage());
         }
 
         if (!result.unchanged) {
+          const prevSnapshotId = state.snapshotId;
           const commitNowMs = nowMs.value;
           const fxAtRequest = fxFreshness(result.payload.exchangeRates, requestNowMs);
           const fxAtCommit = fxFreshness(result.payload.exchangeRates, commitNowMs);
@@ -233,6 +243,11 @@ export function createRadarStore(options = {}) {
           const committed = crossedFxBoundary
             ? normalizeSnapshotPayloadSync(result.payload, commitNowMs)
             : result;
+
+          if (prevSnapshotId !== result.snapshotId) {
+            abortAndClearAudit();
+            auditCache.clear();
+          }
 
           state.snapshotId = result.snapshotId;
           rawPayload.value = result.payload;
@@ -277,13 +292,20 @@ export function createRadarStore(options = {}) {
     return run;
   }
 
-  async function loadInspectorAuditForCurrentPlan() {
+  function abortAndClearAudit() {
     auditAbort?.abort();
+    auditAbort = null;
+    auditLoading.value = false;
     activeAudit.value = null;
     state.auditNotice = null;
+  }
+
+  async function loadInspectorAuditForCurrentPlan() {
+    abortAndClearAudit();
 
     if (!state.inspectId || state.loadState !== "ready") return;
-    const plan = allRecords.value.find((r) => r.id === state.inspectId);
+    const targetInspectId = state.inspectId;
+    const plan = allRecords.value.find((r) => r.id === targetInspectId);
     if (!plan) return;
 
     // If v1 payload already embeds full raw.attempts, no shard fetch needed
@@ -305,11 +327,20 @@ export function createRadarStore(options = {}) {
         sourceId: plan.sourceId,
         signal: ctrl.signal,
         cache: auditCache,
+        getActiveSnapshotId: () => state.snapshotId,
         doc,
         locationHref: win?.location?.href || initialHref,
         fetchImpl
       });
-      if (disposed || ctrl.signal.aborted) return;
+      if (
+        disposed ||
+        ctrl.signal.aborted ||
+        auditAbort !== ctrl ||
+        state.snapshotId !== targetSnapId ||
+        state.inspectId !== targetInspectId
+      ) {
+        return;
+      }
       const entry =
         shard?.records && Object.hasOwn(shard.records, plan.id)
           ? shard.records[plan.id]
@@ -318,7 +349,16 @@ export function createRadarStore(options = {}) {
         ? { raw: entry.raw ?? plan.raw ?? null, observations: entry.observations ?? [] }
         : { raw: plan.raw ?? null, observations: [] };
     } catch (err) {
-      if (disposed || ctrl.signal.aborted || err?.code === "ABORTED") return;
+      if (
+        disposed ||
+        ctrl.signal.aborted ||
+        auditAbort !== ctrl ||
+        err?.code === "ABORTED" ||
+        state.snapshotId !== targetSnapId ||
+        state.inspectId !== targetInspectId
+      ) {
+        return;
+      }
       if (err?.code === "AUDIT_EXPIRED" && lastAuditExpiredSnapId !== targetSnapId) {
         // Coordinated full refresh (at most once per snapshotId): never graft new audit onto old row or loop infinitely!
         lastAuditExpiredSnapId = targetSnapId;
@@ -328,8 +368,16 @@ export function createRadarStore(options = {}) {
       }
       state.auditNotice = err?.message || "审计报文加载失败，当前展示主快照摘要";
     } finally {
-      if (auditAbort === ctrl) auditLoading.value = false;
+      if (auditAbort === ctrl) {
+        auditAbort = null;
+        auditLoading.value = false;
+      }
     }
+  }
+
+  function isVisitRecordedToday(ts = nowMs.value) {
+    const today = visitStatsDay(ts);
+    return recordedVisitDay === today || hasRecordedSessionVisit(safeSessionStorage(), ts);
   }
 
   function refreshVisitStats(record = false) {
@@ -351,9 +399,10 @@ export function createRadarStore(options = {}) {
       .then((stats) => {
         if (!disposed && !ctrl.signal.aborted && stats) {
           state.visitStats = stats;
-          saveSessionVisitStats(stats, win?.sessionStorage);
+          saveSessionVisitStats(stats, safeSessionStorage());
           if (record) {
-            markSessionVisitRecorded(win?.sessionStorage, stats.day);
+            recordedVisitDay = stats.day;
+            markSessionVisitRecorded(safeSessionStorage(), stats.day);
           }
         }
         return stats;
@@ -371,12 +420,15 @@ export function createRadarStore(options = {}) {
 
   async function syncVisitCounterOnce() {
     if (!statsEnabled) return null;
-    const shouldRecordHit = !hasRecordedSessionVisit(win?.sessionStorage, nowMs.value);
-    if (!shouldRecordHit && state.visitStats) {
-      return refreshVisitStats(false);
-    }
+    const shouldRecordHit = !isVisitRecordedToday(nowMs.value);
     return refreshVisitStats(shouldRecordHit);
   }
+
+  const isStale = computed(() => {
+    const payload = rawPayload.value;
+    if (!payload?.generatedAt) return false;
+    return Boolean(monitorFreshness(payload.generatedAt, nowMs.value).stale);
+  });
 
   // Computed terminal filtered & sorted plans
   const filteredTerminalPlans = computed(() => {
@@ -465,6 +517,7 @@ export function createRadarStore(options = {}) {
   function drillProvider(providerId, status = "all") {
     state.view = "terminal";
     state.inspectId = null;
+    abortAndClearAudit();
     Object.assign(state.filters, {
       ...DEFAULT_FILTERS,
       provider: providerId,
@@ -481,14 +534,14 @@ export function createRadarStore(options = {}) {
     if (added) next.add(key);
     else next.delete(key);
     state.savedKeys = next;
-    saveSaved(next, win?.localStorage);
+    saveSaved(next, safeLocalStorage());
     showToast(added ? "已加入本地收藏夹" : "已从本地收藏夹移除");
     return added;
   }
 
   function clearSaved() {
     state.savedKeys = new Set();
-    saveSaved(state.savedKeys, win?.localStorage);
+    saveSaved(state.savedKeys, safeLocalStorage());
     if (state.filters.savedOnly) state.filters.savedOnly = false;
     showToast("已清空本地收藏夹");
     syncUrl(true);
@@ -549,8 +602,7 @@ export function createRadarStore(options = {}) {
     if (productId) {
       void loadInspectorAuditForCurrentPlan();
     } else {
-      activeAudit.value = null;
-      state.auditNotice = null;
+      abortAndClearAudit();
     }
   }
 
@@ -571,40 +623,44 @@ export function createRadarStore(options = {}) {
     state.paletteQuery = String(query ?? "");
   }
 
-  let communityConfigLoading = false;
-
   function resolveFetch() {
     return options.fetchImpl ?? globalThis.fetch;
   }
 
   async function loadCommunityConfig() {
-    if (disposed || state.communityConfigLoaded || communityConfigLoading) {
+    if (disposed || state.communityConfigLoaded || state.communityConfigLoading) {
       return state.communityConfig;
     }
     const fn = resolveFetch();
     if (typeof fn !== "function") {
-      state.communityConfigLoaded = true;
       return state.communityConfig;
     }
-    communityConfigLoading = true;
+    state.communityConfigLoading = true;
     try {
       const res = await fn("./data/community/config.json", {
         cache: "no-cache",
         headers: { accept: "application/json" }
       });
-      if (!disposed && res && res.ok) {
-        const json = await res.json();
-        if (!disposed) {
-          state.communityConfig = normalizeCommunityConfig(json);
+      if (disposed || !res) return state.communityConfig;
+      if (res.status === 404) {
+        // Definitive 404: static deployment has no runtime override config
+        state.communityConfigLoaded = true;
+      } else if (res.ok) {
+        try {
+          const json = await res.json();
+          if (!disposed && json && typeof json === "object" && !Array.isArray(json)) {
+            state.communityConfig = normalizeCommunityConfig(json);
+            state.communityConfigLoaded = true;
+          }
+        } catch {
+          // Malformed/non-JSON body: leave retryable on next modal open
         }
       }
+      // Transient 5xx / 429 / network failures intentionally leave communityConfigLoaded = false for retry
     } catch {
-      // Silently ignore 404/network errors on static or offline deployments
+      // Transient network error: leave retryable on next modal open
     } finally {
-      communityConfigLoading = false;
-      if (!disposed) {
-        state.communityConfigLoaded = true;
-      }
+      state.communityConfigLoading = false;
     }
     return state.communityConfig;
   }
@@ -618,8 +674,12 @@ export function createRadarStore(options = {}) {
   }
 
   function setPartnerModalOpen(open, tab = "inclusion") {
+    const nextOpen = Boolean(open);
     state.partnerInitialTab = tab === "sponsor" ? "sponsor" : "inclusion";
-    state.partnerModalOpen = Boolean(open);
+    state.partnerModalOpen = nextOpen;
+    if (nextOpen && !state.communityConfigLoaded) {
+      void loadCommunityConfig();
+    }
   }
 
   async function copyTextWithToast(text, label = "内容") {
@@ -648,12 +708,16 @@ export function createRadarStore(options = {}) {
         ta.style.top = "0";
         doc.body?.appendChild?.(ta);
         ta.select?.();
-        doc.execCommand?.("copy");
+        copied = doc.execCommand?.("copy") === true;
       } catch {
-        // ignore fallback clipboard errors in non-DOM/sandboxed envs
+        copied = false;
       } finally {
         ta?.remove?.();
       }
+    }
+    if (!copied) {
+      showToast("复制失败，请手动选中复制", 2600, "warning");
+      return false;
     }
     showToast(`已复制${label}：${val}`);
     return true;
@@ -690,6 +754,7 @@ export function createRadarStore(options = {}) {
 
   function setProvidersSort(sort) {
     state.providersSort = sort || "recommended";
+    syncUrl(true);
   }
 
   function setGuideRouteTab(tab) {
@@ -707,12 +772,13 @@ export function createRadarStore(options = {}) {
   function setVisitStats(stats) {
     if (stats) {
       state.visitStats = stats;
-      saveSessionVisitStats(stats, win?.sessionStorage);
+      saveSessionVisitStats(stats, safeSessionStorage());
     }
   }
 
   function toggleTheme() {
-    state.theme = applyTheme(state.theme === "dark" ? "light" : "dark", win?.localStorage, doc);
+    const localStore = safeLocalStorage();
+    state.theme = applyTheme(state.theme === "dark" ? "light" : "dark", localStore, doc);
   }
 
   function shareUrl() {
@@ -750,6 +816,7 @@ export function createRadarStore(options = {}) {
     Object.assign(state.filters, parsed.filters);
     Object.assign(state.radar, parsed.radar);
     Object.assign(state.providersFilter, parsed.providersFilter);
+    state.providersSort = parsed.providersSort;
     state.compareKeys = [...parsed.compareKeys];
     state.compareOpen = parsed.compareOpen;
     state.inspectId = parsed.inspectId;
@@ -758,6 +825,7 @@ export function createRadarStore(options = {}) {
       reconcileCompareOpen(plans.value, { sync: true });
     }
     if (state.inspectId) void loadInspectorAuditForCurrentPlan();
+    else abortAndClearAudit();
   };
 
   const onVisibilityChange = () => {
@@ -783,7 +851,7 @@ export function createRadarStore(options = {}) {
     pollTimer = setInterval(() => {
       if (!doc || doc.visibilityState !== "hidden") {
         void refreshSnapshot();
-        if (statsEnabled) void refreshVisitStats(false);
+        if (statsEnabled) void syncVisitCounterOnce();
       }
     }, REFRESH_INTERVAL_MS);
 
@@ -799,6 +867,7 @@ export function createRadarStore(options = {}) {
     refreshAbort?.abort();
     auditAbort?.abort();
     statsAbort?.abort();
+    auditCache.clear();
     if (pollTimer) clearInterval(pollTimer);
     if (clockTimer) clearInterval(clockTimer);
     if (fxBoundaryTimer) clearTimeout(fxBoundaryTimer);
@@ -831,11 +900,13 @@ export function createRadarStore(options = {}) {
     eventIndex,
     activeAudit,
     auditLoading,
+    isStale,
     filteredTerminalPlans,
     comparedPlans,
     tickClock,
     refreshSnapshot,
     refreshVisitStats,
+    syncVisitCounterOnce,
     loadInspectorAuditForCurrentPlan,
     setView,
     setLayout,

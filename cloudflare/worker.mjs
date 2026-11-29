@@ -1,3 +1,5 @@
+import { resolveSafeGoRedirect } from "../packages/contracts/src/affiliates-catalog.js";
+
 function unavailable(message) {
   return Response.json({ error: message }, {
     status: 503,
@@ -16,7 +18,48 @@ function gitRef(value, fallback) {
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname !== "/data/products.json") {
+    const parsedUrl = new URL(request.url);
+    const { pathname } = parsedUrl;
+
+    if (pathname === "/go" || pathname.startsWith("/go/")) {
+      if (!["GET", "HEAD"].includes(request.method)) {
+        return new Response("Method not allowed", {
+          status: 405,
+          headers: { allow: "GET, HEAD", "cache-control": "no-store" }
+        });
+      }
+      const rawSegment = pathname === "/go" ? "" : pathname.slice(4);
+      if (rawSegment.includes("/")) {
+        return Response.json({ error: "Not found" }, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      let providerId = "";
+      try {
+        providerId = decodeURIComponent(rawSegment);
+      } catch {
+        return Response.json(
+          { error: "Malformed provider identifier" },
+          { status: 400, headers: { "cache-control": "no-store" } }
+        );
+      }
+      const redirect = resolveSafeGoRedirect(providerId, parsedUrl.searchParams);
+      if (!redirect.ok) {
+        return Response.json(
+          { error: redirect.error || "Invalid redirect request" },
+          { status: redirect.status || 400, headers: { "cache-control": "no-store" } }
+        );
+      }
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: redirect.location,
+          "cache-control": "no-store",
+          "x-robots-tag": "noindex, nofollow",
+          "x-content-type-options": "nosniff"
+        }
+      });
+    }
+
+    if (pathname !== "/data/products.json") {
       return env.ASSETS.fetch(request);
     }
     if (!["GET", "HEAD"].includes(request.method)) {

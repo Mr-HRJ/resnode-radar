@@ -90,7 +90,10 @@ export function parseUrlState(
   const view = VALID_VIEWS.includes(rawView) ? rawView : "terminal";
 
   const trackRaw = p.get("track") || p.get("cat") || "all";
-  const track = ["all", "home", "cn-opt", "landing", "vps"].includes(trackRaw) ? trackRaw : "all";
+  const trackNormalized = trackRaw === "residential" ? "home" : trackRaw;
+  const track = ["all", "home", "cn-opt", "landing", "vps"].includes(trackNormalized)
+    ? trackNormalized
+    : "all";
 
   const statusRaw = p.get("status") || DEFAULT_FILTERS.status;
   const status = ["available", "all", "unavailable", "unknown"].includes(statusRaw)
@@ -100,6 +103,9 @@ export function parseUrlState(
   const dealRaw = p.get("deal") || "all";
   const deal =
     dealRaw === "all" || dealRaw === "any" || PLAN_TAG_ORDER.includes(dealRaw) ? dealRaw : "all";
+
+  const rawBudget = p.get("budget") || "all";
+  const budget = rawBudget === "le25" ? "0-25" : rawBudget;
 
   const filters = {
     track,
@@ -118,7 +124,7 @@ export function parseUrlState(
     disk: p.get("disk") || "all",
     bandwidth: p.get("bw") || "all",
     traffic: p.get("traffic") || "all",
-    budget: p.get("budget") || "all",
+    budget,
     minPrice: p.get("minP") || "",
     maxPrice: p.get("maxP") || "",
     cycle: p.get("cycle") || "all",
@@ -148,6 +154,17 @@ export function parseUrlState(
     health: p.get("provHealth") || "all"
   };
 
+  const provSortRaw = p.get("provSort") || "recommended";
+  const providersSort = [
+    "recommended",
+    "available-desc",
+    "exact-desc",
+    "price-asc",
+    "name-asc"
+  ].includes(provSortRaw)
+    ? provSortRaw
+    : "recommended";
+
   // NOTE: ?cmp= stores savedKey (_key), whereas ?inspect= stores product.id
   const compareKeys = [...new Set(p.getAll("cmp").filter(Boolean))].slice(0, MAX_COMPARE);
   const compareOpen = p.get("compareOpen") === "1" && compareKeys.length > 0;
@@ -159,6 +176,7 @@ export function parseUrlState(
     filters,
     radar,
     providersFilter,
+    providersSort,
     compareKeys,
     compareOpen,
     inspectId
@@ -214,6 +232,9 @@ export function serializeUrlState(
   if (pv.feature !== "all") p.set("provFeature", pv.feature);
   if (pv.tag && pv.tag !== "all") p.set("provTag", pv.tag);
   if (pv.health !== "all") p.set("provHealth", pv.health);
+  if (state.providersSort && state.providersSort !== "recommended") {
+    p.set("provSort", state.providersSort);
+  }
 
   for (const key of (state.compareKeys || []).slice(0, MAX_COMPARE)) {
     p.append("cmp", key);
@@ -228,9 +249,10 @@ export function serializeUrlState(
   return url.href;
 }
 
-export function loadTheme(storage = globalThis.localStorage) {
+export function loadTheme(storage = undefined) {
   try {
-    const saved = storage?.getItem(THEME_KEY);
+    const resolvedStorage = storage === undefined ? globalThis.localStorage : storage;
+    const saved = resolvedStorage?.getItem(THEME_KEY);
     if (saved === "dark" || saved === "light") return saved;
   } catch {
     // ignore storage errors
@@ -238,23 +260,33 @@ export function loadTheme(storage = globalThis.localStorage) {
   return "light";
 }
 
-export function applyTheme(
-  theme,
-  storage = globalThis.localStorage,
-  doc = globalThis.document
-) {
+export function applyTheme(theme, storage = undefined, doc = undefined) {
   const next = theme === "dark" ? "dark" : "light";
   try {
-    doc?.documentElement?.setAttribute("data-theme", next);
-    doc?.documentElement?.classList?.toggle?.("dark", next === "dark");
-    storage?.setItem(THEME_KEY, next);
+    const resolvedDoc = doc === undefined ? globalThis.document : doc;
+    resolvedDoc?.documentElement?.setAttribute("data-theme", next);
+    resolvedDoc?.documentElement?.classList?.toggle?.("dark", next === "dark");
+  } catch {
+    // ignore DOM errors
+  }
+  try {
+    const resolvedStorage = storage === undefined ? globalThis.localStorage : storage;
+    resolvedStorage?.setItem(THEME_KEY, next);
   } catch {
     // ignore storage errors
   }
   return next;
 }
 
-const ALLOWED_ASSET_PREFIXES = ["data/v2/", "data/snapshots/", "data/products.json", "api/"];
+const ALLOWED_ASSET_DIR_PREFIXES = ["data/v2/", "data/snapshots/", "api/"];
+const ALLOWED_ASSET_EXACT_FILES = new Set(["data/products.json"]);
+
+function isAllowedAssetRelPath(relPath) {
+  return (
+    ALLOWED_ASSET_EXACT_FILES.has(relPath) ||
+    ALLOWED_ASSET_DIR_PREFIXES.some((prefix) => relPath.startsWith(prefix))
+  );
+}
 
 /**
  * Resolves a data or API relative path safely against the declared site base
@@ -273,9 +305,7 @@ export function resolveSiteAssetUrl(
     !cleanRel ||
     cleanRel.includes("..") ||
     cleanRel.includes("\\") ||
-    !ALLOWED_ASSET_PREFIXES.some(
-      (prefix) => cleanRel === prefix || cleanRel.startsWith(prefix)
-    )
+    !isAllowedAssetRelPath(cleanRel)
   ) {
     throw new Error(`Disallowed site asset path: ${String(relPath)}`);
   }
@@ -287,6 +317,14 @@ export function resolveSiteAssetUrl(
 
   if (resolved.origin !== pageUrl.origin || resolved.username || resolved.password) {
     throw new Error("Site asset resolution must remain same-origin");
+  }
+  const rootPath = siteRoot.pathname.endsWith("/") ? siteRoot.pathname : `${siteRoot.pathname}/`;
+  if (!resolved.pathname.startsWith(rootPath)) {
+    throw new Error("Site asset path escapes declared site base");
+  }
+  const canonicalRel = resolved.pathname.slice(rootPath.length);
+  if (canonicalRel.includes("..") || !isAllowedAssetRelPath(canonicalRel)) {
+    throw new Error(`Disallowed canonical site asset path: ${canonicalRel}`);
   }
   return resolved.href;
 }

@@ -1,9 +1,45 @@
 import { parse } from "node-html-parser";
 import { catalogUrlAllowed, cleanPublicUrl } from "./catalog-pages.js";
+import {
+  MAX_FETCH_RESPONSE_BYTES,
+  fetchSafeHttp,
+  isNativeNodeFetch,
+  readResponseTextWithCap,
+  validateSafeFetchDestination,
+  validateSafeFetchUrl
+} from "../transport/safe-fetch.js";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 const outOfStockRe = /\bOut of Stock\b|\bSold Out\b|已售罄|售罄|缺货|无库存|無庫存/i;
 const inviteOnlyRe = /\binvit(?:e|ation)\s+code\b|邀请码|邀請碼/i;
+
+const PREFIX_CURRENCY_MAP = {
+  "CA$": "CAD",
+  "C$": "CAD",
+  "AU$": "AUD",
+  "A$": "AUD",
+  "HK$": "HKD",
+  "NT$": "TWD",
+  "US$": "USD",
+  "S$": "SGD",
+  "€": "EUR",
+  "£": "GBP",
+  "¥": "CNY",
+  "￥": "CNY",
+  RMB: "CNY",
+  $: "USD"
+};
+
+function resolveCurrency(prefixRaw, suffixRaw) {
+  if (suffixRaw) {
+    const code = suffixRaw.toUpperCase();
+    return code === "RMB" ? "CNY" : code;
+  }
+  const prefix = String(prefixRaw ?? "").trim().toUpperCase();
+  if (Object.hasOwn(PREFIX_CURRENCY_MAP, prefix)) return PREFIX_CURRENCY_MAP[prefix];
+  if (/^[A-Z]{3}$/.test(prefix)) return prefix;
+  return "USD";
+}
 
 export function parseWhmcsConfProduct(html, plan = {}) {
   const root = parse(String(html ?? ""));
@@ -25,12 +61,15 @@ export function parseWhmcsConfProduct(html, plan = {}) {
   const locLine = field("Location") || "";
 
   const priceMatches = [
-    ...text.matchAll(/(?:US\$|CA\$|C\$|HK\$|A\$|[¥￥$€£])\s*([\d,]+(?:\.\d+)?)\s*(USD|CNY|EUR|GBP|CAD|AUD|HKD|JPY|TWD|SGD)?\s*(Monthly|Quarterly|Semi-Annually|Annually|Biennially|Triennially|月付|季付|半年付|年付)?/gi)
+    ...text.matchAll(
+      /(?:(?<![A-Z])(US\$|CA\$|C\$|AU\$|A\$|HK\$|NT\$|S\$)|([¥￥$€£])|\b(USD|CNY|RMB|EUR|GBP|CAD|AUD|HKD|JPY|TWD|SGD)\b)\s*([\d,]+(?:\.\d+)?)\s*(USD|CNY|RMB|EUR|GBP|CAD|AUD|HKD|JPY|TWD|SGD)?\s*(Monthly|Quarterly|Semi-Annually|Annually|Biennially|Triennially|月付|季付|半年付|年付)?/gi
+    )
   ]
     .map((m) => {
-      const amount = Number(m[1].replace(/,/g, ""));
-      const currency = (m[2] || (m[0].includes("€") ? "EUR" : m[0].includes("£") ? "GBP" : /[¥￥]/.test(m[0]) ? "CNY" : "USD")).toUpperCase();
-      const period = clean(m[3]);
+      const prefix = m[1] || m[2] || m[3] || "$";
+      const amount = Number(m[4].replace(/,/g, ""));
+      const currency = resolveCurrency(prefix, m[5]);
+      const period = clean(m[6]);
       if (!Number.isFinite(amount) || amount <= 0 || !period) return null;
       return { amount, currency, period, label: `${currency} ${amount} ${period}` };
     })
@@ -75,7 +114,37 @@ function extractCookies(response) {
 }
 
 export async function monitorWhmcsPidWatch(source, helpers) {
-  const { waitForRequestSlot, userAgent, isAntiBotResult, baseRecord, blockedRecord, errorRecord, fetchImpl = fetch } = helpers;
+  const {
+    waitForRequestSlot,
+    userAgent,
+    isAntiBotResult,
+    baseRecord,
+    blockedRecord,
+    errorRecord,
+    fetchImpl = fetch,
+    lookupImpl,
+    allowUnresolvedForMockFetch
+  } = helpers;
+  const usesRealNetwork = isNativeNodeFetch(fetchImpl);
+  const allowUnresolved = Boolean(
+    allowUnresolvedForMockFetch === true &&
+      !usesRealNetwork &&
+      typeof fetchImpl === "function" &&
+      fetchImpl !== globalThis.fetch
+  );
+  const validateTarget = async (url, initialUrl = undefined) => {
+    if (lookupImpl || usesRealNetwork) {
+      await validateSafeFetchDestination(url, {
+        initialUrl,
+        source,
+        allowLoopback: false,
+        allowUnresolvedForMockFetch: allowUnresolved,
+        ...(lookupImpl ? { lookupImpl } : {})
+      });
+    } else {
+      validateSafeFetchUrl(url, { initialUrl, source, allowLoopback: false });
+    }
+  };
   const plans = Array.isArray(source.plans) ? source.plans : [];
   if (plans.length === 0) {
     return [errorRecord(source, new Error("whmcs_pid_watch source has no configured plans"))];
@@ -96,21 +165,37 @@ export async function monitorWhmcsPidWatch(source, helpers) {
     const addUrl = addUrlObj.href;
 
     try {
+      await validateTarget(addUrl);
       await waitForRequestSlot(addUrl, source.requestIntervalMs ?? 2000, source.signal);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 20000);
       let res;
       let html = "";
       try {
-        res = await fetchImpl(addUrl, {
-          headers: {
-            "user-agent": userAgent,
-            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-          },
-          redirect: "manual",
-          signal: source.signal ? AbortSignal.any([controller.signal, source.signal]) : controller.signal
-        });
-        html = await res.text();
+        const requestSignal = source.signal
+          ? AbortSignal.any([controller.signal, source.signal])
+          : controller.signal;
+        res = usesRealNetwork
+          ? await fetchSafeHttp(addUrl, {
+              source,
+              allowLoopback: false,
+              ...(lookupImpl ? { lookupImpl } : {}),
+              maxBytes: MAX_FETCH_RESPONSE_BYTES,
+              headers: {
+                "user-agent": userAgent,
+                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+              },
+              signal: requestSignal
+            })
+          : await fetchImpl(addUrl, {
+              headers: {
+                "user-agent": userAgent,
+                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+              },
+              redirect: "manual",
+              signal: requestSignal
+            });
+        html = await readResponseTextWithCap(res);
       } finally {
         clearTimeout(timeout);
       }
@@ -147,6 +232,7 @@ export async function monitorWhmcsPidWatch(source, helpers) {
         }
 
         if (/confproduct/i.test(nextUrl)) {
+          await validateTarget(nextUrl, addUrl);
           const cookieHeader = extractCookies(res);
           await waitForRequestSlot(nextUrl, source.requestIntervalMs ?? 2000, source.signal);
           const c2 = new AbortController();
@@ -154,16 +240,33 @@ export async function monitorWhmcsPidWatch(source, helpers) {
           let confRes;
           let confHtml = "";
           try {
-            confRes = await fetchImpl(nextUrl, {
-              headers: {
-                "user-agent": userAgent,
-                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                ...(cookieHeader ? { cookie: cookieHeader } : {})
-              },
-              redirect: "manual",
-              signal: source.signal ? AbortSignal.any([c2.signal, source.signal]) : c2.signal
-            });
-            confHtml = await confRes.text();
+            const confSignal = source.signal
+              ? AbortSignal.any([c2.signal, source.signal])
+              : c2.signal;
+            confRes = usesRealNetwork
+              ? await fetchSafeHttp(nextUrl, {
+                  initialUrl: addUrl,
+                  source,
+                  allowLoopback: false,
+                  ...(lookupImpl ? { lookupImpl } : {}),
+                  maxBytes: MAX_FETCH_RESPONSE_BYTES,
+                  headers: {
+                    "user-agent": userAgent,
+                    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    ...(cookieHeader ? { cookie: cookieHeader } : {})
+                  },
+                  signal: confSignal
+                })
+              : await fetchImpl(nextUrl, {
+                  headers: {
+                    "user-agent": userAgent,
+                    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    ...(cookieHeader ? { cookie: cookieHeader } : {})
+                  },
+                  redirect: "manual",
+                  signal: confSignal
+                });
+            confHtml = await readResponseTextWithCap(confRes);
           } finally {
             clearTimeout(t2);
           }

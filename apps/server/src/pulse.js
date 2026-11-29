@@ -1,13 +1,21 @@
-import { readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { LatestPointerSchema } from "@resnode-radar/contracts/schemas";
 
 /**
- * Non-blocking async reader for `data/v2/latest.json` with mtime/TTL caching.
- * Never touches SQLite or blocks the HTTP main event loop.
+ * Non-blocking async reader for `data/v2/latest.json` with atomic fd-stat/TTL caching.
+ * Never touches SQLite or blocks the HTTP main event loop, and computes cache signatures
+ * strictly from the opened file handle so atomic replacements between stat() and open()
+ * can never cache pointer B under pointer A's inode signature.
  */
-export function createPulseReader({ latestJsonPath = "data/v2/latest.json", ttlMs = 500 } = {}) {
+export function createPulseReader({
+  latestJsonPath = "data/v2/latest.json",
+  ttlMs = 500,
+  fsOps = null
+} = {}) {
+  const statFn = fsOps?.stat || stat;
+  const openFn = fsOps?.open || open;
   let cachedPointer = null;
-  let cachedMtimeMs = -1;
+  let cachedFileSig = "";
   let lastCheckedMs = 0;
 
   return async function readPulsePointer() {
@@ -16,20 +24,33 @@ export function createPulseReader({ latestJsonPath = "data/v2/latest.json", ttlM
       return cachedPointer;
     }
     try {
-      const st = await stat(latestJsonPath);
-      lastCheckedMs = now;
-      if (cachedPointer && st.mtimeMs === cachedMtimeMs) {
-        return cachedPointer;
+      if (cachedPointer) {
+        const st = await statFn(latestJsonPath);
+        const fastSig = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+        if (fastSig === cachedFileSig) {
+          lastCheckedMs = now;
+          return cachedPointer;
+        }
       }
-      const raw = await readFile(latestJsonPath, "utf8");
+      const fh = await openFn(latestJsonPath, "r");
+      let openedStat;
+      let raw;
+      try {
+        openedStat = await fh.stat();
+        raw = await fh.readFile({ encoding: "utf8" });
+      } finally {
+        await fh.close();
+      }
       const parsed = LatestPointerSchema.parse(JSON.parse(raw));
       cachedPointer = parsed;
-      cachedMtimeMs = st.mtimeMs;
+      cachedFileSig = `${openedStat.dev}:${openedStat.ino}:${openedStat.size}:${openedStat.mtimeMs}`;
+      lastCheckedMs = now;
       return parsed;
     } catch (err) {
+      cachedPointer = null;
+      cachedFileSig = "";
+      lastCheckedMs = 0;
       if (err?.code === "ENOENT") {
-        cachedPointer = null;
-        cachedMtimeMs = -1;
         return null;
       }
       throw err;

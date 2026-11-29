@@ -166,6 +166,28 @@ test("hhost maps unlimited, counted and sold-out stock", () => {
   assert.equal(sold.stockCount, 0);
   assert.equal(disabled.status, "unknown");
   assert.equal(disabled.region, "日本");
+  const [emptyStock, unconfirmedStock] = run("hhost", HH, {
+    HK: {
+      1: {
+        name: "HK",
+        ip_groups: [
+          {
+            id: 1,
+            group_name: "BGP",
+            disabled: 0,
+            plans: [
+              hhPlan({ id: 50, stock: {} }),
+              hhPlan({ id: 51, stock: { unlimited: false } })
+            ]
+          }
+        ]
+      }
+    }
+  });
+  assert.equal(emptyStock.status, "unknown");
+  assert.equal(emptyStock.stockCount, null);
+  assert.equal(unconfirmedStock.status, "unknown");
+  assert.equal(unconfirmedStock.stockCount, null);
   assert.throws(() => run("hhost", HH, { HK: { 1: { name: "x", ip_groups: [{ plans: [hhPlan({ price: "5" })] }] } } }), /plan schema/);
   assert.throws(() => run("hhost", HH, {}), /schema changed/);
 });

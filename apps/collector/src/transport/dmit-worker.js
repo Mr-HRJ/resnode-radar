@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { collectDmitPlans, dmitUrl } from "../adapters/dmit-catalog.js";
+import { fetchSafeHttp, isNativeNodeFetch } from "./safe-fetch.js";
 
 // A measured Chrome 150 macOS profile that was verified against the official
 // storefront. Keep its UA, TLS extensions and HTTP/2 settings together.
@@ -57,10 +58,19 @@ async function main() {
             html = Buffer.concat(chunks).toString("utf8");
           } finally { await response.close(); }
         } else {
-          const response = await fetch(url, { redirect: "manual", signal: requestSignal, headers: {
-            "user-agent": "Mozilla/5.0 ResNodeRadar/0.2 (+https://github.com/Mr-HRJ/resnode-radar)", accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+          const dmitHeaders = {
+            "user-agent": "Mozilla/5.0 ResNodeRadar/0.2 (+https://github.com/Mr-HRJ/resnode-radar)",
+            accept: "text/html,application/xhtml+xml,*/*;q=0.8",
             ...(cookies.size ? { cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; ") } : {})
-          } });
+          };
+          const response = isNativeNodeFetch(globalThis.fetch)
+            ? await fetchSafeHttp(url, {
+                headers: dmitHeaders,
+                allowLoopback: false,
+                maxBytes: 8 * 1024 * 1024,
+                signal: requestSignal
+              })
+            : await fetch(url, { redirect: "manual", signal: requestSignal, headers: dmitHeaders });
           for (const entry of response.headers.getSetCookie()) {
             const cookie = entry.split(";", 1)[0], separator = cookie.indexOf("=");
             if (separator > 0) cookies.set(cookie.slice(0, separator), cookie.slice(separator + 1));

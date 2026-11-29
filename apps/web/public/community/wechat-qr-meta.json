@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-11-28T23:57:00.000Z",
+  "expiresAt": "2026-12-05T15:59:59.000Z",
+  "groups": {
+    "1": {
+      "file": "wechat-group-1.png",
+      "groupName": "VPS雷达交流1群",
+      "sha256": "cac9a2ed7babc53e63eae9ec5d10146b0ff34a5565dd2d9d64b7a5d54a74a6a4",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "2": {
+      "file": "wechat-group-2.png",
+      "groupName": "VPS雷达交流2群",
+      "sha256": "875b739058079ece608aa4cfd67546c29bb7354ce6ddacf526a7d0b9856afdfa",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "3": {
+      "file": "wechat-group-3.png",
+      "groupName": "VPS雷达交流3群",
+      "sha256": "9822bd8191c6aad3609abf4f9a63f4853b89c194eab9685e6be3110af92d0310",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "4": {
+      "file": "wechat-group-4.png",
+      "groupName": "VPS雷达交流4群",
+      "sha256": "e58378c94ad233915f16fd854e1ae136b347bbf60e1afb52e9fd08c4afd24c83",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "5": {
+      "file": "wechat-group-5.png",
+      "groupName": "VPS雷达交流5群",
+      "sha256": "5037a4720077d51334b69cd20fe435b6f90dd5b448af11083b020519df0e3075",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "6": {
+      "file": "wechat-group-6.png",
+      "groupName": "VPS雷达交流6群",
+      "sha256": "fead661f05c170277bf32b6c481798f2fae05d5b05fe2213c489b1306314d148",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "7": {
+      "file": "wechat-group-7.png",
+      "groupName": "VPS雷达交流7群",
+      "sha256": "a0e3503ce957d30e7b73941e160d9bbe8478e4d24daae4e1c1152de501dbe184",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "8": {
+      "file": "wechat-group-8.png",
+      "groupName": "VPS雷达交流8群",
+      "sha256": "76ea38ca25c48018842629e70e35d156ee4b8a08d1eaf389f61c09c851b27e42",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    },
+    "9": {
+      "file": "wechat-group-9.png",
+      "groupName": "VPS雷达交流9群",
+      "sha256": "6fabd448a90c0d04a05c77e3d3c649bd9b9f737589e80701ac4794dd25c2d0a3",
+      "exportedAt": "2026-11-28T23:57:00.000Z",
+      "expiresAt": "2026-12-05T15:59:59.000Z"
+    }
+  }
+}

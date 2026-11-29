@@ -29,7 +29,7 @@ function publicUrl(value) {
   try {
     const url = new URL(value);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
-    if (!/^#\/(?:buy|order|configure)\/[a-z0-9_-]+\/?$/i.test(url.hash)) url.hash = "";
+    if (!/^#\/[^\s]+$/.test(url.hash)) url.hash = "";
     url.searchParams.sort();
     return url.href;
   } catch {
@@ -77,21 +77,46 @@ function orderIdentity(record) {
   const identifiers = [...url.searchParams].filter(([key]) =>
     ["pid", "product_id", "productid", "plan_id", "package_id"].includes(key)
   );
-  if (identifiers.length) return JSON.stringify([url.origin, url.pathname, identifiers]);
+  if (identifiers.length) {
+    return JSON.stringify([
+      url.origin,
+      url.pathname,
+      ...(url.hash.startsWith("#/") ? [url.hash] : []),
+      identifiers
+    ]);
+  }
   const pages = [record.sourceUrl, record.raw?.catalogPage, record.raw?.sourcePageUrl].map(
     publicUrl
   );
+  if (url.hash.startsWith("#/")) {
+    const hashRoute = url.hash.slice(1);
+    const qIndex = hashRoute.indexOf("?");
+    if (qIndex !== -1) {
+      const routePart = hashRoute.slice(0, qIndex);
+      const hashParams = new URLSearchParams(hashRoute.slice(qIndex + 1));
+      hashParams.sort();
+      const hashIdentifiers = [...hashParams].filter(([key]) =>
+        ["pid", "product_id", "productid", "plan_id", "package_id"].includes(key)
+      );
+      if (hashIdentifiers.length) {
+        return JSON.stringify([url.origin, url.pathname, routePart, hashIdentifiers]);
+      }
+      const normalizedHashOrder = `${url.origin}${url.pathname}${url.search}#${routePart}?${hashParams.toString()}`;
+      if (pages.includes(order) && !/^#\/(?:buy|order|configure)\//i.test(url.hash)) return null;
+      return normalizedHashOrder;
+    }
+    if (pages.includes(order) && !/^#\/(?:buy|order|configure)\//i.test(url.hash)) return null;
+    return order;
+  }
   if (pages.includes(order) && !/\/order\/[^/]+\/?$/i.test(url.pathname)) return null;
   return order;
 }
 
 function samePlan(before, after) {
   if (!fallbackKey(before) || fallbackKey(before) !== fallbackKey(after)) return false;
-  if (before.id !== after.id) {
-    const oldOrder = orderIdentity(before);
-    const newOrder = orderIdentity(after);
-    if (oldOrder && newOrder && oldOrder !== newOrder) return false;
-  }
+  const oldOrder = orderIdentity(before);
+  const newOrder = orderIdentity(after);
+  if (oldOrder && newOrder && oldOrder !== newOrder) return false;
   for (const field of ["providerId", "provider", "adapter", "region", "hardware", "bandwidth"]) {
     if (text(before[field]) && text(after[field]) && text(before[field]) !== text(after[field])) {
       return false;

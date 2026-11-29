@@ -1,35 +1,19 @@
-import { existsSync, readFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import ElementPlus from "unplugin-element-plus/vite";
+import { createLocalDataHandler } from "./local-data-middleware.js";
 
 const webRoot = fileURLToPath(new URL("./", import.meta.url));
+const appRoot = resolve(webRoot);
 const repoRoot = resolve(webRoot, "../..");
 
 function localDataMiddleware() {
   return {
     name: "resnode-radar-local-data",
     configureServer(server) {
-      server.middlewares.use((req, res, next) => {
-        const urlPath = (req.url || "").split("?")[0];
-        if (!urlPath.startsWith("/data/")) return next();
-        const rel = urlPath.replace(/^\/+/, "");
-        if (rel.includes("..") || rel.endsWith(".sqlite") || rel.includes("/.")) {
-          res.statusCode = 403;
-          res.end("Forbidden");
-          return;
-        }
-        const target = join(repoRoot, rel);
-        if (!existsSync(target)) return next();
-        res.setHeader(
-          "Content-Type",
-          extname(target) === ".json" ? "application/json; charset=utf-8" : "application/octet-stream"
-        );
-        res.setHeader("Cache-Control", "no-store");
-        res.end(readFileSync(target));
-      });
+      server.middlewares.use(createLocalDataHandler(repoRoot));
     }
   };
 }
@@ -38,6 +22,28 @@ export default defineConfig({
   root: webRoot,
   base: "./",
   plugins: [vue(), ElementPlus(), localDataMiddleware()],
+  server: {
+    fs: {
+      strict: true,
+      allow: [
+        appRoot,
+        resolve(repoRoot, "packages/contracts"),
+        resolve(repoRoot, "node_modules")
+      ],
+      deny: [
+        ".env",
+        ".env.*",
+        "**/.env*",
+        "*.{crt,pem}",
+        "**/.git/**",
+        "**/.sqlite*",
+        "**/*.sqlite*",
+        "**/*.lock",
+        "**/data/v2/journal.json",
+        "**/.local/**"
+      ]
+    }
+  },
   resolve: {
     alias: {
       "@resnode-radar/contracts": resolve(repoRoot, "packages/contracts/src/index.js")

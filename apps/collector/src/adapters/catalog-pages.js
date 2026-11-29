@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { parse } from "node-html-parser";
 
-const pricePattern = /(?:US\$|CA\$|C\$|HK\$|A\$|[¥￥$€£]|\b(?:USD|CNY|CAD|EUR|GBP|HKD|RMB)\b)\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*(?:元|USD\b|CNY\b|CAD\b|EUR\b|GBP\b|HKD\b)/i;
+const pricePattern = /(?:US\$|CA\$|C\$|HK\$|NT\$|A\$|[¥￥$€£]|\b(?:USD|CNY|CAD|EUR|GBP|HKD|RMB)\b)\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*(?:€|£|元|USD\b|CNY\b|CAD\b|EUR\b|GBP\b|HKD\b)/i;
 const specsPattern = /\b(?:vCPU|vCore|CPU|RAM|Storage|DDR[345]|KVM|VDS|VPS|NVMe|SSD|HDD)\b|\d\s*(?:GB|MB|TB|G)[\s/]|内存|記憶體|云服务器|雲伺服器|虚拟服务器/i;
 const excludedPattern = /独立服务器|獨立伺服器|独服|獨服|裸金属|bare\s*metal|dedicated\s*server|域名注册|域名註冊|domain\s*registration|reseller\s*hosting|shared\s*hosting|cpanel\s*hosting|SSL\s*certificates/i;
 const nonProductNamePattern = /^(?:Additional Services|Simple pricing|Popular Plans|Configuration|VPS Plans & Pricing)$/i;
@@ -157,6 +157,32 @@ function candidates(root, base) {
   return remaining.filter((node) => leaves.includes(node) || !remaining.some((other) => other !== node && contains(node, other) && specsPattern.test(clean(other.text)) && pricePattern.test(clean(other.text))));
 }
 
+function parseLocalizedAmount(numeric) {
+  if (!numeric) return NaN;
+  // US/English thousands grouping: 1,234 or 1,234,567 or 1,234.56
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(numeric)) {
+    return Number(numeric.replace(/,/g, ""));
+  }
+  // European thousands grouping with decimal comma or multi-dot grouping: 1.234,56 or 1.234.567
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(numeric)) {
+    if (numeric.includes(",") || (numeric.match(/\./g)?.length ?? 0) >= 2) {
+      return Number(numeric.replace(/\./g, "").replace(",", "."));
+    }
+  }
+  // Plain European decimal comma: 2,20 or 1234,56
+  if (/^\d+,\d{1,2}$/.test(numeric)) {
+    return Number(numeric.replace(",", "."));
+  }
+  // Mixed separators fallback: treat rightmost separator as decimal
+  if (numeric.includes(".") && numeric.includes(",")) {
+    if (numeric.lastIndexOf(",") > numeric.lastIndexOf(".")) {
+      return Number(numeric.replace(/\./g, "").replace(",", "."));
+    }
+    return Number(numeric.replace(/,/g, ""));
+  }
+  return Number(numeric.replace(/,/g, ""));
+}
+
 export function parseCatalogPage(source, result, helpers) {
   const { baseRecord } = helpers;
   const root = parse(result.html);
@@ -180,7 +206,7 @@ export function parseCatalogPage(source, result, helpers) {
     const priceMatch = (pricePattern.test(priceText) ? priceText : value).match(pricePattern);
     if (!priceMatch) continue;
     const numeric = priceMatch[0].match(/[0-9][0-9,.]*/)?.[0] ?? "";
-    const amount = Number(/^\d+,\d{1,2}$/.test(numeric) ? numeric.replace(",", ".") : numeric.replace(/,/g, ""));
+    const amount = parseLocalizedAmount(numeric);
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const cycleNode = clean(node.querySelector(source.cycleSelector || ".price-cycle, .cycle, .billing-cycle, .price-period, .text-small.text-muted")?.text);
     const priceNote = source.priceNoteSelector ? clean(node.querySelector(source.priceNoteSelector)?.text) : "";

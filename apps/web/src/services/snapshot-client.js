@@ -12,6 +12,7 @@ export const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 export const SNAPSHOT_TIMEOUT_MS = 20_000;
 export const PULSE_TIMEOUT_MS = 5_000;
 export const FRAME_SLICE_BUDGET_MS = 8;
+export const MAX_AUDIT_CACHE_ENTRIES = 64;
 
 function requestError(err, signal) {
   return {
@@ -30,9 +31,22 @@ function requestError(err, signal) {
   };
 }
 
+function isCompactV2Like(payload) {
+  return Boolean(
+    payload &&
+      typeof payload === "object" &&
+      (payload.schemaVersion === 2 ||
+        (payload.sources !== undefined &&
+          payload.sources !== null &&
+          typeof payload.sources === "object" &&
+          !Array.isArray(payload.sources)))
+  );
+}
+
 export function validV1Snapshot(payload) {
   if (
     !payload ||
+    isCompactV2Like(payload) ||
     payload.schemaVersion !== 1 ||
     typeof payload.generatedAt !== "string" ||
     !Number.isFinite(Date.parse(payload.generatedAt)) ||
@@ -143,7 +157,9 @@ export async function fetchSnapshot(
     signal,
     timeoutMs = SNAPSHOT_TIMEOUT_MS,
     nowMs = Date.now(),
-    fetchImpl = globalThis.fetch
+    fetchImpl = globalThis.fetch,
+    expectedSnapshotId = null,
+    requireV1 = false
   } = {}
 ) {
   const requestSignal = AbortSignal.any([
@@ -194,7 +210,25 @@ export async function fetchSnapshot(
   }
 
   let fullShaped;
-  if (rawPayload && rawPayload.schemaVersion === 2) {
+  if (requireV1) {
+    if (isCompactV2Like(rawPayload)) {
+      throw {
+        code: "SCHEMA",
+        status: response.status,
+        message: "v1 回退快照端点返回了 v2 压缩结构，已拒绝按 v1 协议加载",
+        detail: `Expected v1 snapshot, got compact v2 payload (schemaVersion=${rawPayload?.schemaVersion ?? "unknown"})`
+      };
+    }
+    if (!validV1Snapshot(rawPayload)) {
+      throw {
+        code: "SCHEMA",
+        status: response.status,
+        message: "快照数据结构不符合监控契约（版本、时间或记录格式异常）",
+        detail: "Malformed v1 snapshot schema"
+      };
+    }
+    fullShaped = rawPayload;
+  } else if (rawPayload && rawPayload.schemaVersion === 2) {
     try {
       fullShaped = decodeCompactSnapshot(rawPayload);
     } catch (err) {
@@ -205,6 +239,21 @@ export async function fetchSnapshot(
         detail: err instanceof Error ? err.message : "Malformed v2 snapshot"
       };
     }
+    if (expectedSnapshotId && fullShaped.v2SnapshotId !== expectedSnapshotId) {
+      throw {
+        code: "SNAPSHOT_MISMATCH",
+        status: response.status,
+        message: "快照批次标识与最新指针不一致，已拒绝加载失配快照",
+        detail: `Snapshot ID mismatch: expected ${expectedSnapshotId}, got ${fullShaped.v2SnapshotId}`
+      };
+    }
+  } else if (expectedSnapshotId) {
+    throw {
+      code: "SNAPSHOT_MISMATCH",
+      status: response.status,
+      message: "快照协议版本与指针不一致，已拒绝加载失配快照",
+      detail: `Expected v2 snapshot ${expectedSnapshotId}, got schemaVersion ${rawPayload?.schemaVersion ?? "unknown"}`
+    };
   } else if (validV1Snapshot(rawPayload)) {
     fullShaped = rawPayload;
   } else {
@@ -284,22 +333,74 @@ export async function loadRadarSnapshot({
 
   const resolve = (rel) => resolveSiteAssetUrl(rel, { doc, locationHref });
 
-  // Step 1: Probe /api/v1/pulse -> fallback to data/v2/latest.json, validating strictly via LatestPointerSchema
-  let pointer = null;
-  let pulseStats = null;
-  let pulseReached = false;
+  async function readPointer() {
+    let ptr = null;
+    let stats = null;
+    let reached = false;
 
-  const pulseRes = await tryFetchJson(resolve("api/v1/pulse"), { signal, fetchImpl });
-  if (pulseRes.ok) {
-    pointer = parsePointerOrThrow(pulseRes.data);
-    pulseStats = isValidVisitStats(pulseRes.data?.stats) ? pulseRes.data.stats : null;
-    pulseReached = true;
-  } else {
-    const latestRes = await tryFetchJson(resolve("data/v2/latest.json"), { signal, fetchImpl });
-    if (latestRes.ok) {
-      pointer = parsePointerOrThrow(latestRes.data);
+    const pulseRes = await tryFetchJson(resolve("api/v1/pulse"), { signal, fetchImpl });
+    if (pulseRes.ok) {
+      ptr = parsePointerOrThrow(pulseRes.data);
+      stats = isValidVisitStats(pulseRes.data?.stats) ? pulseRes.data.stats : null;
+      reached = true;
+    } else {
+      const latestRes = await tryFetchJson(resolve("data/v2/latest.json"), { signal, fetchImpl });
+      if (latestRes.ok) {
+        ptr = parsePointerOrThrow(latestRes.data);
+      }
     }
+    return { pointer: ptr, pulseStats: stats, pulseReached: reached };
   }
+
+  async function loadValidatedV1(stats = null) {
+    const v1Data = await fetchSnapshot(resolve("data/products.json"), {
+      signal,
+      nowMs,
+      fetchImpl,
+      requireV1: true
+    });
+    const v1Id = `v1_${v1Data.payload.generatedAt}`;
+    if (currentSnapshotId && currentSnapshotId === v1Id) {
+      return { unchanged: true, mode: "v1", snapshotId: v1Id, stats };
+    }
+    return {
+      unchanged: false,
+      mode: "v1",
+      snapshotId: v1Id,
+      stats,
+      ...v1Data
+    };
+  }
+
+  async function fetchVerifiedV2(activePointer, activeStats) {
+    const snapUrl = resolve(
+      activePointer.snapshotPath || `data/snapshots/${activePointer.snapshotId}/snapshot.json`
+    );
+    const v2Data = await fetchSnapshot(snapUrl, {
+      signal,
+      nowMs,
+      fetchImpl,
+      expectedSnapshotId: activePointer.snapshotId
+    });
+    if (v2Data.payload.v2SnapshotId !== activePointer.snapshotId) {
+      throw {
+        code: "SNAPSHOT_MISMATCH",
+        status: 200,
+        message: "快照批次标识与最新指针不一致，已拒绝加载失配快照",
+        detail: `Snapshot ID mismatch: expected ${activePointer.snapshotId}, got ${v2Data.payload.v2SnapshotId}`
+      };
+    }
+    return {
+      unchanged: false,
+      mode: "v2",
+      snapshotId: activePointer.snapshotId,
+      stats: activeStats,
+      ...v2Data
+    };
+  }
+
+  // Step 1: Probe /api/v1/pulse -> fallback to data/v2/latest.json, validating strictly via LatestPointerSchema
+  const { pointer, pulseStats, pulseReached } = await readPointer();
 
   // Step 2: Check v1-fallback or missing v2 pointer
   let useV1Fallback = !pointer || pointer.mode === "v1-fallback";
@@ -313,7 +414,8 @@ export async function loadRadarSnapshot({
         const v1Data = await fetchSnapshot(resolve("data/products.json"), {
           signal,
           nowMs,
-          fetchImpl
+          fetchImpl,
+          requireV1: true
         });
         if (
           Date.parse(v1Data.payload.generatedAt) >
@@ -335,22 +437,7 @@ export async function loadRadarSnapshot({
   }
 
   if (useV1Fallback) {
-    const v1Data = await fetchSnapshot(resolve("data/products.json"), {
-      signal,
-      nowMs,
-      fetchImpl
-    });
-    const v1Id = `v1_${v1Data.payload.generatedAt}`;
-    if (currentSnapshotId && currentSnapshotId === v1Id) {
-      return { unchanged: true, mode: "v1", snapshotId: v1Id, stats: pulseStats };
-    }
-    return {
-      unchanged: false,
-      mode: "v1",
-      snapshotId: v1Id,
-      stats: pulseStats,
-      ...v1Data
-    };
+    return loadValidatedV1(pulseStats);
   }
 
   // Step 3: v2 immutable snapshot load (skip if snapshotId unchanged!)
@@ -363,35 +450,78 @@ export async function loadRadarSnapshot({
     };
   }
 
-  const snapUrl = resolve(
-    pointer.snapshotPath || `data/snapshots/${pointer.snapshotId}/snapshot.json`
-  );
-  const v2Data = await fetchSnapshot(snapUrl, { signal, nowMs, fetchImpl });
-  return {
-    unchanged: false,
-    mode: "v2",
-    snapshotId: pointer.snapshotId,
-    stats: pulseStats,
-    ...v2Data
-  };
+  try {
+    return await fetchVerifiedV2(pointer, pulseStats);
+  } catch (err) {
+    if (signal?.aborted || err?.code === "ABORTED") throw err;
+    if (err?.code === "HTTP" && err?.status === 404) {
+      // Immutable v2 snapshot returned 404 (race with GC/cutover): re-read pointer once before falling back to v1.
+      let retry = null;
+      try {
+        retry = await readPointer();
+      } catch (ptrErr) {
+        if (signal?.aborted || ptrErr?.code === "ABORTED") throw ptrErr;
+        retry = null;
+      }
+      const nextPointer = retry?.pointer || null;
+      const nextStats = retry?.pulseStats ?? pulseStats;
+
+      if (nextPointer && nextPointer.mode === "v2") {
+        if (currentSnapshotId && nextPointer.snapshotId === currentSnapshotId) {
+          return {
+            unchanged: true,
+            mode: "v2",
+            snapshotId: nextPointer.snapshotId,
+            stats: nextStats
+          };
+        }
+        if (nextPointer.snapshotId !== pointer.snapshotId) {
+          try {
+            return await fetchVerifiedV2(nextPointer, nextStats);
+          } catch (retryErr) {
+            if (signal?.aborted || retryErr?.code === "ABORTED") throw retryErr;
+            // Recovery still failed (404/mismatch/error) -> fall back to validated v1 below
+          }
+        }
+      }
+      return loadValidatedV1(nextStats);
+    }
+    throw err;
+  }
 }
 
 /**
  * Fetches per-source audit shard (`raw`, `attempts`, `observations`) on demand when
- * the user opens the Inspector drawer. Throws `code: "AUDIT_EXPIRED"` on HTTP 404.
+ * the user opens the Inspector drawer. Throws `code: "AUDIT_EXPIRED"` on HTTP 404
+ * and `code: "AUDIT_MISMATCH"` if shard identity does not match the requested snapshot/source.
  */
 export async function fetchSourceAudit({
   snapshotId,
   sourceId,
   signal,
   cache = null,
+  getActiveSnapshotId = null,
+  maxCacheEntries = MAX_AUDIT_CACHE_ENTRIES,
   doc = globalThis.document,
   locationHref = globalThis.window?.location?.href || "https://vpsld.com/",
   fetchImpl = globalThis.fetch
 } = {}) {
   if (!snapshotId || !sourceId || snapshotId.startsWith("v1_")) return null;
+  if (signal?.aborted) throw requestError(signal.reason, signal);
+  const isRequestedSnapshotActive = () =>
+    typeof getActiveSnapshotId !== "function" || getActiveSnapshotId() === snapshotId;
+  if (!isRequestedSnapshotActive()) return null;
+
   const cacheKey = `${snapshotId}:${sourceId}`;
-  if (cache?.has(cacheKey)) return cache.get(cacheKey);
+  if (cache?.has(cacheKey)) {
+    const hit = cache.get(cacheKey);
+    if (hit?.snapshotId === snapshotId && hit?.sourceId === sourceId) {
+      cache.delete(cacheKey);
+      cache.set(cacheKey, hit);
+      return hit;
+    }
+    cache.delete(cacheKey);
+  }
 
   const safeSnap = encodeURIComponent(snapshotId);
   const safeSrc = encodeURIComponent(sourceId);
@@ -410,6 +540,10 @@ export async function fetchSourceAudit({
   } catch (err) {
     throw requestError(err, reqSignal);
   }
+  if (signal?.aborted || reqSignal.aborted) {
+    const activeSig = signal?.aborted ? signal : reqSignal;
+    throw requestError(activeSig.reason, activeSig);
+  }
 
   if (res.status === 404) {
     throw {
@@ -426,7 +560,55 @@ export async function fetchSourceAudit({
     };
   }
 
-  const parsed = SourceAuditSchema.parse(await res.json());
-  cache?.set(cacheKey, parsed);
+  let rawJson;
+  try {
+    rawJson = await res.json();
+  } catch (err) {
+    if (signal?.aborted || reqSignal.aborted) {
+      const activeSig = signal?.aborted ? signal : reqSignal;
+      throw requestError(err, activeSig);
+    }
+    throw {
+      code: "PARSE",
+      status: res.status,
+      message: "审计证据分片不是有效的 JSON 数据",
+      detail: "Invalid audit shard JSON"
+    };
+  }
+  if (signal?.aborted || reqSignal.aborted) {
+    const activeSig = signal?.aborted ? signal : reqSignal;
+    throw requestError(activeSig.reason, activeSig);
+  }
+
+  const parsed = SourceAuditSchema.parse(rawJson);
+  if (parsed.snapshotId !== snapshotId || parsed.sourceId !== sourceId) {
+    throw {
+      code: "AUDIT_MISMATCH",
+      status: res.status,
+      message: "审计证据分片与当前快照或数据源标识不一致，已拒绝加载",
+      detail: `Audit shard mismatch: expected (${snapshotId}, ${sourceId}), got (${parsed.snapshotId}, ${parsed.sourceId})`
+    };
+  }
+
+  if (signal?.aborted || reqSignal.aborted) {
+    const activeSig = signal?.aborted ? signal : reqSignal;
+    throw requestError(activeSig.reason, activeSig);
+  }
+  if (!isRequestedSnapshotActive()) {
+    return null;
+  }
+
+  if (cache) {
+    const limit =
+      Number.isInteger(maxCacheEntries) && maxCacheEntries > 0
+        ? maxCacheEntries
+        : MAX_AUDIT_CACHE_ENTRIES;
+    while (cache.size >= limit) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, parsed);
+  }
   return parsed;
 }

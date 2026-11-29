@@ -37,7 +37,7 @@
 - **7 天补货 & 变价事件流**：谁家刚放货、谁家悄悄涨价或降价，在「异动大盘」里按时间轴全部留痕。
 
 几个常用的直达专题页也做好了静态秒开：
-- 美区双ISP真家宽现货：https://vpsld.com/topic/us-isp-vps/
+- 美国原生家宽 / ISP 现货：https://vpsld.com/topic/us-isp-vps/
 - 联通 9929 精品网汇总：https://vpsld.com/topic/cu-9929-vps/
 - 明示精确余量紧俏款：https://vpsld.com/topic/exact-stock-vps/
 
@@ -59,8 +59,8 @@
 
 ### 工程实现上的几个执念：
 1. **100% Zero-TypeScript 纯原生 ESM 架构**：前后端、采集器、契约层全栈纯 `.js / .mjs`，单台小内存 Linux VPS 上 Nginx + SQLite 就能稳稳扛住每 20 分钟 160+ 源站并发抓取与原子快照切换。
-2. **反套路过滤开关**：工作台内置了「排除 NAT 共享端口」「仅看精确余量」「仅看固定周期实价（剔除按小时/起步价噱头）」三个硬核防坑开关，搜出来的直接就是能用的独享 IPv4 机器。
-3. **对 AI 搜索原生友好（GEO `/llms.txt`）**：专门按 `llmstxt.org` 标准实时生成了 `https://vpsld.com/llms.txt` 和完整库存表 `https://vpsld.com/llms-full.txt`。现在你直接把链接丢给 Claude / ChatGPT / Perplexity 问它“帮我在 50 块月预算内挑两台现在有货的美西 9929 或日本软银”，AI 可以直接读实时真实库存给你对比，不再一本正经胡编几年前停产的老套餐。
+2. **反套路过滤开关与独立 IPv4 专题榜**：工作台内置了「排除 NAT 共享端口」「仅看精确余量」「仅看固定周期实价（剔除按小时/起步价噱头）」三个硬核防坑开关（实时工作台保留纯 IPv6 方案供按规格筛选）；如需直接跳过纯 IPv6 / 无 IPv4 方案，可直接查看静态整理的独立 IPv4 年付/月付专题榜。
+3. **对 AI 搜索原生友好（GEO `/llms.txt`）**：专门按 `llmstxt.org` 标准实时生成了站点索引 `https://vpsld.com/llms.txt` 与精选高性价比套餐/主流商家状态摘要 `https://vpsld.com/llms-full.txt`（覆盖热门双ISP住宅、CN2 GIA/9929/CMIN2、低价年付及优惠码快照；全量 3,700+ 款原始库存数据则通过实时工作台与 `/data/products.json` 提供）。现在你直接把链接丢给 Claude / ChatGPT / Perplexity 问它“帮我挑两台现在有货的美区双ISP、美西 9929 或 30 元内特惠套餐”，AI 可以直接读实时更新的精选库存摘要给你对比，不再一本正经胡编几年前停产的老套餐。
 
 ### 快捷入口：
 - 交互筛选主工作台：https://vpsld.com/
@@ -121,7 +121,7 @@
 ### 核心特点
 1. **拒绝假库存**：构建了从「精确剩余台数」到「官方订购页核验」的四级证据链，自动识别 NAT 共享端口与缺货状态。
 2. **多币种诚实比价**：保留美元/欧元/港币/日元原始账单，同时利用欧洲央行（ECB）官方汇率统一折算人民币月均参考成本。
-3. **AI 原生可读**：内置符合 `llmstxt.org` 规范的实时 `/llms.txt` 与 `/llms-full.txt`，方便开发者直接在 AI 搜索与大模型对话中查询最新可买服务器配置。
+3. **AI 原生可读**：内置符合 `llmstxt.org` 规范的实时索引 `/llms.txt` 与精选套餐/商家状态摘要 `/llms-full.txt`（全量库存见实时工作台与 `/data/products.json`），方便开发者直接在 AI 搜索与大模型对话中查询最新可买热门服务器配置。
 
 （此处粘贴一张 `assets/inventory-preview.png` 或线上深色/浅色双拼实机截图）
 ```
@@ -172,7 +172,7 @@ So I built **VPS Radar** (https://vpsld.com/en/), a fast real-time stock and net
 - **20-minute official cart verification**: Distinguishes exact remaining unit counts (`stock-count`, e.g., "3 left") from generic order links (`official-order`), and explicitly marks WAF/Cloudflare-challenged endpoints instead of serving stale cached stock.
 - **Honest multi-currency normalization**: Keeps the exact vendor quote intact while computing monthly reference equivalents using European Central Bank (ECB) daily rates (with a strict 7-day staleness circuit breaker).
 - **Network & IP hygiene filters**: One-click toggles to exclude NAT shared-port containers, isolate genuine Dual-ISP / eyeball broadband nodes, or filter APAC premium routes (CN2 GIA, AS9929, CMIN2, SoftBank, IIJ, HiNet).
-- **LLM-friendly endpoints**: Generates live `/llms.txt` and `/llms-full.txt` so AI search tools can query actual in-stock specs instead of hallucinating discontinued 2022 deals.
+- **LLM-friendly endpoints**: Generates live `/llms.txt` and a curated GEO summary at `/llms-full.txt` (top verified deals, promo codes & provider stock snapshot; full catalog served via `/data/products.json`) so AI search tools can query actual in-stock specs instead of hallucinating discontinued 2022 deals.
 
  Links:
 - English Live Overview: https://vpsld.com/en/
@@ -201,7 +201,7 @@ I built VPS Radar (https://vpsld.com/en/) because buying indie VPS instances, Ry
 What makes VPS Radar different from static affiliate blogs:
 1. **Evidence-graded live stock**: Every 20 minutes our collector hits official carts and grades stock from exact unit counts (`stock-count`) to verified order pages.
 2. **Zero-BS guardrails**: Instant filters to strip out NAT shared-IPv4 containers, teaser hourly quotes, and stale FX rates.
-3. **Built for both humans & AI**: Alongside an instant-loading workbench and static comparison matrices, we publish real-time `/llms.txt` and `/llms-full.txt` indexes.
+3. **Built for both humans & AI**: Alongside an instant-loading workbench (backed by the full `/data/products.json` catalog) and static comparison matrices, we publish real-time `/llms.txt` and curated `/llms-full.txt` GEO summaries.
 
 It's free, no login required, and open-source on GitHub. Let me know which hosting providers you want tracked next!
 ```
@@ -217,9 +217,9 @@ It's free, no login required, and open-source on GitHub. Let me know which hosti
 - **Day 2（精确余量痛点）**：
   为什么很多监控站显示有货，点进去结账却缺货？我们在 VPS雷达里做了「四级库存证据链」，目前全网有 **590+ 款**套餐直接提取出了购物车精确剩余台数（精确到剩 1 台还是 5 台）：https://vpsld.com/topic/exact-stock-vps/
 - **Day 3（AI GEO `/llms.txt` 亮点）**：
-  给 https://vpsld.com 加上了实时生成的 `/llms.txt` 和 `/llms-full.txt` 🤖 现在把链接丢给 Perplexity 或 ChatGPT 问“预算 50 元内有哪些有现货的美区双ISP或日本软银 VPS”，AI 终于能看着 20 分钟内的新鲜库存回答，不再瞎编停产神机了。
-- **Day 4（美区双ISP家宽盘点）**：
-  整理了今天在售的 **美国双ISP真住宅家宽 VPS** 实时快照（已自动剔除 NAT 共享端口陷阱），跑 TikTok 美区直播和跨境店铺防关联的朋友可以直接按月均成本排高低：https://vpsld.com/topic/us-isp-vps/
+  给 https://vpsld.com 加上了实时生成的 `/llms.txt` 和精选套餐/商家状态 GEO 摘要 `/llms-full.txt` 🤖 现在把链接丢给 Perplexity 或 ChatGPT 问“有哪些有现货的美区双ISP、美西 9929 或 30 元内特惠 VPS”，AI 终于能看着 20 分钟内的新鲜库存摘要回答，不再瞎编停产神机了（全量库存见工作台 `/data/products.json`）。
+- **Day 4（美国原生家宽 / ISP 盘点）**：
+  整理了今天在售的 **美国原生家宽 / ISP 现货** VPS 实时快照（已自动剔除 NAT 共享端口陷阱），跑 TikTok 美区直播和跨境店铺防关联的朋友可以直接按月均成本排高低：https://vpsld.com/topic/us-isp-vps/
 - **Day 5（搬瓦工 vs DMIT 世纪之战）**：
   每天都有人问：美西精品回国到底选 **DMIT 还是搬瓦工 (BWH)**？写了一个纯看实时现货、三网回程定位与常驻循环折扣码（`BWHCGLUKKB`）的硬核数据对比页：https://vpsld.com/vs/dmit-vs-bwh/
 - **Day 6（联通 9929 性价比洞察）**：
@@ -227,9 +227,9 @@ It's free, no login required, and open-source on GitHub. Let me know which hosti
 - **Day 7（首周复盘 Build-in-Public）**：
   VPS雷达上线第 1 周小复盘 📊：累计巡检 500+ 轮次，捕获数百条真实补货/售罄跃迁，静态 pSEO 落地页全量接入 Google & IndexNow。下周重点优化稀有面板解析！在线体验：https://vpsld.com/
 - **Day 8（白菜价年付特惠榜）**：
-  给想买台百元内备用机练手 Linux / 跑探针 / 挂 Docker 的朋友筛了一份 **年付特惠便宜 VPS 实时榜**（折合月均 ≤ ¥25，强制过滤 NAT 容器，只留独立 IPv4 真机器）：https://vpsld.com/topic/budget-annual-vps/
+  给想买台百元内备用机练手 Linux / 跑探针 / 挂 Docker 的朋友筛了一份 **年付特惠便宜 VPS 静态专题榜**（折合月均 ≤ ¥25，专题页自动过滤 NAT 容器与纯 IPv6 / 无 IPv4 方案，保留独立 IPv4 真机器；点进实时工作台可查看全部同预算非 NAT 现货含纯 IPv6）：https://vpsld.com/topic/budget-annual-vps/
 - **Day 9（英国 & 台湾跨境专线）**：
-  除了美区，最近找 **英国伦敦双ISP家宽** 和 **台湾中华电信 HiNet 原生家宽** 的跨境卖家明显变多，这两个专题页现在每 20 分钟同步最新可买现货：
+  除了美区，最近找 **英国伦敦双ISP家宽** 和 **台湾中华电信 HiNet 原生家宽** 的跨境卖家明显变多，这两个静态专题页展示最新快照可买现货（顶部标注快照时间，点进实时工作台即可查看每 20 分钟自动巡检的最新库存）：
   🇬🇧 英区家宽：https://vpsld.com/topic/uk-isp-vps/
   🇹🇼 台湾 HiNet：https://vpsld.com/topic/tw-hinet-vps/
 - **Day 10（技术架构揭秘：零 TS 与 7天汇率熔断）**：
@@ -239,6 +239,6 @@ It's free, no login required, and open-source on GitHub. Let me know which hosti
 - **Day 12（丽萨主机 vs AaITR / ZoroCloud 横评）**：
   做美区/英区家宽到底选丽萨主机、AaITR 还是 ZoroCloud？把在售款数、是否自带 9929/4837 免中转直连、以及 9 折循环优惠码（`TS-CBP205DQJE`）做成了一张同屏对比表：https://vpsld.com/vs/lisahost-vs-aaitr/
 - **Day 13（英文全球站上线推广）**：
-  Shipped a lightweight English hub for global indie hackers & self-hosters hunting verified Dual-ISP residential nodes and APAC low-latency routes: https://vpsld.com/en/ 🌍 Zero bloat, <20ms static load, updated every 20 minutes.
+  Shipped a lightweight English hub for global indie hackers & self-hosters hunting verified Dual-ISP residential nodes and APAC low-latency routes: https://vpsld.com/en/ 🌍 Zero bloat, <20ms dated static snapshots linked straight into the 20-minute live workbench & `/llms.txt` feeds.
 - **Day 14（近7天补货雷达引导进 TG 频道）**：
   热门传家宝放货往往只活几十分钟。除了网页端「近 7 天最新补货与降价榜」（https://vpsld.com/topic/recent-restock-vps/ ），也可以直接关注我们的 Telegram 自动播报频道 `@vpsld_radar`，补货第一时间推送到手机！

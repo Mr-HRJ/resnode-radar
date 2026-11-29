@@ -64,3 +64,28 @@ test("a valid empty RSS is healthy and does not erase previous announcements", a
   assert.equal(result.sources[0].status, "ok"); assert.equal(result.sources[0].items, 0);
   assert.equal(result.items.length, 1);
 });
+
+test("candidatesFromLinks prioritizes exact order URL and catalog path before hostname and skips ambiguous multi-source hosts", () => {
+  const multiHostSources = [
+    { id: "zoro-uk", provider: "ZoroCloud", url: "https://my.zorocloud.com/store/isp-4837" },
+    { id: "zoro-hk", provider: "ZoroCloud", url: "https://my.zorocloud.com/store/hk-bgp-isp" },
+    { id: "bwh-catalog", provider: "BandwagonHost", url: "https://bandwagonhost.com/cart.php" },
+    { id: "bwh-limited", provider: "BandwagonHost", url: "https://bandwagonhost.com/cart.php", plans: [{ pid: "159" }] }
+  ];
+
+  // Specific catalog path routes to zoro-hk, NOT the first source zoro-uk
+  const hkMatch = candidatesFromLinks(["https://my.zorocloud.com/store/hk-bgp-isp/plan-1"], multiHostSources);
+  assert.equal(hkMatch.length, 1);
+  assert.equal(hkMatch[0].sourceId, "zoro-hk");
+
+  // Exact watched PID routes to bwh-limited, NOT bwh-catalog
+  const pidMatch = candidatesFromLinks(["https://bandwagonhost.com/cart.php?a=add&pid=159"], multiHostSources);
+  assert.equal(pidMatch.length, 1);
+  assert.equal(pidMatch[0].sourceId, "bwh-limited");
+
+  // Ambiguous link on a multi-source hostname with no distinguishing path/PID stays unresolved
+  assert.deepEqual(
+    candidatesFromLinks(["https://my.zorocloud.com/cart.php?a=add&pid=777", "https://bandwagonhost.com/cart.php?a=add&pid=888"], multiHostSources),
+    []
+  );
+});

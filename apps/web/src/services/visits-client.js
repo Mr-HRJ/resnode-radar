@@ -3,9 +3,11 @@ import {
   VISIT_SESSION_KEY,
   resolveSiteAssetUrl
 } from "@resnode-radar/contracts";
+import { safeGetStorage } from "../utils/safe-storage.js";
 
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 export const VISIT_STATS_TIMEOUT_MS = 4000;
+const LEGACY_STATS_FALLBACK_STATUSES = new Set([404, 405, 501]);
 
 export function visitStatsDay(nowMs = Date.now()) {
   return new Date(nowMs + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
@@ -33,9 +35,10 @@ export function isValidVisitStats(data) {
   );
 }
 
-export function loadSessionVisitStats(storage = globalThis.sessionStorage, nowMs = Date.now()) {
+export function loadSessionVisitStats(storage = undefined, nowMs = Date.now()) {
   try {
-    const raw = storage?.getItem(VISIT_SESSION_KEY);
+    const resolved = storage === undefined ? safeGetStorage("sessionStorage") : storage;
+    const raw = resolved?.getItem(VISIT_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (isValidVisitStats(parsed) && parsed.day === visitStatsDay(nowMs)) {
@@ -47,10 +50,11 @@ export function loadSessionVisitStats(storage = globalThis.sessionStorage, nowMs
   return null;
 }
 
-export function saveSessionVisitStats(stats, storage = globalThis.sessionStorage) {
+export function saveSessionVisitStats(stats, storage = undefined) {
   try {
+    const resolved = storage === undefined ? safeGetStorage("sessionStorage") : storage;
     if (isValidVisitStats(stats)) {
-      storage?.setItem?.(VISIT_SESSION_KEY, JSON.stringify(stats));
+      resolved?.setItem?.(VISIT_SESSION_KEY, JSON.stringify(stats));
     }
   } catch {
     // ignore storage errors
@@ -58,23 +62,25 @@ export function saveSessionVisitStats(stats, storage = globalThis.sessionStorage
 }
 
 export function hasRecordedSessionVisit(
-  storage = globalThis.sessionStorage,
+  storage = undefined,
   nowMs = Date.now()
 ) {
   try {
-    return storage?.getItem?.(VISIT_RECORDED_SESSION_KEY) === visitStatsDay(nowMs);
+    const resolved = storage === undefined ? safeGetStorage("sessionStorage") : storage;
+    return resolved?.getItem?.(VISIT_RECORDED_SESSION_KEY) === visitStatsDay(nowMs);
   } catch {
     return false;
   }
 }
 
 export function markSessionVisitRecorded(
-  storage = globalThis.sessionStorage,
+  storage = undefined,
   day = visitStatsDay(Date.now())
 ) {
   try {
+    const resolved = storage === undefined ? safeGetStorage("sessionStorage") : storage;
     if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
-      storage?.setItem?.(VISIT_RECORDED_SESSION_KEY, day);
+      resolved?.setItem?.(VISIT_RECORDED_SESSION_KEY, day);
     }
   } catch {
     // ignore storage errors
@@ -83,7 +89,7 @@ export function markSessionVisitRecorded(
 
 /**
  * Records a visit (`POST`) when `record` / `recordHit` is true and otherwise reads (`GET`).
- * Automatically falls back from `api/v1/stats` to `api/stats` if only legacy route is bound.
+ * Falls back from `api/v1/stats` to legacy `api/stats` ONLY on definitive 404/405/501 responses.
  */
 export async function fetchVisitStats(
   endpoint = null,
@@ -107,21 +113,30 @@ export async function fetchVisitStats(
         resolveSiteAssetUrl("api/stats", { doc, locationHref })
       ];
 
-  for (const url of candidates) {
+  for (let i = 0; i < candidates.length; i += 1) {
+    const url = candidates[i];
+    const hasFallback = i + 1 < candidates.length;
     if (reqSignal.aborted) return null;
+    let res;
     try {
-      const res = await fetchImpl(url, {
+      res = await fetchImpl(url, {
         method,
         cache: "no-store",
         signal: reqSignal,
         headers: { accept: "application/json" }
       });
-      if (res.status === 404 && candidates.length > 1) continue;
-      if (!res.ok) return null;
+    } catch {
+      return null;
+    }
+    if (LEGACY_STATS_FALLBACK_STATUSES.has(res.status) && hasFallback) {
+      continue;
+    }
+    if (!res.ok) return null;
+    try {
       const body = await res.json();
       return isValidVisitStats(body) ? body : null;
     } catch {
-      if (reqSignal.aborted) return null;
+      return null;
     }
   }
   return null;

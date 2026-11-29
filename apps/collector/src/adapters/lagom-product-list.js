@@ -104,8 +104,11 @@ export function parseLagomProductList(source, fetchResult, generatedAt, helpers)
     const features = lagomFeatureMap(card, lines, cleanText);
     const orderUrl = orderLink(card, fetchResult.finalUrl ?? source.url, absoluteUrl, cleanText);
     const stock = stockState(text);
-    const status = stock.status ?? (orderUrl ? "available" : "unknown");
-    const statusLabel = stock.label || (orderUrl ? "可订购入口" : "未知");
+    const missingOrderForStock = stock.status === "available" && !orderUrl;
+    const status = missingOrderForStock ? "unknown" : (stock.status ?? (orderUrl ? "available" : "unknown"));
+    const statusLabel = missingOrderForStock
+      ? `${stock.label}（缺少订购链接）`
+      : stock.label || (orderUrl ? "可订购入口" : "未知");
     const hardware = cleanText([features.CPU, features["内存"] ?? features.RAM, features["硬盘"] ?? features.Storage, features["配置"]].filter(Boolean).join(" / "));
     const bandwidth = cleanText([features["带宽"] ?? features.Bandwidth, features["流量"] ?? features["Monthly Transfer"], features.IP].filter(Boolean).join(" / "));
     const routeLine = lines.find((line) => /测试\s*IP|NTT|GTT|Cogent|HKC|TM|Tier-1|家宽|ISP/i.test(line));
@@ -118,6 +121,7 @@ export function parseLagomProductList(source, fetchResult, generatedAt, helpers)
     records.push({
       id: recordId(source, name, orderUrl, index),
       sourceId: source.id,
+      providerId: source.providerId ?? null,
       provider: source.provider,
       category: source.category,
       adapter: source.adapter,
@@ -137,7 +141,9 @@ export function parseLagomProductList(source, fetchResult, generatedAt, helpers)
       statusLabel,
       stockCount: stock.count,
       orderUrl,
-      evidence: `${source.provider} Lagom product card parsed from official page; stock=${stock.label || "not stated"}; order=${orderUrl ? "yes" : "no"}`,
+      evidence: missingOrderForStock
+        ? `${source.provider} Lagom product card reports stock (${stock.label}) but has no order link; treating status as unknown`
+        : `${source.provider} Lagom product card parsed from official page; stock=${stock.label || "not stated"}; order=${orderUrl ? "yes" : "no"}`,
       raw: {
         features,
         sourceCardIndex: index

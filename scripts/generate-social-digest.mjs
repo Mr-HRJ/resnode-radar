@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
+import twitterText from "twitter-text";
 import {
   classifyProduct,
   formatCny,
@@ -16,6 +17,7 @@ import {
   sanitizeComplianceText,
   selectHighSignalEvents
 } from "../apps/collector/src/notify/telegram-broadcaster.js";
+import { loadRuntimeAffiliateOverrides } from "./build-seo-pages.mjs";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -253,16 +255,28 @@ function writeAtomicText(filePath, content) {
   renameSync(tmp, abs);
 }
 
-export function computeSocialMarketStats(payload, { nowMs } = {}) {
+export function computeSocialMarketStats(payload, { nowMs, snapshotNowMs } = {}) {
   const products = Array.isArray(payload?.products) ? payload.products : [];
   const events = Array.isArray(payload?.events) ? payload.events : [];
   const exchangeRates = payload?.exchangeRates || null;
 
-  const refNowMs = Number.isFinite(nowMs)
-    ? nowMs
-    : Number.isFinite(Date.parse(payload?.generatedAt || ""))
-      ? Date.parse(payload.generatedAt)
-      : Date.now();
+  // Align digest clock with the collection clock (generatedAt) and community-ops-maintain,
+  // avoiding midnight rollover when publishedAt crosses Beijing midnight after generatedAt.
+  const generatedAtMs = Date.parse(payload?.generatedAt || "");
+  const publishedAtMs = Date.parse(payload?.publishedAt || "");
+  const payloadSnapshotMs =
+    Number.isFinite(generatedAtMs) && Number.isFinite(publishedAtMs)
+      ? Math.min(generatedAtMs, publishedAtMs)
+      : Number.isFinite(generatedAtMs)
+        ? generatedAtMs
+        : publishedAtMs;
+  const refNowMs = Number.isFinite(snapshotNowMs)
+    ? snapshotNowMs
+    : Number.isFinite(payloadSnapshotMs)
+      ? payloadSnapshotMs
+      : Number.isFinite(nowMs)
+        ? nowMs
+        : Date.now();
 
   const dayKey = beijingDayKey(refNowMs);
   const availableProducts = products.filter((p) => p?.status === "available");
@@ -298,20 +312,23 @@ export function computeSocialMarketStats(payload, { nowMs } = {}) {
       }
     }
 
+    const seenBuckets = new Set();
     const macros = macroRegionsFor(prod);
     for (const m of macros) {
-      if (m === "EU" || m === "UK") {
-        regionBuckets.set("EU", (regionBuckets.get("EU") || 0) + 1);
-      } else if (regionBuckets.has(m)) {
-        regionBuckets.set(m, (regionBuckets.get(m) || 0) + 1);
+      const bucket = m === "EU" || m === "UK" || m === "GB" || m === "DE" ? "EU" : m;
+      if (regionBuckets.has(bucket) && !seenBuckets.has(bucket)) {
+        seenBuckets.add(bucket);
+        regionBuckets.set(bucket, (regionBuckets.get(bucket) || 0) + 1);
       }
     }
   }
 
   const dayAgoMs = refNowMs - 24 * 60 * 60 * 1000;
   const highSignal24h = selectHighSignalEvents(events).filter((ev) => {
-    const ts = Date.parse(ev?.at || "");
-    return Number.isFinite(ts) ? ts >= dayAgoMs : true;
+    const rawAt = typeof ev?.at === "string" ? ev.at.trim() : "";
+    if (!rawAt) return false;
+    const ts = Date.parse(rawAt);
+    return Number.isFinite(ts) && ts >= dayAgoMs && ts <= refNowMs;
   });
 
   const restocks24h = highSignal24h.filter((ev) => ev.type === "restock").length;
@@ -335,6 +352,8 @@ export function computeSocialMarketStats(payload, { nowMs } = {}) {
 
   return {
     date: dayKey,
+    snapshotTimestampMs: refNowMs,
+    generatedAtIso: new Date(refNowMs).toISOString(),
     totalSkus: products.length,
     availableSkus: availableProducts.length,
     residentialAvailable,
@@ -419,7 +438,7 @@ export function renderBattleCardPng(stats) {
       accent: [250, 204, 21]
     },
     {
-      label: "24H RESTOCKS",
+      label: "24H SIGNALS",
       value: String(stats.signals24h),
       sub: `${stats.restocks24h} UP / ${stats.priceDrops24h} DROP`,
       accent: [244, 114, 182]
@@ -508,52 +527,121 @@ export function renderBattleCardPng(stats) {
   return encodeRgbPng(CARD_WIDTH, CARD_HEIGHT, canvas.data);
 }
 
-export function buildSocialDigestCopy(stats, payload, { siteOrigin = "https://vpsld.com" } = {}) {
+const GRAPHEME_SEGMENTER = new Intl.Segmenter("en", { granularity: "grapheme" });
+const X_INVALID_CHARS_RE = /[\uFEFF\uFFFE\uFFFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+function sanitizeXPostText(text) {
+  return String(text || "").replace(X_INVALID_CHARS_RE, "");
+}
+
+function truncateWeightedLine(line, maxWeight) {
+  const cleaned = sanitizeXPostText(line);
+  if (estimateXWeightedLength(cleaned) <= maxWeight) return cleaned;
+  const normalized = cleaned.normalize("NFC");
+  const segments = Array.from(GRAPHEME_SEGMENTER.segment(normalized), (s) => s.segment);
+  let acc = "";
+  for (const seg of segments) {
+    const candidate = `${acc}${seg}…`;
+    if (estimateXWeightedLength(candidate) > maxWeight) break;
+    acc += seg;
+  }
+  return `${acc}…`;
+}
+
+export function estimateXWeightedLength(text) {
+  return twitterText.parseTweet(String(text || "")).weightedLength;
+}
+
+function enforceXPostLimit(lines, maxWeight = 280) {
+  const copy = lines.map((line) => sanitizeXPostText(line));
+  let joined = copy.join("\n");
+  if (estimateXWeightedLength(joined) <= maxWeight) return joined;
+  // Shrink dynamic highlight line (index 3) first so core stats, link, and hashtags stay intact
+  if (copy.length >= 4) {
+    const otherWeight = estimateXWeightedLength(
+      copy.filter((_, i) => i !== 3).join("\n")
+    ) + 1;
+    const budget = Math.max(12, maxWeight - otherWeight);
+    copy[3] = truncateWeightedLine(copy[3], budget);
+    joined = copy.join("\n");
+  }
+  if (estimateXWeightedLength(joined) <= maxWeight) return joined;
+  // Secondary shrink on price snippet line (index 2) if still above 280
+  if (copy.length >= 3) {
+    const otherWeight = estimateXWeightedLength(
+      copy.filter((_, i) => i !== 2).join("\n")
+    ) + 1;
+    const budget = Math.max(12, maxWeight - otherWeight);
+    copy[2] = truncateWeightedLine(copy[2], budget);
+    joined = copy.join("\n");
+  }
+  return estimateXWeightedLength(joined) <= maxWeight
+    ? joined
+    : truncateWeightedLine(joined, maxWeight);
+}
+
+export function buildSocialDigestCopy(
+  stats,
+  payload,
+  { siteOrigin = "https://vpsld.com", nowMs, affiliateOverrides = null } = {}
+) {
   const origin = String(siteOrigin || "https://vpsld.com").replace(/\/+$/, "");
   const resPriceSnippetZh = stats.lowestResidentialPlan
-    ? `原生ISP家宽最低约 ${formatCny(stats.lowestResidentialPlan.cnyMonthly)}/月起`
-    : `原生ISP家宽在售 ${stats.residentialAvailable} 款`;
+    ? `ISP家宽${formatCny(stats.lowestResidentialPlan.cnyMonthly)}/月起`
+    : `ISP家宽在售${stats.residentialAvailable}款`;
   const cnPriceSnippetZh = stats.lowestCnOptPlan
-    ? `CN2/9929优化最低约 ${formatCny(stats.lowestCnOptPlan.cnyMonthly)}/月起`
-    : `CN2/9929优化在售 ${stats.cnOptAvailable} 款`;
+    ? `回国优化${formatCny(stats.lowestCnOptPlan.cnyMonthly)}/月起`
+    : `回国优化${stats.cnOptAvailable}款`;
 
-  const topLineZh =
+  const rawTopLineZh =
     stats.topHighlights.length > 0
-      ? `24h异动：${stats.topHighlights
+      ? `🔔 异动:${stats.topHighlights
           .slice(0, 2)
           .map((h) => `${h.provider} ${h.name}`)
-          .join(" / ")}`
-      : `24h新增补货 ${stats.restocks24h} 款、降价 ${stats.priceDrops24h} 款`;
+          .join("/")}`
+      : `🔔 24h补货${stats.restocks24h}款·降价${stats.priceDrops24h}款`;
+  const topLineZh = truncateWeightedLine(rawTopLineZh, 58);
 
-  const xPostZh = [
-    `📡 VPS雷达 (${stats.date}) 海外云与跨境节点现货快报`,
-    `✅ 在售现货 ${stats.availableSkus}/${stats.totalSkus} 款 | ISP家宽 ${stats.residentialAvailable} 款 | 回国优化 ${stats.cnOptAvailable} 款`,
-    `💡 ${resPriceSnippetZh}；${cnPriceSnippetZh}`,
-    `🔔 ${topLineZh}`,
-    `👉 实时库存与平替对比：${origin}/`,
-    "#VPS #CrossBorder #TikTokShop #Homelab"
-  ].join("\n");
+  const xPostZh = enforceXPostLimit([
+    `📡 VPS雷达 (${stats.date}) 云服务器与ISP现货快报`,
+    `✅ 在售${stats.availableSkus}/${stats.totalSkus} | 家宽${stats.residentialAvailable} | 优化${stats.cnOptAvailable}`,
+    `💡 ${resPriceSnippetZh} · ${cnPriceSnippetZh}`,
+    topLineZh,
+    `👉 实时大盘: ${origin}/`,
+    "#VPS #CloudServer #CN2GIA #Homelab"
+  ]);
 
   const resSnippetEn = stats.lowestResidentialCny
-    ? `ISP Residential: ${stats.residentialAvailable} live (from ~CNY ${stats.lowestResidentialCny}/mo)`
-    : `ISP Residential: ${stats.residentialAvailable} live`;
+    ? `ISP Home: ${stats.residentialAvailable} (~¥${stats.lowestResidentialCny}/mo)`
+    : `ISP Home: ${stats.residentialAvailable} live`;
 
-  const xPostEn = [
-    `📡 ResNode Radar (${stats.date}) Live VPS & ISP Node Pulse`,
-    `• In-Stock: ${stats.availableSkus}/${stats.totalSkus} SKUs across 121 providers`,
-    `• ${resSnippetEn} | CN-Optimized: ${stats.cnOptAvailable}`,
-    `• 24h Signals: ${stats.restocks24h} restocks, ${stats.priceDrops24h} price drops`,
+  const xPostEn = enforceXPostLimit([
+    `📡 ResNode Radar (${stats.date}) Live VPS & ISP Pulse`,
+    `• In-Stock: ${stats.availableSkus}/${stats.totalSkus} SKUs (121 providers)`,
+    `• ${resSnippetEn} | CN-Opt: ${stats.cnOptAvailable}`,
+    `• 24h: ${stats.restocks24h} restocks, ${stats.priceDrops24h} drops`,
     `Live matrix: ${origin}/`,
-    "#VPS #CrossBorder #TikTokShop #Homelab"
-  ].join("\n");
+    "#VPS #CloudServer #CN2GIA #Homelab"
+  ]);
 
-  const communityBrief = buildDailyCommunityBrief(payload, { siteOrigin: origin });
+  const commonNowMs = Number.isFinite(stats?.snapshotTimestampMs)
+    ? stats.snapshotTimestampMs
+    : Number.isFinite(nowMs)
+      ? nowMs
+      : undefined;
+  const communityBrief = buildDailyCommunityBrief(payload, {
+    siteOrigin: origin,
+    nowMs: commonNowMs,
+    affiliateOverrides
+  });
 
   return {
     date: stats.date,
     siteOrigin: origin,
     xPostZh,
     xPostEn,
+    xPostZhWeight: estimateXWeightedLength(xPostZh),
+    xPostEnWeight: estimateXWeightedLength(xPostEn),
     communityBrief,
     stats
   };
@@ -564,6 +652,7 @@ export async function sendTelegramPhoto({
   chatId,
   pngBuffer,
   caption = "",
+  timeoutMs = 15_000,
   fetchImpl = globalThis.fetch
 }) {
   if (typeof fetchImpl !== "function") {
@@ -598,7 +687,8 @@ export async function sendTelegramPhoto({
     headers: {
       "content-type": `multipart/form-data; boundary=${boundary}`
     },
-    body
+    body,
+    signal: Number.isFinite(timeoutMs) && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
   });
   let parsed = null;
   try {
@@ -606,26 +696,108 @@ export async function sendTelegramPhoto({
   } catch {
     parsed = null;
   }
-  if (!response.ok || parsed?.ok === false) {
-    throw new Error(`Telegram sendPhoto failed: ${parsed?.description || response.status}`);
+  if (!response.ok || parsed?.ok !== true) {
+    throw new Error(
+      `Telegram sendPhoto failed: ${parsed?.description || (response.ok ? "Malformed Telegram JSON response" : response.status)}`
+    );
   }
   return parsed;
 }
 
-export async function generateSocialDigest({
-  inputPath = join(projectRoot, "data/products.json"),
-  outDir = join(projectRoot, "data/social"),
-  siteOrigin = process.env.SITE_ORIGIN || "https://vpsld.com",
-  pushTg = false,
-  botToken = process.env.TG_BOT_TOKEN || "",
-  adminChatId = process.env.TG_ADMIN_CHAT_ID || "",
-  nowMs = undefined,
-  fetchImpl = globalThis.fetch
-} = {}) {
-  const payload = JSON.parse(readFileSync(resolve(inputPath), "utf8"));
-  const stats = computeSocialMarketStats(payload, { nowMs });
+const VALID_DIGEST_PRODUCT_STATUSES = new Set([
+  "available",
+  "unavailable",
+  "unknown",
+  "blocked",
+  "error"
+]);
+const DIGEST_ISO_TIMESTAMP_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+export async function generateSocialDigest(options = {}) {
+  const {
+    inputPath = join(projectRoot, "data/products.json"),
+    outDir = join(projectRoot, "data/social"),
+    siteOrigin = process.env.SITE_ORIGIN || "https://vpsld.com",
+    pushTg = false,
+    botToken = process.env.TG_BOT_TOKEN || "",
+    adminChatId = process.env.TG_ADMIN_CHAT_ID || "",
+    affiliateOverrides = null,
+    affiliateOverridesPath = null,
+    dataDir = null,
+    projectRootDir = projectRoot,
+    env = process.env,
+    nowMs = undefined,
+    snapshotNowMs = undefined,
+    fetchImpl = globalThis.fetch
+  } = options;
+  const resolvedAffiliateOverrides = loadRuntimeAffiliateOverrides({
+    affiliateOverrides,
+    affiliateOverridesPath,
+    dataDir,
+    projectRootDir,
+    env
+  });
+  // M11: When caller explicitly passes `payload` (even `null`), NEVER fall back to reading disk.
+  const hasExplicitPayload =
+    Object.hasOwn(options, "payload") && options.payload !== undefined;
+  const resolvedInputPath = resolve(inputPath);
+  const resolvedPayload = hasExplicitPayload
+    ? options.payload
+    : JSON.parse(readFileSync(resolvedInputPath, "utf8"));
+  if (!resolvedPayload || typeof resolvedPayload !== "object" || Array.isArray(resolvedPayload)) {
+    throw new Error("Invalid inventory payload for social digest: expected a non-null object");
+  }
+  const sourceLabel = hasExplicitPayload ? "explicit payload" : resolvedInputPath;
+  const isV2Pointer =
+    resolvedPayload.mode === "v2" || resolvedPayload.mode === "v1-fallback";
+  if (isV2Pointer || !Array.isArray(resolvedPayload.products)) {
+    throw new Error(
+      `Invalid inventory JSON at ${sourceLabel}: expected an inventory document with a products array, not a latest.json pointer`
+    );
+  }
+  if (resolvedPayload.products.length === 0) {
+    throw new Error(
+      `Invalid inventory JSON at ${sourceLabel}: products array must be non-empty (refusing to overwrite social digest with empty inventory)`
+    );
+  }
+  const rawTimestamp = resolvedPayload.publishedAt || resolvedPayload.generatedAt || "";
+  if (
+    typeof rawTimestamp !== "string" ||
+    !DIGEST_ISO_TIMESTAMP_PREFIX_RE.test(rawTimestamp.trim()) ||
+    !Number.isFinite(Date.parse(rawTimestamp))
+  ) {
+    throw new Error(
+      `Invalid inventory JSON at ${sourceLabel}: missing a valid generatedAt/publishedAt ISO timestamp`
+    );
+  }
+  for (let i = 0; i < resolvedPayload.products.length; i += 1) {
+    const item = resolvedPayload.products[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(
+        `Invalid inventory JSON at ${sourceLabel}: product record at index ${i} must be an object`
+      );
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const providerName = typeof item.provider === "string" ? item.provider.trim() : "";
+    const status = typeof item.status === "string" ? item.status : "";
+    if (!id || !providerName || !VALID_DIGEST_PRODUCT_STATUSES.has(status)) {
+      throw new Error(
+        `Invalid inventory JSON at ${sourceLabel}: product record at index ${i} requires non-empty string id, provider, and valid status`
+      );
+    }
+  }
+  if (resolvedPayload.events !== undefined && !Array.isArray(resolvedPayload.events)) {
+    throw new Error(
+      `Invalid inventory JSON at ${sourceLabel}: events must be an array when present`
+    );
+  }
+  const stats = computeSocialMarketStats(resolvedPayload, { nowMs, snapshotNowMs });
   const pngBuffer = renderBattleCardPng(stats);
-  const digest = buildSocialDigestCopy(stats, payload, { siteOrigin });
+  const digest = buildSocialDigestCopy(stats, resolvedPayload, {
+    siteOrigin,
+    nowMs: stats.snapshotTimestampMs,
+    affiliateOverrides: resolvedAffiliateOverrides
+  });
 
   const resolvedOutDir = resolve(outDir);
   mkdirSync(resolvedOutDir, { recursive: true });
@@ -659,10 +831,18 @@ export async function generateSocialDigest({
   writeAtomicText(mdPath, markdown);
 
   let telegramSent = false;
-  if (pushTg && botToken && adminChatId) {
+  if (pushTg) {
+    const cleanToken = String(botToken || "").trim();
+    const cleanChatId = String(adminChatId || "").trim();
+    if (!cleanToken) {
+      throw new Error("Missing TG_BOT_TOKEN for --push-tg");
+    }
+    if (!cleanChatId) {
+      throw new Error("Missing TG_ADMIN_CHAT_ID for --push-tg");
+    }
     await sendTelegramPhoto({
-      botToken,
-      chatId: adminChatId,
+      botToken: cleanToken,
+      chatId: cleanChatId,
       pngBuffer,
       caption: digest.xPostZh,
       fetchImpl
@@ -680,33 +860,104 @@ export async function generateSocialDigest({
   };
 }
 
-function parseSocialCliArgs(argv = process.argv.slice(2)) {
+const SOCIAL_DIGEST_VALUE_FLAGS = new Set(["--input", "--out-dir", "--site-origin"]);
+
+const SOCIAL_DIGEST_USAGE = [
+  "Usage: node scripts/generate-social-digest.mjs [options]",
+  "",
+  "Generate daily social battle card (daily-battle-card.png), digest.json, and digest.md",
+  "from a monitored VPS inventory JSON file.",
+  "",
+  "Options:",
+  "  --input <path>        Inventory JSON path (default: data/products.json)",
+  "  --out-dir <dir>       Output directory (default: data/social)",
+  '  --site-origin <url>   Public site origin (default: SITE_ORIGIN or "https://vpsld.com")',
+  "  --push-tg             Also send daily-battle-card.png to Telegram admin chat",
+  "  -h, --help            Show this help message and exit"
+].join("\n");
+
+export function parseDigestCliArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
     inputPath: join(projectRoot, "data/products.json"),
     outDir: join(projectRoot, "data/social"),
-    siteOrigin: process.env.SITE_ORIGIN || "https://vpsld.com",
-    pushTg: false
+    siteOrigin: env?.SITE_ORIGIN || "https://vpsld.com",
+    pushTg: false,
+    help: false
   };
+
+  const assignFlagValue = (flag, value) => {
+    if (flag === "--input") opts.inputPath = resolve(value);
+    else if (flag === "--out-dir") opts.outDir = resolve(value);
+    else if (flag === "--site-origin") opts.siteOrigin = value.trim();
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--input" && argv[i + 1]) opts.inputPath = resolve(argv[++i]);
-    else if (arg === "--out-dir" && argv[i + 1]) opts.outDir = resolve(argv[++i]);
-    else if (arg === "--site-origin" && argv[i + 1]) opts.siteOrigin = argv[++i];
-    else if (arg === "--push-tg") opts.pushTg = true;
+    const arg = String(argv[i]);
+    if (arg === "-h" || arg === "--help") {
+      opts.help = true;
+      continue;
+    }
+    if (arg === "--push-tg") {
+      opts.pushTg = true;
+      continue;
+    }
+
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eqIdx = arg.indexOf("=");
+      const flag = arg.slice(0, eqIdx);
+      const rawVal = arg.slice(eqIdx + 1);
+      if (!SOCIAL_DIGEST_VALUE_FLAGS.has(flag)) {
+        throw new Error(`Unknown argument: ${arg}`);
+      }
+      if (!rawVal.trim()) {
+        throw new Error(`Missing value for ${flag}`);
+      }
+      if (rawVal.startsWith("-") || rawVal.trim().startsWith("-")) {
+        throw new Error(
+          `Invalid value for ${flag}: "${rawVal}" (values starting with "-" are not allowed)`
+        );
+      }
+      assignFlagValue(flag, rawVal);
+      continue;
+    }
+
+    if (SOCIAL_DIGEST_VALUE_FLAGS.has(arg)) {
+      const next = argv[i + 1];
+      if (next === undefined || !String(next).trim() || String(next).trim().startsWith("-")) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      assignFlagValue(arg, String(next));
+      i += 1;
+      continue;
+    }
+
+    throw new Error(`Unknown argument: ${arg}`);
   }
   return opts;
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const cliOpts = parseSocialCliArgs();
-  generateSocialDigest(cliOpts)
-    .then((res) => {
+function isDirectEntrypoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return pathToFileURL(resolve(process.argv[1])).href === metaUrl;
+  }
+}
+
+if (isDirectEntrypoint(import.meta.url)) {
+  try {
+    const cliOpts = parseDigestCliArgs(process.argv.slice(2), process.env);
+    if (cliOpts.help) {
+      console.log(SOCIAL_DIGEST_USAGE);
+    } else {
+      const res = await generateSocialDigest(cliOpts);
       console.log(
         `[social-digest] Generated ${res.pngPath} (${res.pngBytes} bytes), ${res.jsonPath}, ${res.mdPath} (pushTg=${res.telegramSent})`
       );
-    })
-    .catch((err) => {
-      console.error(`[social-digest] Fatal error: ${err?.message || err}`);
-      process.exitCode = 1;
-    });
+    }
+  } catch (err) {
+    console.error(`[social-digest] Fatal error: ${err?.message || err}`);
+    process.exitCode = 1;
+  }
 }

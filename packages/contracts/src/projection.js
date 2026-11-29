@@ -166,6 +166,7 @@ export function projectToCompact(
     if (record.hardware !== undefined) compact.hardware = record.hardware;
     if (record.bandwidth !== undefined) compact.bandwidth = record.bandwidth;
     if (record.orderUrl !== undefined) compact.orderUrl = record.orderUrl;
+    if (record.productUrl !== undefined) compact.productUrl = record.productUrl;
     if (record.note !== undefined) compact.note = record.note;
     if (record.error !== undefined) compact.error = record.error;
     if (record.diagnostic) compact.diagnostic = true;
@@ -265,6 +266,7 @@ export function decodeCompactSnapshot(compactInput) {
       ...(c.hardware !== undefined ? { hardware: c.hardware } : {}),
       ...(c.bandwidth !== undefined ? { bandwidth: c.bandwidth } : {}),
       ...(c.orderUrl !== undefined ? { orderUrl: c.orderUrl } : {}),
+      ...(c.productUrl !== undefined ? { productUrl: c.productUrl } : {}),
       evidence: c.evidence,
       ...(c.note !== undefined ? { note: c.note } : {}),
       ...(c.error !== undefined ? { error: c.error } : {}),
@@ -362,6 +364,16 @@ export function assertLosslessParity(fullPayload, serializedCompactJson, nowMs =
     }
     if (JSON.stringify(f.riskTags) !== JSON.stringify(d.riskTags)) {
       throw new Error(`Parity failure [${f.id}]: riskTags mismatch`);
+    }
+    const origCheckout = orig.orderUrl || orig.productUrl || orig.sourceUrl || "";
+    const decCheckout = decRaw.orderUrl || decRaw.productUrl || decRaw.sourceUrl || "";
+    if (origCheckout !== decCheckout) {
+      throw new Error(`Parity failure [${f.id}]: checkout URL mismatch (${origCheckout} vs ${decCheckout})`);
+    }
+    if ((orig.productUrl ?? null) !== (decRaw.productUrl ?? null)) {
+      throw new Error(
+        `Parity failure [${f.id}]: productUrl mismatch (${orig.productUrl ?? null} vs ${decRaw.productUrl ?? null})`
+      );
     }
     if (JSON.stringify(f._planTags) !== JSON.stringify(d._planTags)) {
       throw new Error(`Parity failure [${f.id}]: planTags mismatch`);

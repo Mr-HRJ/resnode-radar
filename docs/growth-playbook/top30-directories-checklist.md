@@ -52,8 +52,8 @@
 
 | # | 渠道名称 | 直达提交 / 发帖 URL | 受众属性 | 需英文 | 审核与防封实操要点 |
 | --- | --- | --- | --- | --- | --- |
-| 13 | **Product Hunt** | `https://www.producthunt.com/posts/new` | 全球 Indie Hackers、SaaS 创始人 | 是 | 预约北京时间 15:01（PST 00:01）发布；链接填 `https://vpsld.com/en/`，稳拿 DR 90+ 外链 |
-| 14 | **DevHunt** | `https://devhunt.org/` | 纯粹面向开发者的开源/基础设施工具榜 | 是 | 通过 GitHub PR 免费提交，专门欢迎基础设施与服务器工具，Dofollow 高质量外链 |
+| 13 | **Product Hunt** | `https://www.producthunt.com/posts/new` | 全球 Indie Hackers、SaaS 创始人 | 是 | 预约太平洋时间 00:01 发布（标准时间 PST 对应北京时间 16:01，夏令时 PDT 对应北京时间 15:01，按实际发布日换算）；链接填 `https://vpsld.com/en/`，稳拿 DR 90+ 外链 |
+| 14 | **DevHunt** | `https://devhunt.org/login?next=submit` | 纯粹面向开发者的开源/基础设施工具榜 | 是 | 通过 DevHunt 官网账号登录提交入口（`https://devhunt.org/login?next=submit`）免费提交，专门欢迎基础设施与服务器工具，Dofollow 高质量外链 |
 | 15 | **Hacker News (Show HN)** | `https://news.ycombinator.com/submit` | 硅谷与全球硬核系统工程师 | 是 | 标题格式：`Show HN: Real-time VPS & Dual-ISP stock monitor across 121 hosts`，零营销词 |
 | 16 | **Reddit `r/vps`** | `https://www.reddit.com/r/vps/submit` | 全球精准 VPS 采购者与评测玩家 | 是 | 严禁直发商家 AFF 链接；发 `/en/` 聚合工作台与开源仓库，定位社区比价利器 |
 | 17 | **Reddit `r/selfhosted`** | `https://www.reddit.com/r/selfhosted/submit` | 全球自托管极客（高频购买大盘/Ryzen VPS） | 是 | 聚焦帮 Self-hoster 找大流量、Ryzen、低价年付机器与自部署监控能力 |
@@ -87,7 +87,7 @@
 
 - **Day 1**：完成 #30（Bing + GSC + IndexNow）、#29（GitHub About 标签）、#1（NodeSeek）、#2（Linux.do）
 - **Day 2**：完成 #4（V2EX）、#6（阮一峰周刊 Issue）、#27 & #28（两个 `llms.txt` 目录）
-- **Day 3**：完成 #13（Product Hunt 预约）、#14（DevHunt PR）、#16 & #17（Reddit `r/vps` & `r/selfhosted`）
+- **Day 3**：完成 #13（Product Hunt 预约）、#14（DevHunt 官网登录提交）、#16 & #17（Reddit `r/vps` & `r/selfhosted`）
 - **Day 4**：完成 #7（小众软件）、#8（少数派 Matrix）、#9（HelloGitHub）、#10（OSCHINA）、#15（Show HN）
 - **Day 5**：完成 #3（HostLoc）、#5（NodeLoc）、#19（AlternativeTo）、#20（Uneed）、#24（SaaSHub）
 - **Day 6**：完成其余 #11、#12、#18、#21、#22、#23、#25、#26 收尾，并在 GSC 外链面板跟踪收录进度！

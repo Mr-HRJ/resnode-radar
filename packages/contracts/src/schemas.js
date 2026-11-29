@@ -69,7 +69,29 @@ export const RadarEventSchema = z
     stockCount: z.number().int().nonnegative().nullable(),
     orderUrl: z.string().nullable()
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((ev, ctx) => {
+    if (ev.type === "price") {
+      if (typeof ev.priceValue !== "number" || !Number.isFinite(ev.priceValue)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["priceValue"],
+          message: "Price event requires finite numeric priceValue"
+        });
+      }
+      if (
+        typeof ev.previousPriceValue !== "number" ||
+        !Number.isFinite(ev.previousPriceValue) ||
+        ev.previousPriceValue <= 0
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["previousPriceValue"],
+          message: "Price event requires positive numeric previousPriceValue"
+        });
+      }
+    }
+  });
 
 export const FxSnapshotSchema = z
   .object({
@@ -108,6 +130,7 @@ export const FullProductSchema = z
     hardware: z.string().nullable().optional(),
     bandwidth: z.string().nullable().optional(),
     orderUrl: z.string().nullable().optional(),
+    productUrl: z.string().nullable().optional(),
     evidence: z.string().min(1),
     note: z.string().nullable().optional(),
     error: z.string().nullable().optional(),
@@ -173,6 +196,7 @@ export const CompactProductSchema = z
     hardware: z.string().nullable().optional(),
     bandwidth: z.string().nullable().optional(),
     orderUrl: z.string().nullable().optional(),
+    productUrl: z.string().nullable().optional(),
     note: z.string().nullable().optional(),
     error: z.string().nullable().optional(),
     diagnostic: z.boolean().optional(),
@@ -240,17 +264,30 @@ export const SourceAuditSchema = z.object({
   )
 });
 
+const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9._-]{1,120}$/;
+const SAFE_SNAPSHOT_PATH_RE = /^data\/snapshots\/[A-Za-z0-9._-]{1,120}\/snapshot\.json$/;
+const SAFE_AUDIT_DIR_PATH_RE = /^data\/snapshots\/[A-Za-z0-9._-]{1,120}\/audit$/;
+
 export const LatestPointerSchema = z.discriminatedUnion("mode", [
   z.object({
     schemaVersion: z.literal(2),
     dictVersion: z.literal(DICT_VERSION),
     mode: z.literal("v2"),
-    snapshotId: z.string().min(1),
+    snapshotId: z
+      .string()
+      .regex(SAFE_SNAPSHOT_ID_RE)
+      .refine((v) => !v.includes(".."), "Invalid snapshotId"),
     v1Sha256: z.string().regex(/^[0-9a-f]{64}$/),
     generatedAt: z.string().min(1),
     publishedAt: z.string().min(1),
-    snapshotPath: z.string().min(1),
-    auditDirPath: z.string().min(1)
+    snapshotPath: z
+      .string()
+      .regex(SAFE_SNAPSHOT_PATH_RE)
+      .refine((v) => !v.includes(".."), "Invalid snapshotPath"),
+    auditDirPath: z
+      .string()
+      .regex(SAFE_AUDIT_DIR_PATH_RE)
+      .refine((v) => !v.includes(".."), "Invalid auditDirPath")
   }),
   z.object({
     schemaVersion: z.literal(2),

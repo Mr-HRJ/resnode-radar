@@ -1,12 +1,16 @@
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElButton, ElDialog, ElIcon } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
 import {
   MEDIA_KIT_TIERS,
+  normalizeMerchantWebsiteUrl,
   safeUrl,
   validateSubmissionPayload
 } from "@resnode-radar/contracts";
+
+const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const SUBMIT_TIMEOUT_MS = 12_000;
 
 const props = defineProps({
   store: {
@@ -26,6 +30,32 @@ const submitting = ref(false);
 const errorMsg = ref("");
 const submittedOk = ref(false);
 const fallbackMessage = ref("");
+const draftNotice = ref("");
+
+let openSeq = 0;
+let draftRevision = 0;
+let requestSeq = 0;
+let activeRequestId = 0;
+let activeSubmitCtrl = null;
+let draftIdempotencyKey = "";
+
+function createIdempotencyKey() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `sub_${globalThis.crypto.randomUUID()}`;
+  }
+  return `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function cancelActiveSubmission() {
+  openSeq += 1;
+  draftRevision += 1;
+  activeRequestId = ++requestSeq;
+  activeSubmitCtrl?.abort();
+  activeSubmitCtrl = null;
+  submitting.value = false;
+  draftIdempotencyKey = "";
+  draftNotice.value = "";
+}
 
 const TYPE_OPTIONS = [
   { value: "inclusion", label: "免费商家收录（公开套餐源自动巡检）" },
@@ -60,6 +90,27 @@ const form = reactive({
   companyFax: ""
 });
 
+// Track monotonic draftRevision and rotate/clear draftIdempotencyKey synchronously whenever
+// the user modifies any draft field, while preserving the key across retries of an unchanged draft.
+watch(
+  () => [
+    form.type,
+    form.providerName,
+    form.websiteUrl,
+    form.contactChannel,
+    form.contactValue,
+    form.panelType,
+    form.promoInfo,
+    form.message,
+    form.companyFax
+  ],
+  () => {
+    draftRevision += 1;
+    draftIdempotencyKey = "";
+  },
+  { flush: "sync" }
+);
+
 function syncTabState(tab) {
   const normalized = tab === "sponsor" ? "sponsor" : "inclusion";
   activeTab.value = normalized;
@@ -72,17 +123,29 @@ function syncTabState(tab) {
 
 watch(
   () => [visible.value, props.store.state.partnerInitialTab],
-  ([isOpen, initTab]) => {
+  ([isOpen, initTab], prev = [false, null]) => {
+    const wasOpen = Boolean(prev?.[0]);
+    if (isOpen !== wasOpen) {
+      cancelActiveSubmission();
+    }
     if (isOpen) {
       errorMsg.value = "";
       fallbackMessage.value = "";
+      draftNotice.value = "";
       submittedOk.value = false;
       activeTab.value = initTab === "sponsor" ? "sponsor" : "inclusion";
       form.type = initTab === "sponsor" ? "sponsor" : "inclusion";
+      if (!props.store.state.communityConfigLoaded) {
+        void props.store.loadCommunityConfig?.();
+      }
     }
   },
   { immediate: true }
 );
+
+onBeforeUnmount(() => {
+  cancelActiveSubmission();
+});
 
 function handleSelectTab(tab) {
   syncTabState(tab);
@@ -96,6 +159,8 @@ function handlePickTier(tierId) {
 }
 
 function resetSubmissionForm() {
+  draftRevision += 1;
+  draftIdempotencyKey = "";
   form.providerName = "";
   form.websiteUrl = "";
   form.contactValue = "";
@@ -105,6 +170,7 @@ function resetSubmissionForm() {
   form.companyFax = "";
   errorMsg.value = "";
   fallbackMessage.value = "";
+  draftNotice.value = "";
   submittedOk.value = false;
 }
 
@@ -123,20 +189,39 @@ function buildDraftText() {
 }
 
 async function handleSubmit() {
-  if (submitting.value) return;
+  if (submitting.value || !visible.value) return;
   errorMsg.value = "";
   fallbackMessage.value = "";
+  draftNotice.value = "";
   submittedOk.value = false;
 
+  const trimmedProvider = form.providerName.trim();
+  const normalizedWebsiteUrl = normalizeMerchantWebsiteUrl(form.websiteUrl);
+  if (trimmedProvider.length >= 2 && !normalizedWebsiteUrl) {
+    errorMsg.value = "请填写合法的 http(s) 官方网站链接";
+    return;
+  }
+  if (
+    trimmedProvider.length >= 2 &&
+    form.contactChannel === "email" &&
+    !EMAIL_ADDRESS_RE.test(form.contactValue.trim())
+  ) {
+    errorMsg.value = "请填写有效的电子邮箱地址";
+    return;
+  }
+
+  const submitDraftRevision = draftRevision;
+  const idempotencyKey = draftIdempotencyKey || createIdempotencyKey();
   const check = validateSubmissionPayload({
     type: form.type,
     providerName: form.providerName,
-    websiteUrl: form.websiteUrl,
+    websiteUrl: normalizedWebsiteUrl || form.websiteUrl,
     contactChannel: form.contactChannel,
     contactValue: form.contactValue,
     panelType: form.panelType,
     promoInfo: form.promoInfo,
     message: form.message,
+    idempotencyKey,
     companyFax: form.companyFax
   });
 
@@ -144,22 +229,86 @@ async function handleSubmit() {
     errorMsg.value = check.error || "提交字段校验未通过，请检查必填项";
     return;
   }
+  draftIdempotencyKey = idempotencyKey;
+
+  const sessionSeq = openSeq;
+  const requestId = ++requestSeq;
+  activeRequestId = requestId;
+  activeSubmitCtrl?.abort();
+  const ctrl = new AbortController();
+  activeSubmitCtrl = ctrl;
+  const timeoutSignal =
+    typeof AbortSignal?.timeout === "function"
+      ? AbortSignal.timeout(SUBMIT_TIMEOUT_MS)
+      : null;
+  const reqSignal =
+    timeoutSignal && typeof AbortSignal?.any === "function"
+      ? AbortSignal.any([ctrl.signal, timeoutSignal])
+      : ctrl.signal;
+
+  const isStaleRequest = () =>
+    sessionSeq !== openSeq ||
+    requestId !== activeRequestId ||
+    !visible.value ||
+    ctrl.signal.aborted;
 
   submitting.value = true;
   try {
     const res = await props.store.fetchRequest("./api/v1/submissions", {
       method: "POST",
+      signal: reqSignal,
       headers: {
         "Content-Type": "application/json",
-        Accept: "application/json"
+        Accept: "application/json",
+        "X-Idempotency-Key": idempotencyKey
       },
-      body: JSON.stringify(check.data)
+      body: JSON.stringify({ ...check.data, idempotencyKey })
     });
 
+    if (isStaleRequest()) return;
+
     if (res && res.ok) {
-      submittedOk.value = true;
+      let receipt = null;
+      try {
+        receipt = await res.json();
+      } catch {
+        receipt = null;
+      }
+      if (isStaleRequest()) return;
+      const validReceipt = Boolean(
+        receipt &&
+          typeof receipt === "object" &&
+          !Array.isArray(receipt) &&
+          receipt.ok === true &&
+          ((typeof receipt.id === "number" && Number.isFinite(receipt.id) && receipt.id > 0) ||
+            (typeof receipt.id === "string" && receipt.id.trim().length > 0) ||
+            receipt.accepted === true)
+      );
+      if (validReceipt) {
+        if (draftRevision !== submitDraftRevision) {
+          const receiptId =
+            typeof receipt.id === "number" && Number.isFinite(receipt.id) && receipt.id > 0
+              ? String(receipt.id)
+              : typeof receipt.id === "string" && receipt.id.trim().length > 0
+                ? receipt.id.trim()
+                : "";
+          draftNotice.value = receiptId
+            ? `上一份提交已受理（#${receiptId}），你修改后的新草稿已保留，如需再次提交请重新点击提交。`
+            : "上一份提交已受理，你修改后的新草稿已保留，如需再次提交请重新点击提交。";
+          submitting.value = false;
+          return;
+        }
+        draftIdempotencyKey = "";
+        submittedOk.value = true;
+        return;
+      }
+      if (draftRevision !== submitDraftRevision) return;
+      fallbackMessage.value =
+        "当前部署环境返回的提交回执无效（可能处于纯静态镜像或未启用提交接口），请一键复制站长邮箱直联，将在 24h 内回复：";
       return;
     }
+
+    if (draftRevision !== submitDraftRevision) return;
 
     if (res?.status === 429) {
       fallbackMessage.value =
@@ -172,16 +321,24 @@ async function handleSubmit() {
       } catch {
         // ignore parse error
       }
+      if (isStaleRequest() || draftRevision !== submitDraftRevision) return;
       errorMsg.value = serverErr || "提交内容格式未通过服务端校验";
     } else {
       fallbackMessage.value =
         "当前部署环境暂未启用在线表单网关或网络离线，请一键复制站长邮箱直联，将在 24h 内回复：";
     }
   } catch {
-    fallbackMessage.value =
-      "当前网络连接离线或处于纯静态镜像环境，请一键复制站长邮箱直联，将在 24h 内回复：";
+    if (isStaleRequest() || draftRevision !== submitDraftRevision) return;
+    fallbackMessage.value = timeoutSignal?.aborted
+      ? "提交请求超时，请一键复制站长邮箱直联，将在 24h 内回复："
+      : "当前网络连接离线或处于纯静态镜像环境，请一键复制站长邮箱直联，将在 24h 内回复：";
   } finally {
-    submitting.value = false;
+    if (activeSubmitCtrl === ctrl) {
+      activeSubmitCtrl = null;
+    }
+    if (sessionSeq === openSeq && requestId === activeRequestId) {
+      submitting.value = false;
+    }
   }
 }
 
@@ -397,7 +554,7 @@ function handleTrapTabKeydown(event) {
               data-partner-success
             >
               <strong>提交成功！</strong>
-              <p>已收到您的合作/收录申请，站长 TG 已收到实时提醒，将在 24h 内对接！</p>
+              <p>申请已登记入库，站长将尽快核验并联系。</p>
               <ElButton
                 size="small"
                 class="radar-el-btn"
@@ -528,6 +685,16 @@ function handleTrapTabKeydown(event) {
                   placeholder="可填写公开 cart.php 分组链接、主营机房线路（如美区双ISP / 香港CN2）或合作排期需求…"
                 ></textarea>
               </label>
+
+              <div
+                v-if="draftNotice"
+                class="partner-feedback-box is-warn"
+                data-partner-notice
+                role="status"
+                aria-live="polite"
+              >
+                <span>{{ draftNotice }}</span>
+              </div>
 
               <div v-if="errorMsg" class="partner-feedback-box is-error" data-partner-error>
                 <span>{{ errorMsg }}</span>

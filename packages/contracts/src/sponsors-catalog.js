@@ -44,7 +44,7 @@ export const MEDIA_KIT_TIERS = Object.freeze([
     priceHint: "AFF 佣金合作 / 联名让利",
     features: Object.freeze([
       "选机列表、详情抽屉与商家名录全链路挂载「专属优惠码一键复制」胶囊",
-      "商家名录点亮「官方合作」标识，提升跨境买家信任转化",
+      "商家名录点亮「官方合作」标识，提升真实买家信任转化",
       "补货触发 Telegram 频道推送时同步附带专属折扣口令"
     ])
   }),
@@ -75,23 +75,63 @@ export const MEDIA_KIT_TIERS = Object.freeze([
 export const SUBMISSION_TYPES = ["inclusion", "affiliate", "sponsor", "review"];
 export const CONTACT_CHANNELS = ["email", "telegram", "wechat", "x"];
 
-export const SubmissionInputSchema = z.object({
-  type: z.enum(SUBMISSION_TYPES),
-  providerName: z.string().trim().min(2, "请填写商家或项目名称").max(80, "名称过长"),
-  websiteUrl: z
-    .string()
-    .trim()
-    .min(4, "请填写官方网站地址")
-    .max(240, "网址过长")
-    .refine((v) => Boolean(safeUrl(v)), "请填写合法的 http(s) 官方网站链接"),
-  contactChannel: z.enum(CONTACT_CHANNELS),
-  contactValue: z.string().trim().min(2, "请填写您的联系方式").max(120, "联系方式过长"),
-  panelType: z.string().trim().max(40).optional().default(""),
-  promoInfo: z.string().trim().max(160).optional().default(""),
-  message: z.string().trim().max(1000, "补充说明请控制在 1000 字以内").optional().default(""),
-  // Honeypot field: must remain empty for real human submissions
-  companyFax: z.string().max(200).optional().default("")
-});
+const BARE_DOMAIN_URL_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?(?:\/[^\s]*)?$/i;
+const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function normalizeMerchantWebsiteUrl(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw || /\s/.test(raw)) return "";
+  let candidate = raw;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    if (!BARE_DOMAIN_URL_RE.test(raw)) return "";
+    candidate = `https://${raw}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
+    if (!parsed.hostname || !parsed.hostname.includes(".")) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+export const SubmissionInputSchema = z
+  .object({
+    type: z.enum(SUBMISSION_TYPES),
+    providerName: z.string().trim().min(2, "请填写商家或项目名称").max(80, "名称过长"),
+    websiteUrl: z
+      .string()
+      .trim()
+      .min(4, "请填写官方网站地址")
+      .max(240, "网址过长")
+      .refine((v) => Boolean(normalizeMerchantWebsiteUrl(v)), "请填写合法的 http(s) 官方网站链接"),
+    contactChannel: z.enum(CONTACT_CHANNELS),
+    contactValue: z.string().trim().min(2, "请填写您的联系方式").max(120, "联系方式过长"),
+    panelType: z.string().trim().max(40).optional().default(""),
+    promoInfo: z.string().trim().max(160).optional().default(""),
+    message: z.string().trim().max(1000, "补充说明请控制在 1000 字以内").optional().default(""),
+    idempotencyKey: z
+      .string()
+      .trim()
+      .max(128)
+      .regex(/^[a-zA-Z0-9._:-]*$/)
+      .optional()
+      .default(""),
+    // Honeypot field: must remain empty for real human submissions
+    companyFax: z.string().max(200).optional().default("")
+  })
+  .superRefine((val, ctx) => {
+    if (val.contactChannel === "email" && !EMAIL_ADDRESS_RE.test(val.contactValue)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["contactValue"],
+        message: "请填写有效的电子邮箱地址"
+      });
+    }
+  });
 
 export function validateSubmissionPayload(rawInput) {
   if (!rawInput || typeof rawInput !== "object") {
@@ -106,6 +146,10 @@ export function validateSubmissionPayload(rawInput) {
   if (val.companyFax && val.companyFax.trim().length > 0) {
     return { ok: false, error: "Spam rejected", honeypot: true, data: null };
   }
+  const normalizedUrl = normalizeMerchantWebsiteUrl(val.websiteUrl);
+  if (!normalizedUrl) {
+    return { ok: false, error: "请填写合法的 http(s) 官方网站链接", honeypot: false, data: null };
+  }
   return {
     ok: true,
     honeypot: false,
@@ -113,20 +157,21 @@ export function validateSubmissionPayload(rawInput) {
     data: {
       type: val.type,
       providerName: val.providerName,
-      websiteUrl: safeUrl(val.websiteUrl),
+      websiteUrl: normalizedUrl,
       contactChannel: val.contactChannel,
       contactValue: val.contactValue,
       panelType: val.panelType || "",
       promoInfo: val.promoInfo || "",
-      message: val.message || ""
+      message: val.message || "",
+      idempotencyKey: val.idempotencyKey || ""
     }
   };
 }
 
 function isNotExpired(expiresAt, nowMs = Date.now()) {
-  if (!expiresAt) return true;
-  const ms = Date.parse(expiresAt);
-  return Number.isFinite(ms) ? ms > nowMs : true;
+  if (expiresAt === undefined || expiresAt === null || expiresAt === "") return true;
+  const ms = Date.parse(String(expiresAt));
+  return Number.isFinite(ms) ? ms > nowMs : false;
 }
 
 export function getProviderPartnerBadge(providerId, nowMs = Date.now(), overrides = null) {
@@ -139,6 +184,22 @@ export function getProviderPartnerBadge(providerId, nowMs = Date.now(), override
     badgeLabel: String(entry.badgeLabel || "官方合作"),
     verifiedNote: String(entry.verifiedNote || "")
   };
+}
+
+function isPlanLiveVerified(plan) {
+  if (!plan) return false;
+  if (
+    plan._isSnapshot ||
+    plan.evidenceLevel?.value === "snapshot" ||
+    plan.evidenceLevel?.value === "unverified"
+  ) {
+    return false;
+  }
+  if (plan.verification && typeof plan.verification === "object") {
+    if (plan.verification.state && plan.verification.state !== "verified") return false;
+    if ("verifiedAt" in plan.verification && !plan.verification.verifiedAt) return false;
+  }
+  return true;
 }
 
 export function getActiveFeaturedSponsors(plans = [], nowMs = Date.now(), overrides = null) {
@@ -165,6 +226,9 @@ export function getActiveFeaturedSponsors(plans = [], nowMs = Date.now(), overri
       }
     }
     const affMeta = getAffiliateMeta(slot.providerId);
+    const liveAvailCount = availPlans.filter((p) => isPlanLiveVerified(p)).length;
+    const hasSnapshotEvidence = availPlans.some((p) => Boolean(p._isSnapshot));
+    const hasUnverifiedEvidence = liveAvailCount < availPlans.length;
     result.push({
       id: slot.id || `sponsor-${slot.providerId}`,
       providerId: slot.providerId,
@@ -173,6 +237,9 @@ export function getActiveFeaturedSponsors(plans = [], nowMs = Date.now(), overri
       headline: slot.headline || bestPlan.name,
       note: slot.note || "",
       availCount: availPlans.length,
+      liveAvailCount,
+      hasSnapshotEvidence,
+      hasUnverifiedEvidence,
       bestPlan,
       promoCode: slot.promoCode || affMeta.promoCode || "",
       promoLabel: slot.promoLabel || affMeta.promoLabel || ""

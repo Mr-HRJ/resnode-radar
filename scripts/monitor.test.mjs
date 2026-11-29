@@ -269,7 +269,7 @@ test("discovery does not read a sitemap redirected off the allowed hosts", () =>
 
 test("official redirect loops retain a bounded error", () => {
   const { products, calls } = runMonitor({ [sourceUrl]: { status: 302, location: sourceUrl } });
-  assert.equal(calls.length, 21);
+  assert.equal(calls.length, 6);
   assert.equal(products[0].status, "error");
   assert.match(products[0].raw.attempts[0].error, /redirect/i);
 });
@@ -283,27 +283,78 @@ test("transport and HTTP failures keep their existing attempt evidence", () => {
   assert.equal(unavailable.products[0].raw.attempts[0].httpStatus, 503);
 });
 
-test("Reader requests keep the separate third-party acquisition path", () => {
+test("Reader requests keep the separate third-party acquisition path with manual redirects", () => {
   const readerUrl = `https://r.jina.ai/${sourceUrl}`;
   const { products, calls } = runMonitor({
     [sourceUrl]: { body: "No product cards" },
     [readerUrl]: { status: 503 }
   }, { readerSnapshot: { enabled: true, urls: [sourceUrl] } });
   assert.equal(calls.at(-1).url, readerUrl);
-  assert.equal(calls.at(-1).redirect, "follow");
+  assert.equal(calls.at(-1).redirect, "manual");
   assert.equal(products[0].raw.attempts.at(-1).strategy, "reader_snapshot");
   assert.equal(products[0].raw.attempts.at(-1).outcome, "http_error");
 });
 
-test("other provider adapters keep automatic redirects", () => {
-  const finalUrl = "https://other-provider.com/catalog";
-  const { products, calls } = runMonitor({
-    [sourceUrl]: { status: 302, location: finalUrl },
-    [finalUrl]: { body: productHtml }
+test("other provider adapters follow bounded manual redirects on same provider host and reject off-host or private redirects", () => {
+  const sameHostFinal = "https://aaitr.com/catalog";
+  const okRun = runMonitor({
+    [sourceUrl]: { status: 302, location: sameHostFinal },
+    [sameHostFinal]: { body: productHtml }
   }, { adapter: "whmcs_group", provider: "Offline provider" });
-  assert.equal(calls[0].redirect, "follow");
-  assert.equal(products[0].status, "available");
-  assert.equal(products[0].finalUrl, finalUrl);
+  assert.equal(okRun.calls[0].redirect, "manual");
+  assert.equal(okRun.products[0].status, "available");
+  assert.equal(okRun.products[0].finalUrl, sameHostFinal);
+
+  for (const unsafeRedirect of [
+    "https://other-provider.com/catalog",
+    "http://127.0.0.1/admin",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[::ffff:127.0.0.1]/secret",
+    "file:///etc/passwd"
+  ]) {
+    const blocked = runMonitor({
+      [sourceUrl]: { status: 302, location: unsafeRedirect },
+      [unsafeRedirect]: { body: productHtml }
+    }, { adapter: "whmcs_group", provider: "Offline provider" });
+    assert.deepEqual(blocked.calls.map((c) => c.url), [sourceUrl]);
+    assert.equal(blocked.products[0].status, "error");
+    assert.match(blocked.products[0].error, /outside approved|private|internal|protocol/i);
+  }
+});
+
+test("native fetch enforces streaming 6 MiB decoded-byte cap and cancels oversized payloads", () => {
+  const oversizedBody = "A".repeat(6 * 1024 * 1024 + 1024);
+  const { products } = runMonitor(
+    { [sourceUrl]: { body: oversizedBody } },
+    { adapter: "whmcs_group", provider: "Offline provider" }
+  );
+  assert.equal(products[0].status, "error");
+  assert.match(products[0].error, /exceeds size limit/i);
+});
+
+test("browser probe never passes --no-sandbox and records a clean skipped diagnostic when sandboxing fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "resnode-chrome-sandbox-"));
+  const fakeChrome = join(dir, "fake-chrome.mjs");
+  const argsFile = join(dir, "chrome-args.json");
+  try {
+    writeFileSync(
+      fakeChrome,
+      `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));\nconsole.error("FATAL:zygote_host_impl_linux.cc: No usable sandbox!");\nprocess.exit(1);\n`,
+      { mode: 0o755 }
+    );
+    const { products } = runMonitor(
+      { [sourceUrl]: { body: "No product cards" } },
+      { browserProbe: { enabled: true }, readerSnapshot: { enabled: false } },
+      { AAITR_CHROME_BIN: fakeChrome }
+    );
+    const passedArgs = JSON.parse(readFileSync(argsFile, "utf8"));
+    assert.equal(passedArgs.includes("--no-sandbox"), false, "Must never pass --no-sandbox");
+    const chromeAttempt = products[0].raw.attempts.find((a) => a.strategy === "headless_chrome");
+    assert.equal(chromeAttempt?.outcome, "skipped");
+    assert.match(chromeAttempt?.note, /Sandboxed Chrome probe unavailable/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 

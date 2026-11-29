@@ -6,7 +6,6 @@ import {
   REVIEW_DOSSIERS,
   SHOP_TAG_DEFS,
   SHOP_TAG_ORDER,
-  buildGoUrl,
   evaluateProviderTags,
   formatCny,
   getAffiliateMeta,
@@ -21,7 +20,7 @@ import {
 import ShopTagBadge from "../icons/ShopTagBadge.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import RadarSelect from "../ui/RadarSelect.vue";
-import { smartBrandMonogram } from "../../utils/plan-presenters.js";
+import { resolveGoHref, smartBrandMonogram } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -54,7 +53,7 @@ const PROV_FEATURES = [
 
 const PROV_SORTS = [
   ["recommended", "排序: 常用推荐优先"],
-  ["avail-desc", "排序: 在售现货最多"],
+  ["available-desc", "排序: 在售现货最多"],
   ["exact-desc", "排序: 精确库存最多"],
   ["price-asc", "排序: 最低月均从低到高"],
   ["name-asc", "排序: 品牌名称 A–Z"]
@@ -106,7 +105,7 @@ const enriched = computed(() =>
     const partnerBadge = getProviderPartnerBadge(p.id, props.store.nowMs.value);
     const rawWebsite = safeUrl(p.website);
     const websiteHref = rawWebsite
-      ? buildGoUrl(p, { targetUrl: rawWebsite, src: "providers" })
+      ? resolveGoHref(p, { targetUrl: rawWebsite, src: "providers" })
       : "";
     return {
       provider: p,
@@ -186,7 +185,7 @@ const filteredProviders = computed(() => {
       return true;
     })
     .sort((a, b) => {
-      if (sort === "avail-desc") {
+      if (sort === "available-desc" || sort === "avail-desc") {
         return (
           b.health.available - a.health.available ||
           providerBaseWeight(b.provider.id) - providerBaseWeight(a.provider.id)

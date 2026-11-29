@@ -2,7 +2,6 @@
 import { computed } from "vue";
 import { ElButton } from "element-plus";
 import {
-  buildGoUrl,
   formatEventDelta,
   getAffiliateMeta,
   plain,
@@ -11,6 +10,7 @@ import {
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import {
   renderSpecsParts,
+  resolveGoHref,
   roleSolidBadgeClass,
   routeChipClass
 } from "../../utils/plan-presenters.js";
@@ -41,7 +41,7 @@ const affMeta = computed(() =>
 const orderHref = computed(() => {
   const raw = safeUrl(props.plan.orderUrl);
   if (!raw) return "";
-  return buildGoUrl(props.plan._providerId || props.plan.providerId || props.plan, {
+  return resolveGoHref(props.plan._providerId || props.plan.providerId || props.plan, {
     targetUrl: raw,
     productId: props.plan.id || "",
     src: "card"
@@ -216,7 +216,18 @@ function handleCardClick(event) {
       </div>
     </div>
 
-    <div class="plan-title" :title="plain(plan.name)">{{ plain(plan.name) }}</div>
+    <button
+      type="button"
+      class="plan-title plan-title-btn"
+      data-stop-row
+      data-action="inspect-plan-title"
+      :data-product-id="plan.id"
+      :title="plain(plan.name)"
+      :aria-label="`查看套餐证据详情：${plain(plan.name)}`"
+      @click.stop="store.openInspector(plan.id)"
+    >
+      {{ plain(plan.name) }}
+    </button>
 
     <div class="net-stack">
       <span :class="roleSolidBadgeClass(plan._classify.ipTier.tone)">

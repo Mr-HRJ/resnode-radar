@@ -82,7 +82,7 @@ function chipTag(ev) {
           :data-ticker-product-id="ev.productId"
           @click="emit('inspect', ev.productId)"
         >
-          <span class="mono" style="color: var(--ink-faint); font-size: 10.5px">
+          <span class="mono ticker-time">
             {{ formatClockTime(ev.at) }}
           </span>
           <span :class="chipTag(ev).cls">{{ chipTag(ev).text }}</span>
@@ -111,7 +111,7 @@ function chipTag(ev) {
           aria-hidden="true"
           @click="emit('inspect', ev.productId)"
         >
-          <span class="mono" style="color: var(--ink-faint); font-size: 10.5px">
+          <span class="mono ticker-time">
             {{ formatClockTime(ev.at) }}
           </span>
           <span :class="chipTag(ev).cls">{{ chipTag(ev).text }}</span>

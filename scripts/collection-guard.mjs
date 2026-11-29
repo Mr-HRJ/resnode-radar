@@ -1,6 +1,6 @@
-import { appendFileSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Decides whether a scheduled collection should run. Cloudflare's cron dispatches the
 // workflow every 10 minutes; GitHub's own (often delayed) schedule is only a fallback,
@@ -47,10 +47,26 @@ function readOptional(path) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+function isDirectEntrypoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return pathToFileURL(resolve(process.argv[1])).href === metaUrl;
+  }
+}
+
+if (isDirectEntrypoint(import.meta.url)) {
+  const configuredDataDir = resolve(process.cwd(), process.env.MONITOR_DATA_DIR || "data");
+  const productsPath = process.env.MONITOR_OUTPUT
+    ? resolve(process.cwd(), process.env.MONITOR_OUTPUT)
+    : join(configuredDataDir, "products.json");
+  const fxPath = process.env.MONITOR_FX_FILE
+    ? resolve(process.cwd(), process.env.MONITOR_FX_FILE)
+    : join(configuredDataDir, "fx.json");
   const decision = collectionDecision({
-    productsJson: readOptional("data/products.json"),
-    fxJson: readOptional("data/fx.json"),
+    productsJson: readOptional(productsPath),
+    fxJson: readOptional(fxPath),
     force: process.env.FORCE_COLLECTION === "true",
     intervalMinutes: Number(process.env.COLLECTION_INTERVAL_MINUTES ?? 10)
   });

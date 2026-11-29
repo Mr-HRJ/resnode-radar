@@ -1,8 +1,10 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { timestampMs } from "../events/radar-events.js";
+import { readResponseTextWithCap } from "../transport/safe-fetch.js";
 
 export const ecbDailyUrl = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
+export const FX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const sourceUrl =
   "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html";
 
@@ -10,6 +12,14 @@ function validDay(value) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const time = Date.parse(`${value}T00:00:00.000Z`);
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+export function isFxDateFresh(snapshot, nowMs = Date.now(), maxAgeMs = FX_MAX_AGE_MS) {
+  if (!snapshot || !validDay(snapshot.date) || !Number.isFinite(nowMs)) return false;
+  const refDateMs = Date.parse(`${snapshot.date}T00:00:00.000Z`);
+  if (!Number.isFinite(refDateMs)) return false;
+  const ageMs = nowMs - refDateMs;
+  return ageMs >= -86_400_000 && ageMs <= maxAgeMs;
 }
 
 export function isFxSnapshot(value, now = Date.now()) {
@@ -101,7 +111,21 @@ export function parseEcbRates(xml) {
   return snapshot;
 }
 
-export function readFxSnapshot(filePath = "data/fx.json", logger = console) {
+export function resolveFxFilePath({ env = process.env, cwd = process.cwd() } = {}) {
+  const explicitFxFile =
+    typeof env?.MONITOR_FX_FILE === "string" ? env.MONITOR_FX_FILE.trim() : "";
+  if (explicitFxFile) {
+    return resolve(cwd, explicitFxFile);
+  }
+  const configuredDataDir =
+    typeof env?.MONITOR_DATA_DIR === "string" ? env.MONITOR_DATA_DIR.trim() : "";
+  if (configuredDataDir) {
+    return join(resolve(cwd, configuredDataDir), "fx.json");
+  }
+  return join(resolve(cwd), "data/fx.json");
+}
+
+export function readFxSnapshot(filePath = resolveFxFilePath(), logger = console) {
   try {
     const snapshot = JSON.parse(readFileSync(filePath, "utf8"));
     if (!isFxSnapshot(snapshot)) throw new Error("invalid FX snapshot");
@@ -113,38 +137,57 @@ export function readFxSnapshot(filePath = "data/fx.json", logger = console) {
 }
 
 export async function updateRates({
-  filePath = "data/fx.json",
+  filePath,
+  cwd = process.cwd(),
+  env = process.env,
   fetchImpl = globalThis.fetch,
   now = new Date().toISOString(),
   logger = console
 } = {}) {
-  const previous = readFxSnapshot(filePath, logger);
+  const targetFilePath = filePath ?? resolveFxFilePath({ env, cwd });
+  const previous = readFxSnapshot(targetFilePath, logger);
+  const nowMs = timestampMs(now);
   try {
-    if (!Number.isFinite(timestampMs(now))) throw new Error("Invalid FX fetch timestamp");
+    if (!Number.isFinite(nowMs)) throw new Error("Invalid FX fetch timestamp");
     const response = await fetchImpl(ecbDailyUrl, {
       headers: { accept: "application/xml" },
       signal: AbortSignal.timeout(15000)
     });
     if (!response.ok) throw new Error(`ECB returned HTTP ${response.status}`);
-    const snapshot = { ...parseEcbRates(await response.text()), fetchedAt: now };
-    if (!isFxSnapshot(snapshot)) {
+    const body = await readResponseTextWithCap(response, 2 * 1024 * 1024);
+    const snapshot = { ...parseEcbRates(body), fetchedAt: now };
+    if (!isFxSnapshot(snapshot, Math.max(Date.now(), nowMs))) {
       throw new Error("ECB returned rates dated after the fetch timestamp");
     }
     if (previous && snapshot.date < previous.date) {
-      throw new Error(`ECB returned an older reference date (${snapshot.date})`);
+      const staleError = `ECB returned an older reference date (${snapshot.date} < ${previous.date})`;
+      logger.warn(
+        `ECB update stale: ${staleError}. Keeping reference rates dated ${previous.date}.`
+      );
+      return { updated: false, stale: true, snapshot: previous, error: staleError };
     }
-    mkdirSync(dirname(resolve(filePath)), { recursive: true });
-    const tempFxPath = `${filePath}.${process.pid}.tmp`;
+    if (!isFxDateFresh(snapshot, nowMs)) {
+      const staleError = `ECB returned stale reference date (${snapshot.date}, older than 7 days)`;
+      logger.warn(
+        `ECB update stale: ${staleError}. ${
+          previous ? `Keeping reference rates dated ${previous.date}.` : "No fresh reference rates available."
+        }`
+      );
+      return { updated: false, stale: true, snapshot: previous, error: staleError };
+    }
+    mkdirSync(dirname(resolve(targetFilePath)), { recursive: true });
+    const tempFxPath = `${targetFilePath}.${process.pid}.tmp`;
     writeFileSync(tempFxPath, `${JSON.stringify(snapshot, null, 2)}\n`);
-    renameSync(tempFxPath, filePath);
-    logger.log(`Wrote ${filePath} with ECB reference rates for ${snapshot.date}`);
-    return { updated: true, snapshot };
+    renameSync(tempFxPath, targetFilePath);
+    logger.log(`Wrote ${targetFilePath} with ECB reference rates for ${snapshot.date}`);
+    return { updated: true, stale: false, snapshot };
   } catch (error) {
     logger.warn(
       `ECB update failed: ${error.message}. ${
         previous ? `Keeping reference rates dated ${previous.date}.` : "No reference rates available."
       }`
     );
-    return { updated: false, snapshot: previous, error: error.message };
+    const cacheStale = Boolean(previous && Number.isFinite(nowMs) && !isFxDateFresh(previous, nowMs));
+    return { updated: false, stale: cacheStale, snapshot: previous, error: error.message };
   }
 }

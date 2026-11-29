@@ -1,12 +1,13 @@
 <script setup>
 import { computed } from "vue";
 import {
-  buildGoUrl,
   formatCny,
   getActiveFeaturedSponsors,
+  monitorFreshness,
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
+import { resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -27,6 +28,57 @@ const sponsors = computed(() =>
   )
 );
 
+const isSnapshotStale = computed(() => {
+  if (typeof props.store.isStale === "boolean") return props.store.isStale;
+  if (props.store.isStale?.value !== undefined) return Boolean(props.store.isStale.value);
+  const generatedAt = props.store.rawPayload?.value?.generatedAt;
+  if (!generatedAt) return false;
+  return Boolean(monitorFreshness(generatedAt, props.store.nowMs?.value ?? Date.now()).stale);
+});
+
+function isPlanEvidenceStale(plan, nowMs) {
+  if (!plan) return false;
+  if (
+    plan._isSnapshot ||
+    plan.evidenceLevel?.value === "snapshot" ||
+    plan.evidenceLevel?.value === "unverified"
+  ) {
+    return true;
+  }
+  const verification =
+    plan.verification && typeof plan.verification === "object" ? plan.verification : null;
+  if (verification) {
+    if (verification.state && verification.state !== "verified") return true;
+    if ("verifiedAt" in verification) {
+      if (!verification.verifiedAt) return true;
+      return Boolean(monitorFreshness(verification.verifiedAt, nowMs).stale);
+    }
+  }
+  const ts = plan.fetchedAt;
+  if (ts && monitorFreshness(ts, nowMs).stale) return true;
+  return false;
+}
+
+function isSponsorEvidenceStale(item) {
+  if (isSnapshotStale.value) return true;
+  if (!item) return false;
+  if (
+    item.hasSnapshotEvidence ||
+    item.hasUnverifiedEvidence ||
+    item.bestPlan?._isSnapshot ||
+    (Number.isInteger(item.liveAvailCount) && item.liveAvailCount < item.availCount)
+  ) {
+    return true;
+  }
+  const now = props.store.nowMs?.value ?? Date.now();
+  if (isPlanEvidenceStale(item.bestPlan, now)) return true;
+  const providerAvailPlans = (props.store.plans?.value || []).filter(
+    (p) => p._providerId === item.providerId && p.status === "available"
+  );
+  if (providerAvailPlans.some((p) => isPlanEvidenceStale(p, now))) return true;
+  return false;
+}
+
 function formatSponsorFloor(bestPlan) {
   if (!bestPlan) return "";
   const cny = bestPlan._pricing?.cnyMonthly;
@@ -38,7 +90,7 @@ function formatSponsorFloor(bestPlan) {
 
 function resolveSponsorHref(item) {
   const rawOrder = safeUrl(item.bestPlan?.orderUrl);
-  return buildGoUrl(item.providerId, {
+  return resolveGoHref(item.providerId, {
     targetUrl: rawOrder || "",
     productId: item.bestPlan?.id || "",
     src: "sponsor"
@@ -51,7 +103,7 @@ function resolveSponsorHref(item) {
     v-if="sponsors.length > 0"
     class="sponsor-strip"
     data-sponsor-strip
-    aria-label="合作精选推荐"
+    aria-label="合作赞助推荐"
   >
     <article
       v-for="item in sponsors"
@@ -60,7 +112,14 @@ function resolveSponsorHref(item) {
       :data-sponsor-provider="item.providerId"
     >
       <div class="sponsor-card-main">
-        <span class="sponsor-badge">{{ item.badgeLabel || "合作精选" }}</span>
+        <span class="sponsor-badge" data-sponsor-disclosure>合作赞助</span>
+        <span
+          v-if="item.badgeLabel && plain(item.badgeLabel) !== '合作赞助'"
+          class="pill pill-vps sponsor-custom-tag"
+          data-sponsor-tag
+        >
+          {{ plain(item.badgeLabel) }}
+        </span>
         <strong class="sponsor-provider">{{ item.providerName }}</strong>
         <span class="sponsor-headline" :title="plain(item.headline)">
           {{ plain(item.headline) }}
@@ -69,7 +128,16 @@ function resolveSponsorHref(item) {
       </div>
 
       <div class="sponsor-card-actions">
-        <span class="pill pill-ok num">实时在售 {{ item.availCount }} 款</span>
+        <span
+          v-if="isSponsorEvidenceStale(item)"
+          class="pill pill-warn num"
+          data-sponsor-stock-stale
+        >
+          快照记录在售 {{ item.availCount }} 款（数据待刷新）
+        </span>
+        <span v-else class="pill pill-ok num" data-sponsor-stock-live>
+          实时在售 {{ item.availCount }} 款
+        </span>
         <span v-if="formatSponsorFloor(item.bestPlan)" class="sponsor-price mono num">
           {{ formatSponsorFloor(item.bestPlan) }}
         </span>

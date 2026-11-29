@@ -14,7 +14,7 @@ Environment=NODE_ENV=production
 Environment=STATS_HOST=127.0.0.1
 Environment=STATS_PORT=18920
 Environment=STATS_DB=/var/lib/resnode-radar/state/visits.sqlite
-ExecStart=/opt/resnode-radar/node/bin/node scripts/visit-stats-server.mjs
+ExecStart=/opt/resnode-radar/node/bin/node --max-old-space-size=80 --max-semi-space-size=4 scripts/visit-stats-server.mjs
 Restart=always
 RestartSec=3
 TimeoutStopSec=10

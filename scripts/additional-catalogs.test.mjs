@@ -179,3 +179,51 @@ test("BandwagonHost cartbox parser reads multi-cycle pricing, CN2 GIA routes, on
 test("additional catalog dispatcher rejects unsupported formats", () => {
   assert.throws(() => parseAdditionalCatalog({ catalogFormat: "other" }, {}, helpers), /Unsupported/);
 });
+
+test("NOSLA and BandwagonHost match Semi-Annually / 半年 strictly before Annually / 年", () => {
+  const noslaUrl = "https://ccp.nosla.cloud/order/main/index/tyo-pre-nor";
+  const noslaHtml = `
+    <div class="card bg-light p-3 card-order package-list">
+      <h3>东京半年款</h3>
+      <select name="pricing_id">
+        <option value="2001">60 CNY 半年</option>
+        <option value="2002">Semi-Annually @ ￥65.00 CNY</option>
+        <option value="2003">1 年份 @ ￥120.00 CNY</option>
+      </select>
+      <table class="sr-spec"><tr><td>位置</td><td>东京-日本</td></tr></table>
+      <button type="submit">立即订购</button>
+    </div>
+  `;
+  const noslaRows = parseAdditionalCatalog(sourceFor("nosla", noslaUrl), resultFor(noslaUrl, noslaHtml), helpers);
+  assert.equal(noslaRows.length, 3);
+  assert.equal(noslaRows[0].price, "CNY 60/半年");
+  assert.equal(noslaRows[0].raw.billingCycle, "半年");
+  assert.equal(noslaRows[1].price, "CNY 65/半年");
+  assert.equal(noslaRows[1].raw.billingCycle, "半年");
+  assert.equal(noslaRows[2].price, "CNY 120/年");
+  assert.equal(noslaRows[2].raw.billingCycle, "年");
+
+  const bwhUrl = "https://bandwagonhost.com/cart.php";
+  const bwhHtml = `
+    <div class="cartbox"><table><tr>
+      <td><strong>Monthly + Semi + Annual</strong><br />SSD: 20 GB<br />Location: Los Angeles</td>
+      <td class="pricing">$10.00 USD Monthly<br />$52.99 USD Semi-Annually<br />$99.99 USD Annually</td>
+      <td><input type="button" value="Order Now" onclick="window.location='cart.php?a=add&pid=301'" /></td>
+    </tr></table></div>
+    <div class="cartbox"><table><tr>
+      <td><strong>Monthly + Semi Only</strong><br />SSD: 20 GB<br />Location: Los Angeles</td>
+      <td class="pricing">$10.00 USD Monthly<br />$52.99 USD Semi-Annually</td>
+      <td><input type="button" value="Order Now" onclick="window.location='cart.php?a=add&pid=302'" /></td>
+    </tr></table></div>
+    <div class="cartbox"><table><tr>
+      <td><strong>Semi + Annual</strong><br />SSD: 20 GB<br />Location: Los Angeles</td>
+      <td class="pricing">$52.99 USD Semi-Annually<br />$99.99 USD Annually</td>
+      <td><input type="button" value="Order Now" onclick="window.location='cart.php?a=add&pid=303'" /></td>
+    </tr></table></div>
+  `;
+  const bwhRows = parseAdditionalCatalog(sourceFor("bwh", bwhUrl), resultFor(bwhUrl, bwhHtml), helpers);
+  assert.match(bwhRows[0].note, /年付 USD 99\.99/, "Must pick Annually (99.99), never Semi-Annually (52.99)");
+  assert.doesNotMatch(bwhRows[0].note, /52\.99/);
+  assert.doesNotMatch(bwhRows[1].note, /年付/, "Semi-Annually alone must never be labeled 年付");
+  assert.match(bwhRows[2].note, /年付 USD 99\.99/, "When primary is Semi-Annually, must still attach Annually note");
+});

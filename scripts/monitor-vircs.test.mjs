@@ -75,20 +75,18 @@ for (const [label, body, status = 200] of [
   ["HTTP 403 anti-bot response", "Cloudflare Ray ID", 403],
   ["HTTP 503 failure", "Unavailable", 503]
 ]) {
-  test(`off-host redirect with ${label} is an error with redirect evidence`, () => {
+  test(`off-host redirect with ${label} is blocked before connecting and recorded as error`, () => {
     const { payload, calls } = runMonitor({
       [sourceUrl]: { status: 302, location: offHost },
       [offHost]: { body, status }
     });
     const record = payload.products[0];
-    assert.deepEqual(calls.map((call) => call.url), [sourceUrl, offHost]);
+    assert.deepEqual(calls.map((call) => call.url), [sourceUrl]);
+    assert.equal(calls[0].redirect, "manual");
     assert.equal(record.status, "error");
     assert.equal(record.stockCount, null);
-    assert.equal(record.finalUrl, offHost);
-    assert.equal(record.httpStatus, status);
-    assert.match(record.evidence, /VIRCS.*redirect/i);
-    assert.ok(record.evidence.includes(sourceUrl));
-    assert.ok(record.evidence.includes(offHost));
+    assert.match(String(record.error || record.evidence), /redirect/i);
+    assert.ok(String(record.error || record.evidence).includes("nodemach.com"));
     assert.equal(record.evidenceLevel.value, "error");
     assert.equal(payload.summary.error, 1);
     assert.equal(payload.summary.unavailable, 0);
@@ -144,12 +142,31 @@ test("VIRCS anti-bot, HTTP, transport and parse failures preserve null inventory
   }
 });
 
-test("other providers retain off-host redirects and order-entry parsing", () => {
-  const { payload, calls } = runMonitor({
-    [sourceUrl]: { status: 302, location: offHost },
-    [offHost]: { body: '<div id="products"><div class="card"><h4>Offline VPS</h4><a href="/cart.php?a=add&pid=1">Order</a></div></div>' }
-  }, { adapter: "whmcs_group", provider: "Offline provider" });
-  assert.equal(calls[0].redirect, "follow");
-  assert.equal(payload.products[0].status, "available");
-  assert.equal(payload.products[0].finalUrl, offHost);
+test("other providers block unapproved off-host redirects and follow explicitly approved origins manually", () => {
+  const blocked = runMonitor(
+    {
+      [sourceUrl]: { status: 302, location: offHost },
+      [offHost]: { body: '<div id="products"><div class="card"><h4>Offline VPS</h4><a href="/cart.php?a=add&pid=1">Order</a></div></div>' }
+    },
+    { adapter: "whmcs_group", provider: "Offline provider" }
+  );
+  assert.equal(blocked.calls[0].redirect, "manual");
+  assert.deepEqual(blocked.calls.map((c) => c.url), [sourceUrl]);
+  assert.equal(blocked.payload.products[0].status, "error");
+
+  const allowed = runMonitor(
+    {
+      [sourceUrl]: { status: 302, location: offHost },
+      [offHost]: { body: '<div id="products"><div class="card"><h4>Offline VPS</h4><a href="/cart.php?a=add&pid=1">Order</a></div></div>' }
+    },
+    {
+      adapter: "whmcs_group",
+      provider: "Offline provider",
+      allowedOrigins: ["https://www.nodemach.com"]
+    }
+  );
+  assert.equal(allowed.calls[0].redirect, "manual");
+  assert.deepEqual(allowed.calls.map((c) => c.url), [sourceUrl, offHost]);
+  assert.equal(allowed.payload.products[0].status, "available");
+  assert.equal(allowed.payload.products[0].finalUrl, offHost);
 });

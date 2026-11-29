@@ -7,6 +7,19 @@ const text = (value) => String(value ?? "").trim();
 const quote = (currency, amount, cycle) => amount === null ? null : `${currency} ${amount}${cycle ? `/${cycle}` : ""}`;
 const knownCurrency = (value) => typeof value === "string" && /^[A-Z]{3}$/.test(value);
 
+function parseStrictFiniteNumber(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 export function parseDynamicCatalog(source, result, helpers) {
   const payload = JSON.parse(result.html);
   if (source.catalogFormat === "neburst") return parseNeburst(source, result, payload, helpers);
@@ -18,8 +31,8 @@ function priceInCents(price) {
   if (Number.isSafeInteger(price.price_cents) && price.price_cents >= 0) return price.price_cents;
   if (price.price_cents !== undefined && price.price_cents !== null) throw new Error("Neburst price_cents schema changed");
   if (price.price === null || price.price === undefined || price.price === "") throw new Error("Neburst price missing");
-  const amount = Number(price.price);
-  if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(Math.round(amount * 100))) throw new Error("Neburst price schema changed");
+  const amount = parseStrictFiniteNumber(price.price);
+  if (amount === null || amount < 0 || !Number.isSafeInteger(Math.round(amount * 100))) throw new Error("Neburst price schema changed");
   return Math.round(amount * 100);
 }
 
@@ -31,11 +44,14 @@ function neburstPromotion(cents, shapeId, cycle, promotions) {
   if (!promotion) return { cents, promotion: null };
   let discounted;
   if (promotion.discount_type === "percent") {
-    const percent = Number(promotion.discount_value);
-    if (!Number.isFinite(percent) || percent < 0 || percent > 100) throw new Error("Neburst percentage discount schema changed");
+    const percent = parseStrictFiniteNumber(promotion.discount_value);
+    if (percent === null || percent < 0 || percent > 100) throw new Error("Neburst percentage discount schema changed");
     discounted = Math.round(cents * (1 - percent / 100));
   } else if (["fixed", "deduction"].includes(promotion.discount_type)) {
-    const deduction = promotion.discount_value_cents ?? Math.round(Number(promotion.discount_value) * 100);
+    const rawDiscount = parseStrictFiniteNumber(promotion.discount_value);
+    const deduction =
+      promotion.discount_value_cents ??
+      (rawDiscount !== null ? Math.round(rawDiscount * 100) : NaN);
     if (!Number.isSafeInteger(deduction) || deduction < 0) throw new Error("Neburst fixed discount schema changed");
     discounted = cents - deduction;
   } else return { cents, promotion: null };
@@ -136,8 +152,9 @@ function parseSkyline(source, result, payload, { baseRecord }) {
     if (!text(group.packageId) || !text(group.packageName) || !Array.isArray(group.shopList)) throw new Error("Skyline package identity missing");
     for (const shop of group.shopList) {
       if (String(shop.groupId) !== "0") continue;
-      const price = Number(shop.price), period = Number(shop.period);
-      if (!text(shop.shopid) || !Number.isFinite(price) || price <= 0 || !Number.isFinite(period) || period <= 0) throw new Error("Skyline billing SKU schema changed");
+      const price = parseStrictFiniteNumber(shop.price);
+      const period = parseStrictFiniteNumber(shop.period);
+      if (!text(shop.shopid) || price === null || price <= 0 || period === null || period <= 0) throw new Error("Skyline billing SKU schema changed");
       const cycle = ({ 720: "月", 2160: "季", 4320: "半年", 8760: "年" })[period] || `${period}小时`;
       const configurable = group.allowAddon === 1 || group.allowAddon === true;
       records.push(baseRecord(source, result, {

@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
+import { closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   resolveSafeGoRedirect,
@@ -198,17 +199,109 @@ export function createVisitStatsHandler(store, options = {}) {
  * - `POST /api/v1/submissions` (merchant inclusion/sponsor submissions + IP rate limit)
  * - `POST /api/v1/tg/webhook` (Telegram Bot webhook handler)
  */
+function createAffiliateOverridesLoader(explicitOverrides, overrideFilePath = "", fsOps = null) {
+  const statSyncFn = fsOps?.statSync || statSync;
+  const openSyncFn = fsOps?.openSync || openSync;
+  const fstatSyncFn = fsOps?.fstatSync || fstatSync;
+  const readFileSyncFn = fsOps?.readFileSync || readFileSync;
+  const closeSyncFn = fsOps?.closeSync || closeSync;
+  let cachedSig = "";
+  let cachedFileOverrides = null;
+
+  return function getEffectiveAffiliateOverrides() {
+    let fileOverrides = null;
+    if (overrideFilePath) {
+      let fd = null;
+      try {
+        let cacheHit = false;
+        if (cachedSig) {
+          const st = statSyncFn(overrideFilePath);
+          if (`${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}` === cachedSig) {
+            fileOverrides = cachedFileOverrides;
+            cacheHit = true;
+          }
+        }
+        if (!cacheHit) {
+          fd = openSyncFn(overrideFilePath, "r");
+          const openedStat = fstatSyncFn(fd);
+          const raw = readFileSyncFn(fd, "utf8");
+          const parsed = JSON.parse(raw);
+          cachedFileOverrides =
+            parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+          cachedSig = `${openedStat.dev}:${openedStat.ino}:${openedStat.size}:${openedStat.mtimeMs}`;
+          fileOverrides = cachedFileOverrides;
+        }
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          cachedSig = "";
+          cachedFileOverrides = null;
+        }
+        fileOverrides = null;
+      } finally {
+        if (fd !== null) {
+          try {
+            closeSyncFn(fd);
+          } catch {
+            // ignore close error
+          }
+        }
+      }
+    }
+    if (!fileOverrides) return explicitOverrides || null;
+    if (!explicitOverrides || typeof explicitOverrides !== "object") return fileOverrides;
+    const merged = { ...fileOverrides };
+    for (const [k, v] of Object.entries(explicitOverrides)) {
+      merged[k] =
+        v && typeof v === "object" && merged[k] && typeof merged[k] === "object"
+          ? { ...merged[k], ...v }
+          : v;
+    }
+    return merged;
+  };
+}
+
+function nonEmptyEnvOrOpt(val) {
+  return typeof val === "string" && val.trim() ? val.trim() : "";
+}
+
 export function createRadarApiHandler(statsClient, options = {}) {
   const clock = options.now || (() => Date.now());
+  const explicitOptDataDir = nonEmptyEnvOrOpt(options.dataDir);
+  const explicitOptLatest = nonEmptyEnvOrOpt(options.latestJsonPath);
+  const envPulseLatest = nonEmptyEnvOrOpt(process.env.PULSE_LATEST_JSON);
+  const envMonitorDataDir = nonEmptyEnvOrOpt(process.env.MONITOR_DATA_DIR);
   const latestJsonPath =
-    options.latestJsonPath ??
-    process.env.PULSE_LATEST_JSON ??
-    "data/v2/latest.json";
+    explicitOptLatest ||
+    envPulseLatest ||
+    (explicitOptDataDir
+      ? join(resolve(explicitOptDataDir), "v2/latest.json")
+      : envMonitorDataDir
+        ? join(resolve(envMonitorDataDir), "v2/latest.json")
+        : "data/v2/latest.json");
   const readPulsePointer = createPulseReader({
     latestJsonPath,
-    ttlMs: options.pulseTtlMs ?? 500
+    ttlMs: options.pulseTtlMs ?? 500,
+    fsOps: options.pulseFsOps || null
   });
   const statsHandler = createVisitStatsHandler(statsClient, options);
+  const inferredDataDir = explicitOptDataDir
+    ? resolve(explicitOptDataDir)
+    : explicitOptLatest
+      ? dirname(dirname(resolve(explicitOptLatest)))
+      : envPulseLatest
+        ? dirname(dirname(resolve(envPulseLatest)))
+        : envMonitorDataDir
+          ? resolve(envMonitorDataDir)
+          : "";
+  const overrideFilePath =
+    nonEmptyEnvOrOpt(options.affiliateOverridesPath) ||
+    nonEmptyEnvOrOpt(process.env.AFFILIATE_OVERRIDES_PATH) ||
+    (inferredDataDir ? join(inferredDataDir, "community/affiliate-overrides.json") : "");
+  const getAffiliateOverrides = createAffiliateOverridesLoader(
+    options.affiliateOverrides,
+    overrideFilePath,
+    options.affiliateFsOps || null
+  );
 
   return async (req, res) => {
     let parsedUrl;
@@ -267,7 +360,7 @@ export function createRadarApiHandler(statsClient, options = {}) {
       }
 
       const redirect = resolveSafeGoRedirect(providerId, parsedUrl.searchParams, {
-        overrides: options.affiliateOverrides
+        overrides: getAffiliateOverrides()
       });
       if (!redirect.ok) {
         sendJson(
@@ -331,26 +424,42 @@ export function createRadarApiHandler(statsClient, options = {}) {
       }
 
       try {
+        const rawHeaderKey =
+          typeof req.headers["x-idempotency-key"] === "string"
+            ? req.headers["x-idempotency-key"].trim()
+            : "";
+        const idempotencyKey =
+          rawHeaderKey && /^[a-zA-Z0-9._:-]{1,128}$/.test(rawHeaderKey)
+            ? rawHeaderKey
+            : validation.data.idempotencyKey || "";
         const created = await statsClient.createSubmission({
           payload: validation.data,
           ip: extractClientIp(req),
-          nowMs: clock()
+          nowMs: clock(),
+          idempotencyKey
         });
 
-        Promise.resolve()
-          .then(() =>
-            notifyAdminSubmission(
-              { ...validation.data, id: created.id, createdAt: created.createdAt },
-              {
-                botToken: options.tgBotToken ?? process.env.TG_BOT_TOKEN,
-                adminChatId: options.tgAdminChatId ?? process.env.TG_ADMIN_CHAT_ID,
-                fetchImpl: options.fetchImpl
-              }
+        if (!created.deduplicated) {
+          Promise.resolve()
+            .then(() =>
+              notifyAdminSubmission(
+                { ...validation.data, id: created.id, createdAt: created.createdAt },
+                {
+                  botToken: options.tgBotToken ?? process.env.TG_BOT_TOKEN,
+                  adminChatId: options.tgAdminChatId ?? process.env.TG_ADMIN_CHAT_ID,
+                  fetchImpl: options.fetchImpl
+                }
+              )
             )
-          )
-          .catch(() => {});
+            .catch(() => {});
+        }
 
-        sendJson(res, 201, { ok: true, id: created.id, createdAt: created.createdAt }, "POST");
+        sendJson(
+          res,
+          created.deduplicated ? 200 : 201,
+          { ok: true, id: created.id, createdAt: created.createdAt, deduplicated: Boolean(created.deduplicated) },
+          "POST"
+        );
       } catch (err) {
         if (err?.code === "RATE_LIMITED") {
           sendJson(res, 429, { error: "提交过于频繁，请稍后再试" }, "POST");
@@ -387,23 +496,34 @@ export function createRadarApiHandler(statsClient, options = {}) {
 
       try {
         const tgReply = await handleTelegramUpdate(bodyResult.data, {
-          latestJsonPath: options.latestJsonPath,
-          productsJsonPath: options.productsJsonPath ?? process.env.PRODUCTS_JSON,
-          dataRoot: options.dataRoot,
+          latestJsonPath: nonEmptyEnvOrOpt(options.latestJsonPath) || latestJsonPath,
+          productsJsonPath:
+            nonEmptyEnvOrOpt(options.productsJsonPath) ||
+            nonEmptyEnvOrOpt(process.env.PRODUCTS_JSON) ||
+            (inferredDataDir ? join(inferredDataDir, "products.json") : undefined),
+          dataRoot: nonEmptyEnvOrOpt(options.dataRoot) || inferredDataDir || undefined,
           siteOrigin: options.siteOrigin ?? process.env.SITE_ORIGIN ?? "https://vpsld.com",
-          affiliateOverrides: options.affiliateOverrides,
+          affiliateOverrides: getAffiliateOverrides(),
           botToken: options.tgBotToken ?? process.env.TG_BOT_TOKEN ?? "",
           botUsername: options.tgBotUsername ?? process.env.TG_BOT_USERNAME ?? "",
           sendViaApi: Boolean(options.tgSendViaApi),
+          welcomeNewMembers: options.welcomeNewMembers,
+          allowedWelcomeChatIds: options.allowedWelcomeChatIds,
           webhookMode: true,
           fetchImpl: options.fetchImpl,
           cacheTtlMs: options.tgCacheTtlMs ?? 15_000,
           now: clock
         });
+        if (tgReply?.rateLimited) {
+          sendJson(res, 503, tgReply, "POST", {
+            "retry-after": String(Math.max(1, Math.ceil(Number(tgReply.retryAfter) || 1)))
+          });
+          return;
+        }
         sendJson(res, 200, tgReply, "POST");
       } catch (err) {
         console.error("Telegram webhook failed:", err?.message || "UNKNOWN");
-        sendJson(res, 200, { ok: false, error: "Webhook processing failed" }, "POST");
+        sendJson(res, 503, { ok: false, error: "Webhook processing temporarily unavailable" }, "POST");
       }
       return;
     }
@@ -414,13 +534,23 @@ export function createRadarApiHandler(statsClient, options = {}) {
 
 export function startVisitStatsServer(options = {}) {
   const dbPath =
-    options.dbPath ?? process.env.STATS_DB ?? "/var/lib/resnode-radar/state/visits.sqlite";
-  const host = options.host ?? process.env.STATS_HOST ?? "127.0.0.1";
+    nonEmptyEnvOrOpt(options.dbPath) ||
+    nonEmptyEnvOrOpt(process.env.STATS_DB) ||
+    "/var/lib/resnode-radar/state/visits.sqlite";
+  const host = nonEmptyEnvOrOpt(options.host) || nonEmptyEnvOrOpt(process.env.STATS_HOST) || "127.0.0.1";
   const port = Number(options.port ?? process.env.STATS_PORT ?? 18920);
+  const explicitOptDataDir = nonEmptyEnvOrOpt(options.dataDir);
+  const explicitOptLatest = nonEmptyEnvOrOpt(options.latestJsonPath);
+  const envPulseLatest = nonEmptyEnvOrOpt(process.env.PULSE_LATEST_JSON);
+  const envMonitorDataDir = nonEmptyEnvOrOpt(process.env.MONITOR_DATA_DIR);
   const latestJsonPath =
-    options.latestJsonPath ??
-    process.env.PULSE_LATEST_JSON ??
-    "/var/lib/resnode-radar/data/v2/latest.json";
+    explicitOptLatest ||
+    envPulseLatest ||
+    (explicitOptDataDir
+      ? join(resolve(explicitOptDataDir), "v2/latest.json")
+      : envMonitorDataDir
+        ? join(resolve(envMonitorDataDir), "v2/latest.json")
+        : "/var/lib/resnode-radar/data/v2/latest.json");
 
   // Dedicated Worker thread isolates synchronous DatabaseSync from the HTTP main event loop,
   // and server.listen() succeeds even if dbPath cannot be opened at startup!

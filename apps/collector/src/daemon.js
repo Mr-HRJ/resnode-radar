@@ -7,19 +7,52 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   writeFileSync
 } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRadarApiHandler, StatsWorkerClient } from "@resnode-radar/server";
 import { validateMonitorPayload } from "./validate.js";
-import { reconcilePublishedState } from "./publisher/index.js";
-import { broadcastSnapshotEvents } from "./notify/telegram-broadcaster.js";
+import { FX_MAX_AGE_MS, isFxDateFresh } from "./fx/fx-rates.js";
+import {
+  assertIsolatedSubsetStateDbPath,
+  assertNotSymlinkFile,
+  assertSafeMonitorOutputPath,
+  isSameDirectoryEntryPath,
+  reconcilePublishedState
+} from "./publisher/index.js";
+import { acquireStateLock, broadcastSnapshotEvents } from "./notify/telegram-broadcaster.js";
 import { publishSnapshot } from "../../../scripts/publish-snapshot.mjs";
-import { refreshLiveGeoFiles } from "../../../scripts/build-seo-pages.mjs";
+import {
+  RESERVED_INDEXNOW_KEYS,
+  loadRuntimeAffiliateOverrides,
+  refreshLiveGeoFiles
+} from "../../../scripts/build-seo-pages.mjs";
 import { pushIndexNow } from "../../../scripts/indexnow-push.mjs";
+import { generateSocialDigest } from "../../../scripts/generate-social-digest.mjs";
+import { auditEffectiveCommunityQrs } from "../../../scripts/community-ops-maintain.mjs";
 
 const projectRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+function inferDefaultDaemonRoot() {
+  if (process.argv[1]) {
+    const entryPath = resolve(process.argv[1]);
+    if (
+      basename(entryPath) === "monitor-daemon.mjs" &&
+      basename(dirname(entryPath)) === "scripts"
+    ) {
+      return dirname(dirname(entryPath));
+    }
+  }
+  return projectRoot;
+}
+
+function resolveDaemonScriptPath(cwd, relPath) {
+  const localPath = join(cwd, relPath);
+  if (existsSync(localPath)) return localPath;
+  return join(projectRoot, relPath);
+}
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -44,6 +77,8 @@ const STATIC_ALLOW_PREFIXES = [
   "pricing.js",
   "saved.js",
   "favicon.svg",
+  "brand-avatar.png",
+  "community",
   "assets",
   "reviews",
   "LICENSE",
@@ -102,9 +137,13 @@ export function writeAtomicJson(filePath, data) {
   renameSync(tmpPath, filePath);
 }
 
-function readSnapshotMeta(cwd) {
+function readSnapshotMeta(productsPath) {
   try {
-    const raw = JSON.parse(readFileSync(join(cwd, "data/products.json"), "utf8"));
+    const st = lstatSync(productsPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { generatedAt: null, ageMs: Infinity, summary: null };
+    }
+    const raw = JSON.parse(readFileSync(productsPath, "utf8"));
     return {
       generatedAt: raw.generatedAt || null,
       ageMs:
@@ -118,12 +157,82 @@ function readSnapshotMeta(cwd) {
   }
 }
 
-function fxNeedsRefresh(cwd, maxAgeMs = 12 * 60 * 60 * 1000) {
+function readPersistedDaemonStatus(statusPath) {
   try {
-    const fx = JSON.parse(readFileSync(join(cwd, "data/fx.json"), "utf8"));
+    const st = lstatSync(statusPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { exists: false, lastSuccessAt: null, summary: null };
+    }
+    const raw = JSON.parse(readFileSync(statusPath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { exists: false, lastSuccessAt: null, summary: null };
+    }
+    const lastSuccessAt =
+      typeof raw.lastSuccessAt === "string" && raw.lastSuccessAt.trim().length > 0
+        ? raw.lastSuccessAt.trim()
+        : null;
+    const summary =
+      raw.summary && typeof raw.summary === "object" && !Array.isArray(raw.summary)
+        ? raw.summary
+        : null;
+    return { exists: true, lastSuccessAt, summary };
+  } catch {
+    return { exists: false, lastSuccessAt: null, summary: null };
+  }
+}
+
+function resolveInitialSuccessMeta(
+  persistedStatus,
+  canonicalMeta,
+  { allowCanonicalAdvance = false } = {}
+) {
+  if (persistedStatus?.exists) {
+    const persistedTs = persistedStatus.lastSuccessAt;
+    if (!allowCanonicalAdvance) {
+      return {
+        lastSuccessAt: persistedTs,
+        summary: persistedStatus.summary
+      };
+    }
+    const canonicalTs = canonicalMeta?.generatedAt ?? null;
+    if (!persistedTs) {
+      return {
+        lastSuccessAt: canonicalTs,
+        summary: canonicalMeta?.summary ?? persistedStatus.summary ?? null
+      };
+    }
+    const persistedMs = Date.parse(persistedTs);
+    const canonicalMs = Date.parse(canonicalTs ?? "");
+    if (
+      canonicalTs &&
+      Number.isFinite(canonicalMs) &&
+      (!Number.isFinite(persistedMs) || canonicalMs > persistedMs)
+    ) {
+      return {
+        lastSuccessAt: canonicalTs,
+        summary: canonicalMeta?.summary ?? persistedStatus.summary ?? null
+      };
+    }
+    return {
+      lastSuccessAt: persistedTs,
+      summary: persistedStatus.summary ?? canonicalMeta?.summary ?? null
+    };
+  }
+  return {
+    lastSuccessAt: canonicalMeta?.generatedAt ?? null,
+    summary: canonicalMeta?.summary ?? null
+  };
+}
+
+function fxNeedsRefresh(fxPath, maxAgeMs = 12 * 60 * 60 * 1000) {
+  try {
+    const fx = JSON.parse(readFileSync(fxPath, "utf8"));
+    const nowMs = Date.now();
     const fetchedMs = Date.parse(fx.fetchedAt || `${fx.date}T00:00:00Z`);
     if (!Number.isFinite(fetchedMs)) return true;
-    return fetchedMs > Date.now() || Date.now() - fetchedMs > maxAgeMs;
+    if (fetchedMs > nowMs || nowMs - fetchedMs > maxAgeMs) return true;
+    if (!isFxDateFresh(fx, nowMs, FX_MAX_AGE_MS)) return true;
+    return false;
   } catch {
     return true;
   }
@@ -148,20 +257,45 @@ function safeWalkNoSymlink(baseRoot, parts) {
     err.code = "EACCES";
     throw err;
   }
-  return targetPath;
+  const canonicalBase = realpathSync(baseRoot);
+  const canonicalTarget = realpathSync(targetPath);
+  const prefix = canonicalBase.endsWith(sep) ? canonicalBase : `${canonicalBase}${sep}`;
+  if (!canonicalTarget.startsWith(prefix)) {
+    const err = new Error("Path escapes root");
+    err.code = "EACCES";
+    throw err;
+  }
+  return canonicalTarget;
 }
 
 export function createStaticServer(rootDir = projectRoot, options = {}) {
   const safeRoot = realpathSync(rootDir);
+  const configuredDataDir = options.dataDir ? resolve(options.dataDir) : join(safeRoot, "data");
+  function getResolvedDataRoot() {
+    let resolved;
+    try {
+      resolved = realpathSync(configuredDataDir);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+      throw err;
+    }
+    if (!lstatSync(resolved).isDirectory()) {
+      const err = new Error("Data root is not a directory");
+      err.code = "EACCES";
+      throw err;
+    }
+    return resolved;
+  }
+
   const statsClient = new StatsWorkerClient({
-    dbPath: options.statsDbPath ?? join(safeRoot, "data/visits.sqlite")
+    dbPath: options.statsDbPath ?? join(configuredDataDir, "visits.sqlite")
   });
   const apiHandler =
     options.apiHandler ??
     createRadarApiHandler(statsClient, {
-      latestJsonPath: join(safeRoot, "data/v2/latest.json"),
+      latestJsonPath: join(configuredDataDir, "v2/latest.json"),
       rootDir: safeRoot,
-      dataDir: join(safeRoot, "data"),
+      dataDir: configuredDataDir,
       ...options
     });
 
@@ -207,10 +341,17 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
     if (pathname.endsWith("/")) pathname += "index.html";
     const parts = pathname.split("/").filter(Boolean);
     const rel = parts.join("/");
+    const isGoogleVerifyFile = /^google[a-f0-9]{10,32}\.html$/i.test(rel);
+    const keyStemMatch = rel.match(/^([a-zA-Z0-9-]{8,128})\.txt$/);
+    const isIndexNowVerifyFile = Boolean(
+      keyStemMatch && !RESERVED_INDEXNOW_KEYS.has(keyStemMatch[1].toLowerCase())
+    );
     if (
       parts.some((part) => part.startsWith(".") || part.includes(".quarantine")) ||
       /\.(?:sqlite|sqlite-wal|sqlite-shm|lock)$/i.test(rel) ||
-      !STATIC_ALLOW_PREFIXES.some((path) => rel === path || rel.startsWith(`${path}/`))
+      (!isGoogleVerifyFile &&
+        !isIndexNowVerifyFile &&
+        !STATIC_ALLOW_PREFIXES.some((path) => rel === path || rel.startsWith(`${path}/`)))
     ) {
       res.writeHead(403);
       res.end("Forbidden");
@@ -218,15 +359,66 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
     }
 
     try {
-      // Prefer built `dist/` for browser UI assets when available, while `data/*` always reads from `safeRoot/data/*`
       const distRoot = join(safeRoot, "dist");
-      const useDist =
-        !rel.startsWith("data/") &&
-        existsSync(join(distRoot, "index.html")) &&
-        !lstatSync(distRoot).isSymbolicLink();
+      let useDist = false;
+      if (!rel.startsWith("data/")) {
+        try {
+          const distSt = lstatSync(distRoot);
+          useDist =
+            !distSt.isSymbolicLink() &&
+            distSt.isDirectory() &&
+            statSync(join(distRoot, "index.html")).isFile();
+        } catch {
+          useDist = false;
+        }
+      }
 
+      const isLiveGeoFile = rel === "llms.txt" || rel === "llms-full.txt";
+      const isLiveSeoFile =
+        rel === "sitemap.xml" || isIndexNowVerifyFile || /^(?:vps|topic|vs|en)\//.test(rel);
       let targetPath;
-      if (useDist) {
+      if (rel.startsWith("data/")) {
+        // Resolve the configured top-level `data` root live on each request via realpathSync
+        // so atomic symlink swaps take effect immediately while rejecting nested symlinks.
+        const resolvedDataRoot = getResolvedDataRoot();
+        if (!resolvedDataRoot) {
+          const err = new Error("Data root not found");
+          err.code = "ENOENT";
+          throw err;
+        }
+        targetPath = safeWalkNoSymlink(resolvedDataRoot, parts.slice(1));
+      } else if (isLiveGeoFile || isLiveSeoFile) {
+        // Prefer refreshed live GEO/SEO files under the configured data root, falling back to dist/ or safeRoot.
+        let resolvedFromData = null;
+        const resolvedDataRoot = getResolvedDataRoot();
+        if (resolvedDataRoot) {
+          try {
+            resolvedFromData = safeWalkNoSymlink(
+              resolvedDataRoot,
+              isLiveSeoFile ? ["seo", ...parts] : [rel]
+            );
+          } catch (dataErr) {
+            if (!["ENOENT", "ENOTDIR"].includes(dataErr.code)) {
+              throw dataErr;
+            }
+          }
+        }
+        if (resolvedFromData) {
+          targetPath = resolvedFromData;
+        } else if (useDist) {
+          try {
+            targetPath = safeWalkNoSymlink(distRoot, parts);
+          } catch (distErr) {
+            if (["ENOENT", "ENOTDIR"].includes(distErr.code)) {
+              targetPath = safeWalkNoSymlink(safeRoot, parts);
+            } else {
+              throw distErr;
+            }
+          }
+        } else {
+          targetPath = safeWalkNoSymlink(safeRoot, parts);
+        }
+      } else if (useDist) {
         try {
           targetPath = safeWalkNoSymlink(distRoot, parts);
         } catch (distErr) {
@@ -241,9 +433,15 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
       }
 
       const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+      const isMutableGeoFile = isLiveGeoFile || isLiveSeoFile;
+      // Never serve a mutable .gz sidecar for data/products.json (or other mutable data/* files)
+      // or refreshed /llms.txt and /llms-full.txt; keep precompressed .gz sidecars for
+      // immutable data/snapshots/* and static assets.
+      const allowGzipSidecar =
+        !isMutableGeoFile && (rel.startsWith("data/snapshots/") || !rel.startsWith("data/"));
       let servedPath = targetPath;
       let isGzipStatic = false;
-      if (acceptsGzip) {
+      if (acceptsGzip && allowGzipSidecar) {
         const gzCandidate = `${targetPath}.gz`;
         try {
           const gzStat = lstatSync(gzCandidate);
@@ -285,23 +483,126 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
   });
 
   const origClose = server.close.bind(server);
+  let statsClosedPromise = null;
+  const closeStats = () => {
+    if (!statsClosedPromise) {
+      statsClosedPromise = Promise.resolve(statsClient.close()).catch(() => {});
+    }
+    return statsClosedPromise;
+  };
   server.close = (cb) => {
     server.closeIdleConnections?.();
-    return origClose(cb);
+    return origClose(function onServerClosed(...args) {
+      const self = this;
+      void closeStats().finally(() => {
+        if (typeof cb === "function") {
+          cb.apply(self, args);
+        }
+      });
+    });
   };
   server.on("close", () => {
-    void statsClient.close();
+    void closeStats();
   });
   return server;
 }
 
-function runNodeScript(scriptPath, cwd, timeoutMs, onChild) {
+function extractChildPgid(child) {
+  if (
+    process.platform !== "win32" &&
+    Number.isInteger(child?.pid) &&
+    child.pid > 0 &&
+    child.pid !== process.pid
+  ) {
+    return child.pid;
+  }
+  return null;
+}
+
+function isProcessGroupAlive(pgid) {
+  if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function killProcessGroupById(pgid, signal) {
+  if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) return;
+  try {
+    process.kill(-pgid, signal);
+  } catch (err) {
+    if (err?.code !== "ESRCH") {
+      // ignore already-exited group
+    }
+  }
+}
+
+function killChildProcessGroup(child, signal) {
+  if (!child) return;
+  const pgid = extractChildPgid(child);
+  if (pgid) {
+    try {
+      process.kill(-pgid, signal);
+      return;
+    } catch (err) {
+      if (err?.code === "ESRCH") return;
+    }
+  }
+  try {
+    child.kill?.(signal);
+  } catch {
+    // ignore already-exited child
+  }
+}
+
+/**
+ * Ensures NO descendant in `-pgid` survives after leader exit, timeout, or stop():
+ * sends SIGTERM, polls `isProcessGroupAlive(pgid)` every 25ms up to `graceMs`,
+ * and escalates to SIGKILL until the entire process group is gone.
+ */
+async function terminateProcessGroup(pgid, { graceMs = 200, skipTerm = false } = {}) {
+  if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) return;
+  if (!isProcessGroupAlive(pgid)) return;
+
+  if (!skipTerm) {
+    killProcessGroupById(pgid, "SIGTERM");
+  }
+  const termDeadline = Date.now() + Math.max(0, graceMs);
+  while (isProcessGroupAlive(pgid) && Date.now() < termDeadline) {
+    const remaining = Math.min(25, Math.max(1, termDeadline - Date.now()));
+    await new Promise((r) => setTimeout(r, remaining));
+  }
+
+  if (isProcessGroupAlive(pgid)) {
+    killProcessGroupById(pgid, "SIGKILL");
+    const reapDeadline = Date.now() + 2_000;
+    while (isProcessGroupAlive(pgid) && Date.now() < reapDeadline) {
+      killProcessGroupById(pgid, "SIGKILL");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+}
+
+export function runNodeScript(
+  scriptPath,
+  cwd,
+  timeoutMs,
+  onChild,
+  { killGraceMs = 200, env = process.env, args = [] } = {}
+) {
+  const safeKillGraceMs =
+    Number.isFinite(killGraceMs) && killGraceMs >= 0 ? killGraceMs : 200;
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [scriptPath], {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
       cwd,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env
+      env
     });
+    const childPgid = extractChildPgid(child);
     onChild?.(child);
 
     let stdout = "";
@@ -314,18 +615,47 @@ function runNodeScript(scriptPath, cwd, timeoutMs, onChild) {
     });
 
     let timedOut = false;
+    let termSentAt = null;
+    let escalateTimer = null;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      termSentAt = Date.now();
+      killChildProcessGroup(child, "SIGTERM");
+      escalateTimer = setTimeout(() => {
+        if (childPgid) {
+          if (isProcessGroupAlive(childPgid)) {
+            killProcessGroupById(childPgid, "SIGKILL");
+          }
+        } else {
+          killChildProcessGroup(child, "SIGKILL");
+        }
+      }, safeKillGraceMs);
     }, timeoutMs);
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      if (escalateTimer) clearTimeout(escalateTimer);
       rejectPromise(err);
     });
 
-    child.on("close", (code) => {
+    child.on("close", async (code) => {
       clearTimeout(timer);
+      if (escalateTimer) {
+        clearTimeout(escalateTimer);
+        escalateTimer = null;
+      }
+      // Reap any surviving descendants in the detached process group even after
+      // a normal code-0 leader exit (e.g. stdio-closed grandchild ignoring SIGTERM).
+      if (childPgid && isProcessGroupAlive(childPgid)) {
+        const remainingGrace =
+          termSentAt !== null
+            ? Math.max(0, safeKillGraceMs - (Date.now() - termSentAt))
+            : safeKillGraceMs;
+        await terminateProcessGroup(childPgid, {
+          graceMs: remainingGrace,
+          skipTerm: termSentAt !== null
+        });
+      }
       if (timedOut) {
         rejectPromise(
           new Error(`Script ${scriptPath} timed out after ${Math.round(timeoutMs / 1000)}s`)
@@ -346,22 +676,116 @@ function runNodeScript(scriptPath, cwd, timeoutMs, onChild) {
 export async function startMonitorDaemon(
   rawOptions = {},
   {
-    cwd = projectRoot,
+    cwd = inferDefaultDaemonRoot(),
+    dataDir = null,
+    env = process.env,
     logger = console,
     runScript = runNodeScript,
     reconcilePublished = reconcilePublishedState,
+    publishSnapshot: publishSnapshotImpl = publishSnapshot,
     broadcastEvents = broadcastSnapshotEvents,
-    reconcileRetryMs = 30_000
+    refreshGeo = refreshLiveGeoFiles,
+    pushIndexNow: pushIndexNowImpl = pushIndexNow,
+    shutdownSignal = null,
+    reconcileRetryMs = 30_000,
+    shutdownGraceMs = 2000
   } = {}
 ) {
-  const options = { ...parseDaemonArgs([]), ...rawOptions };
-  const statusPath = join(cwd, "data/daemon-status.json");
+  const options = { ...parseDaemonArgs([], env), ...rawOptions };
+  const explicitDataDir =
+    typeof dataDir === "string" && dataDir.trim()
+      ? dataDir.trim()
+      : typeof options.dataDir === "string" && options.dataDir.trim()
+        ? options.dataDir.trim()
+        : null;
+  const configuredDataDir =
+    explicitDataDir ??
+    (typeof env?.MONITOR_DATA_DIR === "string" && env.MONITOR_DATA_DIR.trim()
+      ? env.MONITOR_DATA_DIR.trim()
+      : null);
+  const resolvedDataDir = configuredDataDir ? resolve(cwd, configuredDataDir) : join(cwd, "data");
+  const cwdDefaultDataDir = resolve(cwd, "data");
+  const canonicalProductsPath = resolve(join(resolvedDataDir, "products.json"));
+  const rawMonitorOutput =
+    typeof env?.MONITOR_OUTPUT === "string" ? env.MONITOR_OUTPUT.trim() : "";
+  const rawMonitorFxFile =
+    typeof env?.MONITOR_FX_FILE === "string" ? env.MONITOR_FX_FILE.trim() : "";
+  const productsPath = rawMonitorOutput
+    ? resolve(cwd, rawMonitorOutput)
+    : canonicalProductsPath;
+  const fxPath = rawMonitorFxFile
+    ? resolve(cwd, rawMonitorFxFile)
+    : join(resolvedDataDir, "fx.json");
+  const statusPath = join(resolvedDataDir, "daemon-status.json");
+  const isSubsetCrawl = String(env?.MONITOR_ONLY ?? "")
+    .split(",")
+    .some((id) => id.trim().length > 0);
+  const getProdDataDirs = () =>
+    configuredDataDir
+      ? existsSync(cwdDefaultDataDir)
+        ? [resolvedDataDir, cwdDefaultDataDir]
+        : [resolvedDataDir]
+      : [resolvedDataDir];
+  const isCanonicalProductsOutput = () =>
+    isSameDirectoryEntryPath(productsPath, canonicalProductsPath);
+  const canReconcileProductionV2 = () => !isSubsetCrawl && isCanonicalProductsOutput();
+  const validateRunTargetConfig = () => {
+    const prodDataDirs = getProdDataDirs();
+    const { isCanonicalProductionOutput: isCanonicalNow } = assertSafeMonitorOutputPath({
+      outputPath: productsPath,
+      rawOutput: rawMonitorOutput,
+      canonicalProductsPath,
+      prodDataDirs,
+      isSubsetCrawl
+    });
+    const isProductionRun = !isSubsetCrawl && isCanonicalNow;
+    const rawStateDb =
+      typeof env?.MONITOR_STATE_DB === "string" ? env.MONITOR_STATE_DB.trim() : "";
+    if (isSubsetCrawl) {
+      if (rawStateDb && env?.MONITOR_ALLOW_SUBSET_STATE !== "1") {
+        throw new Error(
+          "Subset collection requires a separate state database and MONITOR_ALLOW_SUBSET_STATE=1"
+        );
+      }
+      if (env?.MONITOR_ALLOW_SUBSET_STATE === "1") {
+        if (!rawStateDb) {
+          throw new Error(
+            "MONITOR_ALLOW_SUBSET_STATE=1 requires MONITOR_STATE_DB to be set to an isolated non-production file or :memory:"
+          );
+        }
+        if (rawStateDb !== ":memory:") {
+          assertIsolatedSubsetStateDbPath({
+            stateDbPath: resolve(cwd, rawStateDb),
+            prodDataDirs,
+            runKind: "subset"
+          });
+        }
+      }
+    } else if (!isCanonicalNow && rawStateDb && rawStateDb !== ":memory:") {
+      assertIsolatedSubsetStateDbPath({
+        stateDbPath: resolve(cwd, rawStateDb),
+        prodDataDirs,
+        runKind: "non-production"
+      });
+    }
+    return { isCanonicalNow, isProductionRun };
+  };
+  const childEnv = {
+    ...env,
+    MONITOR_DATA_DIR: resolvedDataDir,
+    MONITOR_OUTPUT: productsPath,
+    MONITOR_FX_FILE: fxPath
+  };
   const intervalMs = Math.round(options.intervalMinutes * 60 * 1000);
   const safeReconcileRetryMs =
     Number.isFinite(reconcileRetryMs) && reconcileRetryMs > 0 ? reconcileRetryMs : 30_000;
+  const safeShutdownGraceMs =
+    Number.isFinite(shutdownGraceMs) && shutdownGraceMs > 0 ? shutdownGraceMs : 2000;
 
-  let stopped = false;
+  let stopped = Boolean(shutdownSignal?.aborted);
+  const shutdownController = new AbortController();
   let activeChild = null;
+  const trackedPgids = new Set();
   let timer = null;
   let reconcileTimer = null;
   let activeReconcile = null;
@@ -370,26 +794,30 @@ export async function startMonitorDaemon(
   let stopPromise = null;
   let startupReconcileError = null;
 
-  async function reconcileBaselineIfPresent() {
-    if (!existsSync(join(cwd, "data/products.json"))) return null;
-    return reconcilePublished({
-      dataDir: join(cwd, "data"),
-      v1OutputPath: join(cwd, "data/products.json"),
-      logger
-    });
-  }
-
-  // Always reconcile incomplete v1_committed -> latest.json transitions before checking
-  // snapshot freshness, so a restart after a partial publish heals v2 immediately instead
-  // of waiting up to a full 20-minute interval when v1/fx appear fresh.
+  const persistedStatus = readPersistedDaemonStatus(statusPath);
+  let startupTargetValid = false;
+  let startupIsProductionRun = false;
   try {
-    await reconcileBaselineIfPresent();
-  } catch (error) {
-    startupReconcileError = error instanceof Error ? error.message : String(error);
-    logger.error?.(`[daemon] Startup publish reconciliation failed: ${startupReconcileError}`);
+    const validated = validateRunTargetConfig();
+    startupTargetValid = true;
+    startupIsProductionRun = validated.isProductionRun;
+  } catch {
+    startupTargetValid = false;
+    startupIsProductionRun = false;
   }
 
-  const initialMeta = readSnapshotMeta(cwd);
+  const canonicalInitialMeta =
+    startupIsProductionRun || !persistedStatus.exists
+      ? readSnapshotMeta(canonicalProductsPath)
+      : { generatedAt: null, ageMs: Infinity, summary: null };
+  let initialMeta = startupIsProductionRun
+    ? canonicalInitialMeta
+    : startupTargetValid
+      ? readSnapshotMeta(productsPath)
+      : { generatedAt: null, ageMs: Infinity, summary: null };
+  const initialSuccessMeta = resolveInitialSuccessMeta(persistedStatus, canonicalInitialMeta, {
+    allowCanonicalAdvance: startupIsProductionRun
+  });
   const state = {
     active: true,
     pid: process.pid,
@@ -398,19 +826,79 @@ export async function startMonitorDaemon(
     intervalMinutes: options.intervalMinutes,
     startedAt: new Date().toISOString(),
     lastRunStartedAt: null,
-    lastSuccessAt: initialMeta.generatedAt,
+    lastSuccessAt: initialSuccessMeta.lastSuccessAt,
     lastDurationMs: null,
-    lastError: startupReconcileError,
+    lastError: null,
     nextRunAt: null,
     runCount: 0,
     successCount: 0,
     consecutiveFailures: 0,
-    summary: initialMeta.summary
+    summary: initialSuccessMeta.summary
   };
 
   function persistStatus(patch = {}) {
     Object.assign(state, patch, { updatedAt: new Date().toISOString() });
     writeAtomicJson(statusPath, state);
+  }
+
+  if (stopped) {
+    shutdownController.abort(shutdownSignal?.reason ?? new Error("Daemon stopped before start"));
+  } else if (shutdownSignal) {
+    shutdownSignal.addEventListener(
+      "abort",
+      () => {
+        shutdownController.abort(shutdownSignal.reason ?? new Error("Daemon stopping"));
+        void stop();
+      },
+      { once: true }
+    );
+  }
+
+  async function reconcileBaselineIfPresent() {
+    if (!canReconcileProductionV2()) {
+      return null;
+    }
+    assertNotSymlinkFile(productsPath, "output file");
+    if (
+      !existsSync(canonicalProductsPath) &&
+      !existsSync(join(resolvedDataDir, "v2/.pending-commit.json"))
+    ) {
+      return null;
+    }
+    const rawStateDb = typeof env?.MONITOR_STATE_DB === "string" ? env.MONITOR_STATE_DB.trim() : "";
+    return reconcilePublished({
+      dataDir: resolvedDataDir,
+      v1OutputPath: canonicalProductsPath,
+      ...(rawStateDb && rawStateDb !== ":memory:" ? { stateDbPath: resolve(cwd, rawStateDb) } : {}),
+      logger
+    });
+  }
+
+  // Always reconcile incomplete v1_committed -> latest.json transitions before checking
+  // snapshot freshness, so a restart after a partial publish heals v2 immediately instead
+  // of waiting up to a full 20-minute interval when v1/fx appear fresh.
+  if (!stopped && startupIsProductionRun && canReconcileProductionV2()) {
+    const startupReconcilePromise = reconcileBaselineIfPresent();
+    activeReconcile = startupReconcilePromise;
+    try {
+      await startupReconcilePromise;
+    } catch (error) {
+      startupReconcileError = error instanceof Error ? error.message : String(error);
+      state.lastError = startupReconcileError;
+      logger.error?.(`[daemon] Startup publish reconciliation failed: ${startupReconcileError}`);
+    } finally {
+      if (activeReconcile === startupReconcilePromise) activeReconcile = null;
+    }
+    if (!stopped) {
+      initialMeta = readSnapshotMeta(canonicalProductsPath);
+      const refreshedSuccessMeta = resolveInitialSuccessMeta(
+        readPersistedDaemonStatus(statusPath),
+        initialMeta,
+        { allowCanonicalAdvance: true }
+      );
+      state.lastSuccessAt = refreshedSuccessMeta.lastSuccessAt;
+      state.summary = refreshedSuccessMeta.summary;
+    }
   }
 
   function executeCycle() {
@@ -431,6 +919,42 @@ export async function startMonitorDaemon(
     if (stopped || state.state === "running") return;
     const startedMs = Date.now();
     let nextDelayMs = intervalMs;
+    let isProductionRun = false;
+
+    try {
+      ({ isProductionRun } = validateRunTargetConfig());
+    } catch (validationError) {
+      if (stopped) return;
+      const failures = state.consecutiveFailures + 1;
+      const retryMs = Math.min(intervalMs, 2 * 60_000 * Math.pow(2, Math.min(failures - 1, 3)));
+      const latestPersisted = readPersistedDaemonStatus(statusPath);
+      const preservedLastSuccessAt = latestPersisted.exists
+        ? latestPersisted.lastSuccessAt
+        : state.lastSuccessAt;
+      const preservedSummary = latestPersisted.exists
+        ? latestPersisted.summary
+        : state.summary;
+      persistStatus({
+        state: "backoff",
+        lastRunStartedAt: new Date(startedMs).toISOString(),
+        runCount: state.runCount + 1,
+        lastDurationMs: Date.now() - startedMs,
+        lastError:
+          validationError instanceof Error ? validationError.message : String(validationError),
+        consecutiveFailures: failures,
+        lastSuccessAt: preservedLastSuccessAt,
+        summary: preservedSummary,
+        nextRunAt: options.once ? null : new Date(Date.now() + retryMs).toISOString()
+      });
+      logger.error(
+        `[daemon] Cycle #${state.runCount} failed: ${state.lastError}. Retrying in ${Math.round(retryMs / 60000)}m.`
+      );
+      if (!options.once && !stopped) {
+        timer = setTimeout(loopStep, retryMs);
+      }
+      return;
+    }
+
     persistStatus({
       state: "running",
       lastRunStartedAt: new Date(startedMs).toISOString(),
@@ -444,33 +968,71 @@ export async function startMonitorDaemon(
       await reconcileBaselineIfPresent();
       if (stopped) return;
 
-      if (fxNeedsRefresh(cwd)) {
+      const runTrackedScript = async (scriptPath, scriptTimeoutMs, scriptArgs = []) => {
+        let scriptPgid = null;
+        try {
+          return await runScript(
+            scriptPath,
+            cwd,
+            scriptTimeoutMs,
+            (c) => {
+              activeChild = c;
+              const pgid = extractChildPgid(c);
+              if (pgid) {
+                scriptPgid = pgid;
+                trackedPgids.add(pgid);
+              }
+            },
+            { env: childEnv, ...(scriptArgs.length ? { args: scriptArgs } : {}) }
+          );
+        } finally {
+          activeChild = null;
+          if (scriptPgid) {
+            if (isProcessGroupAlive(scriptPgid)) {
+              await terminateProcessGroup(scriptPgid, {
+                graceMs: Math.min(safeShutdownGraceMs, 200)
+              });
+            }
+            if (!isProcessGroupAlive(scriptPgid)) {
+              trackedPgids.delete(scriptPgid);
+            }
+          }
+        }
+      };
+
+      if (fxNeedsRefresh(fxPath)) {
         logger.log("[daemon] Refreshing ECB reference FX snapshot...");
-        await runScript(join(projectRoot, "scripts/fx-rates.mjs"), cwd, 30_000, (c) => {
-          activeChild = c;
-        });
+        await runTrackedScript(resolveDaemonScriptPath(cwd, "scripts/fx-rates.mjs"), 30_000);
       }
       if (stopped) return;
-      await runScript(
-        join(projectRoot, "scripts/monitor.mjs"),
-        cwd,
-        options.childTimeoutMs,
-        (c) => {
-          activeChild = c;
-        }
+      await runTrackedScript(
+        resolveDaemonScriptPath(cwd, "scripts/monitor.mjs"),
+        options.childTimeoutMs
       );
-      activeChild = null;
       if (stopped) return;
 
-      const payload = JSON.parse(readFileSync(join(cwd, "data/products.json"), "utf8"));
+      const effectiveProductsPath = isProductionRun ? canonicalProductsPath : productsPath;
+      const payload = JSON.parse(readFileSync(effectiveProductsPath, "utf8"));
       const validationErrors = validateMonitorPayload(payload);
       if (validationErrors.length > 0) {
         throw new Error(`Validation failed: ${validationErrors[0]}`);
       }
 
       if (options.gitPush) {
-        await publishSnapshot(cwd, { branch: options.dataBranch, logger });
-        if (stopped) return;
+        if (!isProductionRun) {
+          logger.log?.(
+            `[daemon] Skipping git-push for non-production${isSubsetCrawl ? " subset (MONITOR_ONLY)" : " alternate MONITOR_OUTPUT"} run.`
+          );
+        } else {
+          await publishSnapshotImpl(cwd, {
+            branch: options.dataBranch,
+            file: effectiveProductsPath,
+            fxFile: fxPath,
+            env: childEnv,
+            logger
+          });
+          if (stopped) return;
+        }
       }
 
       const durationMs = Date.now() - startedMs;
@@ -490,61 +1052,205 @@ export async function startMonitorDaemon(
         `[daemon] Cycle #${state.runCount} succeeded in ${(durationMs / 1000).toFixed(1)}s (${payload.summary?.available ?? 0} available / ${payload.summary?.total ?? 0} total).`
       );
 
-      // 1) Self-maintaining live GEO refresh (/data/llms.txt & /data/llms-full.txt) + daily IndexNow ping
-      if (!stopped) {
+      // 1a) Self-maintaining live GEO + SEO refresh (/data/llms*.txt, /data/seo/* for Nginx & server, and writable dist/), isolated from IndexNow
+      const siteUrlRaw = env?.SITE_URL || env?.SITE_ORIGIN || "https://vpsld.com/";
+      const normalizedSiteUrl = siteUrlRaw.endsWith("/") ? siteUrlRaw : `${siteUrlRaw}/`;
+      const explicitAffOverridesPath = String(env?.AFFILIATE_OVERRIDES_PATH || "").trim();
+      const liveSeoDir = join(resolvedDataDir, "seo");
+      let discoveredSeoDistDir = null;
+      let isExplicitSeoDistDir = false;
+      let explicitSeoDistStat = null;
+      if (!stopped && isProductionRun) {
+        const explicitSeoDistRaw = String(env?.SEO_DIST_DIR || "").trim();
         try {
-          const siteUrlRaw = process.env.SITE_URL || process.env.SITE_ORIGIN || "https://vpsld.com/";
-          const normalizedSiteUrl = siteUrlRaw.endsWith("/") ? siteUrlRaw : `${siteUrlRaw}/`;
-          refreshLiveGeoFiles(join(cwd, "data"), {
-            siteUrl: normalizedSiteUrl,
-            productsPath: join(cwd, "data/products.json")
-          });
+          if (explicitSeoDistRaw) {
+            isExplicitSeoDistDir = true;
+            const resolvedExplicit = resolve(cwd, explicitSeoDistRaw);
+            // Fail closed on EACCES / ENOENT / ENOTDIR / broken symlink for explicit SEO_DIST_DIR
+            // so we NEVER silently skip a required dist target while advancing live data/seo & llms*.txt.
+            const explicitStat = statSync(resolvedExplicit);
+            if (!explicitStat.isDirectory()) {
+              const err = new Error(`Explicit SEO_DIST_DIR is not a directory: ${resolvedExplicit}`);
+              err.code = "ENOTDIR";
+              throw err;
+            }
+            discoveredSeoDistDir = resolvedExplicit;
+            explicitSeoDistStat = explicitStat;
+          } else {
+            const candidateDist = join(cwd, "dist");
+            try {
+              const distSt = lstatSync(candidateDist);
+              if (!distSt.isSymbolicLink() && distSt.isDirectory() && statSync(join(candidateDist, "index.html")).isFile()) {
+                discoveredSeoDistDir = candidateDist;
+              }
+            } catch {
+              discoveredSeoDistDir = null;
+            }
+          }
 
-          if (process.env.INDEXNOW_KEY) {
-            const stateDir = join(cwd, "data/state");
-            mkdirSync(stateDir, { recursive: true });
-            const indexNowStampPath = join(stateDir, "indexnow-last-day.txt");
-            const todayKey = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-            const lastDay = existsSync(indexNowStampPath)
-              ? readFileSync(indexNowStampPath, "utf8").trim()
-              : "";
-            if (lastDay !== todayKey) {
-              const distSitemap = join(cwd, "dist/sitemap.xml");
-              await pushIndexNow({
-                sitemapPath: existsSync(distSitemap) ? distSitemap : null,
-                key: process.env.INDEXNOW_KEY,
-                siteUrl: normalizedSiteUrl
-              });
+          refreshGeo(resolvedDataDir, {
+            siteUrl: normalizedSiteUrl,
+            productsPath: effectiveProductsPath,
+            liveSeoDir,
+            ...(discoveredSeoDistDir ? { seoDistDir: discoveredSeoDistDir } : {}),
+            ...(explicitSeoDistStat ? { expectedSeoDistStat: explicitSeoDistStat } : {}),
+            seoDistOptional: !isExplicitSeoDistDir,
+            ...(discoveredSeoDistDir ? { faviconTemplateDir: discoveredSeoDistDir } : {}),
+            ...(explicitAffOverridesPath ? { affiliateOverridesPath: explicitAffOverridesPath } : {}),
+            dataDir: resolvedDataDir,
+            projectRootDir: cwd,
+            env,
+            indexNowKey: env?.INDEXNOW_KEY || ""
+          });
+        } catch (geoErr) {
+          const msg = geoErr instanceof Error ? geoErr.message : String(geoErr);
+          logger.error?.(`[daemon] Live GEO refresh failed (non-fatal): ${msg}`);
+        }
+      }
+
+      // 1b) Daily IndexNow ping in its own isolated try/catch with shutdown-linked 15s timeout
+      if (!stopped && isProductionRun && env?.INDEXNOW_KEY) {
+        try {
+          const stateDir = join(resolvedDataDir, "state");
+          mkdirSync(stateDir, { recursive: true });
+          const indexNowStampPath = join(stateDir, "indexnow-last-day.txt");
+          const todayKey = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+          const lastDay = existsSync(indexNowStampPath)
+            ? readFileSync(indexNowStampPath, "utf8").trim()
+            : "";
+          if (lastDay !== todayKey) {
+            const sitemapCandidates = [
+              ...(isExplicitSeoDistDir && discoveredSeoDistDir
+                ? [join(discoveredSeoDistDir, "sitemap.xml")]
+                : []),
+              join(liveSeoDir, "sitemap.xml"),
+              ...(discoveredSeoDistDir ? [join(discoveredSeoDistDir, "sitemap.xml")] : []),
+              join(cwd, "dist/sitemap.xml")
+            ];
+            const resolvedSitemap = sitemapCandidates.find((p) => {
+              try {
+                return statSync(p).isFile();
+              } catch {
+                return false;
+              }
+            }) || null;
+            const indexNowSignal = AbortSignal.any([
+              shutdownController.signal,
+              AbortSignal.timeout(15_000)
+            ]);
+            await pushIndexNowImpl({
+              sitemapPath: resolvedSitemap,
+              key: env.INDEXNOW_KEY,
+              siteUrl: normalizedSiteUrl,
+              timeoutMs: 15_000,
+              signal: indexNowSignal,
+              fetchImpl: (url, init = {}) =>
+                globalThis.fetch(url, {
+                  ...init,
+                  signal: init.signal
+                    ? AbortSignal.any([init.signal, indexNowSignal])
+                    : indexNowSignal
+                })
+            });
+            if (!stopped) {
               writeFileSync(indexNowStampPath, `${todayKey}\n`, "utf8");
               logger.log?.(`[daemon] Daily IndexNow ping succeeded for ${todayKey}.`);
             }
           }
-        } catch (geoErr) {
-          const msg = geoErr instanceof Error ? geoErr.message : String(geoErr);
-          logger.error?.(`[daemon] Live GEO / IndexNow maintenance failed (non-fatal): ${msg}`);
+        } catch (indexNowErr) {
+          const msg = indexNowErr instanceof Error ? indexNowErr.message : String(indexNowErr);
+          logger.error?.(`[daemon] Daily IndexNow ping failed (non-fatal): ${msg}`);
         }
       }
 
       if (
         !stopped &&
-        process.env.TG_BOT_TOKEN &&
-        (process.env.TG_CHANNEL_ID || process.env.TG_ADMIN_CHAT_ID)
+        isProductionRun &&
+        env?.TG_BOT_TOKEN &&
+        (env?.TG_CHANNEL_ID || env?.TG_GROUP_ID || env?.TG_ADMIN_CHAT_ID)
       ) {
+        const siteOrigin = env?.SITE_ORIGIN || "https://vpsld.com";
+        const stateDir = join(resolvedDataDir, "state");
         try {
-          const broadcastPayload = JSON.parse(
-            readFileSync(join(cwd, "data/products.json"), "utf8")
-          );
+          const broadcastPayload = JSON.parse(readFileSync(effectiveProductsPath, "utf8"));
+          let allowPublicDailyDigest = env?.TG_PUBLIC_DAILY_DIGEST === "1";
+          if (allowPublicDailyDigest) {
+            const qrAudit = auditEffectiveCommunityQrs({
+              rootDir: cwd,
+              qrDir: join(cwd, "apps/web/public/community"),
+              communityConfigPath: join(resolvedDataDir, "community/config.json")
+            });
+            if (!qrAudit.ok) {
+              allowPublicDailyDigest = false;
+              logger.error?.(
+                `[daemon] Suppressing public daily digest due to community QR preflight errors: ${qrAudit.errors.slice(0, 3).join("; ")}`
+              );
+            }
+          }
+          const runtimeAffiliateOverrides = loadRuntimeAffiliateOverrides({
+            affiliateOverridesPath: explicitAffOverridesPath || null,
+            dataDir: resolvedDataDir,
+            projectRootDir: cwd,
+            env
+          });
           await broadcastEvents(broadcastPayload, {
-            stateDir: join(cwd, "data/state"),
-            botToken: process.env.TG_BOT_TOKEN,
-            channelId: process.env.TG_CHANNEL_ID,
-            adminChatId: process.env.TG_ADMIN_CHAT_ID,
-            siteOrigin: process.env.SITE_ORIGIN || "https://vpsld.com",
+            stateDir,
+            botToken: env.TG_BOT_TOKEN,
+            channelId: env.TG_CHANNEL_ID,
+            groupId: env.TG_GROUP_ID,
+            adminChatId: env.TG_ADMIN_CHAT_ID,
+            publicDailyDigest: allowPublicDailyDigest,
+            siteOrigin,
+            affiliateOverrides: runtimeAffiliateOverrides,
             logger
           });
         } catch (notifyErr) {
           const msg = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
           logger.error?.(`[daemon] Telegram broadcast failed (non-fatal): ${msg}`);
+        }
+
+        if (!stopped && isProductionRun && env?.TG_ADMIN_CHAT_ID) {
+          let cardLock = null;
+          try {
+            cardLock = await acquireStateLock(stateDir, { lockName: ".social-card.lock" });
+            const cardStampPath = join(stateDir, "social-card-last-day.txt");
+            const todayKey = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+            const lastCardDay = existsSync(cardStampPath)
+              ? readFileSync(cardStampPath, "utf8").trim()
+              : "";
+            if (lastCardDay !== todayKey) {
+              cardLock.assertOwned();
+              const socialRes = await generateSocialDigest({
+                inputPath: effectiveProductsPath,
+                outDir: join(resolvedDataDir, "social"),
+                siteOrigin,
+                pushTg: true,
+                botToken: env.TG_BOT_TOKEN,
+                adminChatId: env.TG_ADMIN_CHAT_ID,
+                ...(explicitAffOverridesPath ? { affiliateOverridesPath: explicitAffOverridesPath } : {}),
+                dataDir: resolvedDataDir,
+                projectRootDir: cwd,
+                env
+              });
+              if (socialRes?.telegramSent) {
+                cardLock.assertOwned();
+                writeFileSync(cardStampPath, `${todayKey}\n`, "utf8");
+                logger.log?.(
+                  `[daemon] Daily social battle card & X copy sent to admin TG for ${todayKey}.`
+                );
+              }
+            }
+          } catch (cardErr) {
+            const msg = cardErr instanceof Error ? cardErr.message : String(cardErr);
+            logger.error?.(`[daemon] Daily social battle card push failed (non-fatal): ${msg}`);
+          } finally {
+            try {
+              cardLock?.release();
+            } catch (releaseErr) {
+              const msg = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+              logger.error?.(`[daemon] Failed to release social card lock (deferred retry scheduled): ${msg}`);
+            }
+          }
         }
       }
     } catch (error) {
@@ -578,8 +1284,17 @@ export async function startMonitorDaemon(
     await executeCycle();
   }
 
+  if (stopped) {
+    if (stopPromise) {
+      await stopPromise;
+    } else {
+      persistStatus({ active: false, state: "stopped", nextRunAt: null });
+    }
+    return { state, server, stop, executeCycle };
+  }
+
   if (options.serve) {
-    server = createStaticServer(cwd);
+    server = createStaticServer(cwd, { dataDir: resolvedDataDir });
     await new Promise((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
       server.listen(options.port, options.host, resolveListen);
@@ -593,7 +1308,7 @@ export async function startMonitorDaemon(
     options.once ||
     options.forceInitial ||
     initialMeta.ageMs >= intervalMs * 0.8 ||
-    fxNeedsRefresh(cwd, 6 * 24 * 60 * 60 * 1000);
+    fxNeedsRefresh(fxPath, 6 * 24 * 60 * 60 * 1000);
 
   if (options.once) {
     await executeCycle();
@@ -651,6 +1366,9 @@ export async function startMonitorDaemon(
   function stop() {
     if (stopPromise) return stopPromise;
     stopped = true;
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(new Error("Daemon stopping"));
+    }
     if (timer) clearTimeout(timer);
     if (reconcileTimer) {
       clearTimeout(reconcileTimer);
@@ -658,12 +1376,58 @@ export async function startMonitorDaemon(
     }
     stopPromise = (async () => {
       const child = activeChild;
-      const killTimer = child ? setTimeout(() => child.kill("SIGKILL"), 2000) : null;
+      const childPgid = extractChildPgid(child);
+      if (childPgid) trackedPgids.add(childPgid);
+      const termedPgids = new Set();
+      const killDeadline = Date.now() + safeShutdownGraceMs;
+      const hasLiveTarget = Boolean(child || trackedPgids.size > 0);
+      const killTimer = hasLiveTarget
+        ? setTimeout(() => {
+            for (const pgid of trackedPgids) {
+              if (isProcessGroupAlive(pgid)) {
+                killProcessGroupById(pgid, "SIGKILL");
+              }
+            }
+            if (!childPgid && child) {
+              killChildProcessGroup(child, "SIGKILL");
+            }
+          }, safeShutdownGraceMs)
+        : null;
       try {
-        child?.kill("SIGTERM");
-        await Promise.all([activeCycle, activeReconcile]);
+        for (const pgid of trackedPgids) {
+          if (isProcessGroupAlive(pgid)) {
+            killProcessGroupById(pgid, "SIGTERM");
+            termedPgids.add(pgid);
+          }
+        }
+        if (!childPgid && child) {
+          killChildProcessGroup(child, "SIGTERM");
+        }
+        await Promise.all([
+          Promise.resolve(activeCycle).catch(() => {}),
+          Promise.resolve(activeReconcile).catch(() => {})
+        ]);
+        // Reap every tracked process group (including any group whose leader exited
+        // before or during stop() while leaving SIGTERM-ignoring grandchildren behind).
+        const remainingPgids = [...trackedPgids];
+        await Promise.all(
+          remainingPgids.map(async (pgid) => {
+            if (isProcessGroupAlive(pgid)) {
+              const alreadyTermed = termedPgids.has(pgid);
+              const graceMs = alreadyTermed
+                ? Math.max(0, killDeadline - Date.now())
+                : safeShutdownGraceMs;
+              await terminateProcessGroup(pgid, { graceMs, skipTerm: alreadyTermed });
+            }
+            if (!isProcessGroupAlive(pgid)) {
+              trackedPgids.delete(pgid);
+            }
+          })
+        );
       } finally {
-        if (killTimer) clearTimeout(killTimer);
+        if (killTimer) {
+          clearTimeout(killTimer);
+        }
         activeChild = null;
         if (server) await new Promise((res) => server.close(() => res()));
         persistStatus({ active: false, state: "stopped", nextRunAt: null });

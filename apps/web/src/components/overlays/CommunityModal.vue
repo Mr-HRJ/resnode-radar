@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElButton, ElDialog, ElIcon } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
 import { safeUrl } from "@resnode-radar/contracts";
@@ -15,6 +15,221 @@ const visible = computed(() => Boolean(props.store.state.communityModalOpen));
 const cfg = computed(() => props.store.state.communityConfig);
 
 const wechatQrFallback = ref(false);
+const selectedWechatGroup = ref(0);
+// Per-open-session manifest fetch state: { status: "pending" | "loaded" | "absent" | "error", data: object | null, token: number }
+const wechatQrMetaByUrl = reactive({});
+// Last successfully loaded manifest per URL, preserved across close/reopen so a transient
+// 5xx/network error on reopen never restores a previously known-expired QR.
+const lastKnownQrMetaByUrl = reactive({});
+let metaSessionSeq = 0;
+let metaRequestSeq = 0;
+const activeMetaControllers = new Set();
+
+const MODAL_CLOCK_TICK_MS = 1000;
+const modalWallNowMs = ref(Date.now());
+const storeClockAnchor = reactive({
+  storeMs: Number.isFinite(props.store.nowMs?.value) ? props.store.nowMs.value : null,
+  wallMs: modalWallNowMs.value
+});
+let modalClockTimer = null;
+
+function syncModalClock() {
+  modalWallNowMs.value = Date.now();
+}
+
+function stopModalClock() {
+  if (modalClockTimer !== null) {
+    clearInterval(modalClockTimer);
+    modalClockTimer = null;
+  }
+}
+
+function startModalClock() {
+  syncModalClock();
+  stopModalClock();
+  modalClockTimer = setInterval(() => {
+    syncModalClock();
+  }, MODAL_CLOCK_TICK_MS);
+}
+
+watch(
+  () => props.store?.nowMs?.value,
+  (nextStoreMs) => {
+    const wallMs = Date.now();
+    storeClockAnchor.storeMs = Number.isFinite(nextStoreMs) ? nextStoreMs : null;
+    storeClockAnchor.wallMs = wallMs;
+    modalWallNowMs.value = wallMs;
+  },
+  { immediate: true, flush: "sync" }
+);
+
+const effectiveNowMs = computed(() => {
+  if (storeClockAnchor.storeMs === null) {
+    return modalWallNowMs.value;
+  }
+  const elapsed = Math.max(0, modalWallNowMs.value - storeClockAnchor.wallMs);
+  return storeClockAnchor.storeMs + elapsed;
+});
+
+function pickVersionToken(...candidates) {
+  for (const raw of candidates) {
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) return trimmed.slice(0, 64);
+    }
+  }
+  return "";
+}
+
+function appendCacheBuster(rawUrl, version) {
+  const url = String(rawUrl ?? "").trim();
+  const token = String(version ?? "").trim();
+  if (!url || !token) return url;
+  const hashIdx = url.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
+  const queryIdx = withoutHash.indexOf("?");
+  const encoded = encodeURIComponent(token);
+  if (queryIdx < 0) {
+    return `${withoutHash}?v=${encoded}${hash}`;
+  }
+  const path = withoutHash.slice(0, queryIdx);
+  const rawQuery = withoutHash.slice(queryIdx + 1);
+  const keptParams = rawQuery
+    .split("&")
+    .filter((part) => part && !/^v(?:=|$)/.test(part));
+  keptParams.push(`v=${encoded}`);
+  return `${path}?${keptParams.join("&")}${hash}`;
+}
+
+function resolveWechatQrMetaEntry(meta, group, src) {
+  if (!meta || typeof meta !== "object" || !src) return null;
+  if (meta.groups && typeof meta.groups === "object" && !Array.isArray(meta.groups)) {
+    if (group?.groupNumber != null) {
+      const entry = meta.groups[String(group.groupNumber)];
+      if (entry && typeof entry === "object" && (!entry.file || srcMatchesFile(src, entry.file))) {
+        return entry;
+      }
+    }
+    for (const entry of Object.values(meta.groups)) {
+      if (entry && typeof entry === "object" && srcMatchesFile(src, entry.file)) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+function deriveWechatQrMetaUrl(rawSrc) {
+  const src = String(rawSrc ?? "").trim();
+  if (!src) return "";
+  const clean = src.split(/[?#]/, 1)[0];
+  if (!clean) return "";
+  if (/^https?:\/\//i.test(clean)) {
+    try {
+      return new URL("wechat-qr-meta.json", clean).href;
+    } catch {
+      return "";
+    }
+  }
+  const lastSlash = clean.lastIndexOf("/");
+  if (lastSlash < 0) return "./wechat-qr-meta.json";
+  return `${clean.slice(0, lastSlash + 1)}wechat-qr-meta.json`;
+}
+
+function srcMatchesFile(src, file) {
+  if (!file || typeof file !== "string") return false;
+  const cleanSrc = String(src ?? "").split(/[?#]/, 1)[0];
+  return cleanSrc === file || cleanSrc.endsWith(`/${file}`);
+}
+
+function resetWechatQrMetaState() {
+  metaSessionSeq += 1;
+  for (const ctrl of activeMetaControllers) {
+    ctrl.abort();
+  }
+  activeMetaControllers.clear();
+  for (const url of Object.keys(wechatQrMetaByUrl)) {
+    delete wechatQrMetaByUrl[url];
+  }
+}
+
+async function loadWechatQrMeta(metaUrl, { force = false } = {}) {
+  if (!metaUrl || !visible.value) return;
+  const existing = wechatQrMetaByUrl[metaUrl];
+  if (
+    !force &&
+    existing &&
+    (existing.status === "pending" ||
+      existing.status === "loaded" ||
+      existing.status === "absent")
+  ) {
+    return;
+  }
+  if (typeof props.store?.fetchRequest !== "function") return;
+
+  const sessionToken = metaSessionSeq;
+  const requestToken = ++metaRequestSeq;
+  const ctrl = new AbortController();
+  activeMetaControllers.add(ctrl);
+  wechatQrMetaByUrl[metaUrl] = { status: "pending", data: null, token: requestToken };
+
+  const isStale = () =>
+    sessionToken !== metaSessionSeq ||
+    !visible.value ||
+    ctrl.signal.aborted ||
+    wechatQrMetaByUrl[metaUrl]?.token !== requestToken;
+
+  try {
+    const res = await props.store.fetchRequest(metaUrl, {
+      cache: "no-store",
+      signal: ctrl.signal,
+      headers: { accept: "application/json" }
+    });
+    if (isStale()) return;
+    if (!res) {
+      syncModalClock();
+      wechatQrMetaByUrl[metaUrl] = { status: "error", data: null, token: requestToken };
+      return;
+    }
+    if (res.status === 404) {
+      syncModalClock();
+      wechatQrMetaByUrl[metaUrl] = { status: "absent", data: null, token: requestToken };
+      return;
+    }
+    if (res.ok) {
+      try {
+        const json = await res.json();
+        if (isStale()) return;
+        if (
+          json &&
+          typeof json === "object" &&
+          !Array.isArray(json) &&
+          (typeof json.expiresAt === "string" ||
+            (json.groups && typeof json.groups === "object" && !Array.isArray(json.groups)))
+        ) {
+          syncModalClock();
+          wechatQrMetaByUrl[metaUrl] = { status: "loaded", data: json, token: requestToken };
+          lastKnownQrMetaByUrl[metaUrl] = json;
+          return;
+        }
+      } catch {
+        if (isStale()) return;
+        // Non-JSON response: settle for this open session, retryable on next modal open
+      }
+    }
+    if (isStale()) return;
+    syncModalClock();
+    wechatQrMetaByUrl[metaUrl] = { status: "error", data: null, token: requestToken };
+  } catch {
+    if (isStale()) return;
+    // Transient network error: settle for this open session, retryable on next modal open
+    syncModalClock();
+    wechatQrMetaByUrl[metaUrl] = { status: "error", data: null, token: requestToken };
+  } finally {
+    activeMetaControllers.delete(ctrl);
+  }
+}
 
 function sanitizeImgSrc(rawUrl) {
   const val = String(rawUrl ?? "").trim();
@@ -26,18 +241,201 @@ function sanitizeImgSrc(rawUrl) {
   return safeUrl(val);
 }
 
-const wechatQrSrc = computed(() => sanitizeImgSrc(cfg.value?.wechatQrUrl));
+const wechatGroupList = computed(() => {
+  let baseGroups;
+  if (Array.isArray(cfg.value?.wechatGroupQrItems) && cfg.value.wechatGroupQrItems.length > 0) {
+    baseGroups = cfg.value.wechatGroupQrItems
+      .map((item) => ({
+        key: `g-${item?.groupNumber}`,
+        groupNumber: Number.isInteger(item?.groupNumber) ? item.groupNumber : 1,
+        label: `群${Number.isInteger(item?.groupNumber) ? item.groupNumber : 1}`,
+        src: sanitizeImgSrc(item?.url)
+      }))
+      .filter((item) => Boolean(item.src));
+  } else {
+    const list = Array.isArray(cfg.value?.wechatGroupQrUrls) ? cfg.value.wechatGroupQrUrls : [];
+    baseGroups = list
+      .map((u, idx) => ({
+        key: `g-${idx + 1}`,
+        groupNumber: idx + 1,
+        label: `群${idx + 1}`,
+        src: sanitizeImgSrc(u)
+      }))
+      .filter((item) => Boolean(item.src));
+  }
+
+  const customPrimary = sanitizeImgSrc(cfg.value?.wechatQrUrl);
+  if (customPrimary && baseGroups.length > 0 && !baseGroups.some((g) => g.src === customPrimary)) {
+    return [
+      { key: "primary", groupNumber: null, label: "主群", src: customPrimary },
+      ...baseGroups
+    ];
+  }
+  return baseGroups;
+});
+
+const wechatGroupRangeLabel = computed(() => {
+  const nums = wechatGroupList.value
+    .map((g) => g.groupNumber)
+    .filter((n) => Number.isInteger(n));
+  if (nums.length === 0) {
+    return `${cfg.value?.wechatGroupCount || 9} 群`;
+  }
+  if (nums.length === 1) {
+    return `群${nums[0]}`;
+  }
+  const isContiguous = nums.every((n, i) => i === 0 || n === nums[i - 1] + 1);
+  if (isContiguous) {
+    return `${nums[0]}～${nums[nums.length - 1]} 群`;
+  }
+  return `群${nums.join("、")}`;
+});
+
+const activeWechatGroup = computed(() => {
+  const groups = wechatGroupList.value;
+  return groups[selectedWechatGroup.value] || groups[0] || null;
+});
+
+const wechatQrSrc = computed(() => {
+  return activeWechatGroup.value?.src || sanitizeImgSrc(cfg.value?.wechatQrUrl);
+});
+
+const activeMetaUrl = computed(() => deriveWechatQrMetaUrl(wechatQrSrc.value));
+
+const activeWechatQrMeta = computed(() => {
+  const url = activeMetaUrl.value;
+  if (!url) return null;
+  const current = wechatQrMetaByUrl[url];
+  if (current?.status === "loaded" && current.data) {
+    return current.data;
+  }
+  return lastKnownQrMetaByUrl[url] || null;
+});
+
+const activeWechatQrMetaEntry = computed(() => {
+  return resolveWechatQrMetaEntry(
+    activeWechatQrMeta.value,
+    activeWechatGroup.value,
+    wechatQrSrc.value
+  );
+});
+
+const activeWechatQrVersion = computed(() => {
+  const meta = activeWechatQrMeta.value;
+  if (!meta || typeof meta !== "object") return "";
+  const entry = activeWechatQrMetaEntry.value;
+  return pickVersionToken(
+    entry?.sha256,
+    entry?.updatedAt,
+    entry?.generatedAt,
+    entry?.exportedAt,
+    meta.sha256,
+    meta.updatedAt,
+    meta.generatedAt,
+    meta.exportedAt
+  );
+});
+
+const wechatQrImgSrc = computed(() => {
+  const base = wechatQrSrc.value;
+  if (!base) return "";
+  return appendCacheBuster(base, activeWechatQrVersion.value);
+});
+
+const isWechatQrMetaPending = computed(() => {
+  if (!visible.value) return false;
+  if (props.store.state?.communityConfigLoading) return true;
+  if (!wechatQrSrc.value) return false;
+  if (activeWechatGroup.value?.expiresAt || cfg.value?.wechatQrExpiresAt) return false;
+  if (typeof props.store?.fetchRequest !== "function") return false;
+  const metaUrl = activeMetaUrl.value;
+  if (!metaUrl) return false;
+  const entry = wechatQrMetaByUrl[metaUrl];
+  return !entry || entry.status === "pending";
+});
+
+const activeWechatQrExpiresAt = computed(() => {
+  const group = activeWechatGroup.value;
+  if (group?.expiresAt) return group.expiresAt;
+  if (cfg.value?.wechatQrExpiresAt) return cfg.value.wechatQrExpiresAt;
+  const meta = activeWechatQrMeta.value;
+  if (!meta || typeof meta !== "object") return null;
+  const src = wechatQrSrc.value;
+  if (!src) return null;
+
+  const entry = activeWechatQrMetaEntry.value;
+  if (entry && typeof entry.expiresAt === "string") {
+    return entry.expiresAt;
+  }
+  if (typeof meta.expiresAt === "string") {
+    return meta.expiresAt;
+  }
+  return null;
+});
+
+const isWechatQrExpired = computed(() => {
+  const raw = activeWechatQrExpiresAt.value;
+  if (!raw) return false;
+  const ms = Date.parse(String(raw));
+  if (!Number.isFinite(ms)) return false;
+  return effectiveNowMs.value >= ms;
+});
+
+function selectWechatGroup(idx) {
+  syncModalClock();
+  selectedWechatGroup.value = idx;
+  wechatQrFallback.value = false;
+}
+
 const tgChannelHref = computed(() => safeUrl(cfg.value?.telegramChannelUrl));
 const tgGroupHref = computed(() => safeUrl(cfg.value?.telegramGroupUrl));
+const xAccountHref = computed(() => safeUrl(cfg.value?.xUrl));
 
 watch(
   () => [visible.value, cfg.value?.wechatQrUrl],
-  ([isOpen]) => {
+  ([isOpen], prev = [false, null]) => {
+    const wasOpen = Boolean(prev?.[0]);
     if (isOpen) {
+      if (!wasOpen) {
+        resetWechatQrMetaState();
+        startModalClock();
+      } else {
+        syncModalClock();
+      }
+      selectedWechatGroup.value = 0;
       wechatQrFallback.value = false;
+    } else if (wasOpen) {
+      stopModalClock();
+      resetWechatQrMetaState();
     }
-  }
+  },
+  { immediate: true }
 );
+
+watch(
+  () => [visible.value, Boolean(props.store.state?.communityConfigLoading), activeMetaUrl.value],
+  ([isOpen, configLoading, metaUrl], prev = [false, false, ""]) => {
+    const wasOpen = Boolean(prev?.[0]);
+    if (isOpen && !configLoading) {
+      syncModalClock();
+      if (metaUrl) {
+        void loadWechatQrMeta(metaUrl, { force: !wasOpen });
+      }
+    }
+  },
+  { immediate: true }
+);
+
+watch(wechatQrImgSrc, (nextSrc, prevSrc) => {
+  if (nextSrc !== prevSrc) {
+    wechatQrFallback.value = false;
+  }
+});
+
+onBeforeUnmount(() => {
+  stopModalClock();
+  resetWechatQrMetaState();
+});
 
 function handleBeforeClose(done) {
   props.store.setCommunityModalOpen(false);
@@ -101,14 +499,14 @@ function handleTrapTabKeydown(event) {
       :close-on-press-escape="false"
       :destroy-on-close="true"
       :before-close="handleBeforeClose"
-      title="加入 VPS雷达 补货通知与跨境运维社群"
+      title="加入 VPS雷达 补货通知与技术交流群"
       @open-auto-focus="handleOpenAutoFocus"
     >
       <template #header="{ titleId }">
         <div class="modal-flex-head">
           <div>
             <h2 :id="titleId" class="modal-main-title">
-              加入 VPS雷达 补货通知与跨境运维社群
+              加入 VPS雷达 补货通知与技术交流群
             </h2>
             <p class="modal-sub-desc">
               20 分钟高频探测传家宝补货与同周期降价 · 聚合海外服务器硬件跑分、ASN 核验与正规 Linux 运维交流
@@ -161,6 +559,16 @@ function handleTrapTabKeydown(event) {
             >
               💬 进入 Topics 分区讨论群（{{ cfg.telegramGroupHandle }}）↗
             </a>
+            <a
+              v-if="xAccountHref"
+              class="btn btn-sm btn-soft community-full-btn"
+              :href="xAccountHref"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-community-x-link
+            >
+              🐦 关注官方 X（{{ cfg.xHandle || "@vpsld_com" }}）每日现货战报 ↗
+            </a>
           </div>
 
           <div class="community-topic-block">
@@ -199,6 +607,24 @@ function handleTrapTabKeydown(event) {
               >
                 /home US
               </button>
+              <button
+                type="button"
+                class="community-cmd-chip mono"
+                data-action="copy-bot-cmd"
+                title="点击复制查最新补货异动指令"
+                @click="store.copyTextWithToast('/hot', '查异动指令')"
+              >
+                /hot
+              </button>
+              <button
+                type="button"
+                class="community-cmd-chip mono"
+                data-action="copy-bot-cmd"
+                title="点击复制查常驻优惠码指令"
+                @click="store.copyTextWithToast('/promo', '查优惠码指令')"
+              >
+                /promo
+              </button>
             </div>
           </div>
         </article>
@@ -206,28 +632,57 @@ function handleTrapTabKeydown(event) {
         <!-- Card 2: WeChat -->
         <article class="community-card" data-community-card="wechat">
           <div class="community-card-head">
-            <span class="pill pill-home">{{ cfg.wechatGroupCount || 10 }} 群自动分流</span>
+            <span class="pill pill-home">{{ cfg.wechatGroupCount || 9 }} 群扫码直进</span>
             <span class="mono community-handle">{{ cfg.wechatId }}</span>
           </div>
-          <h3 class="community-card-title">微信合规运维交流群（1～{{ cfg.wechatGroupCount || 10 }} 群）</h3>
+          <h3 class="community-card-title">微信技术交流群（{{ wechatGroupRangeLabel }}）</h3>
           <p class="community-card-desc">{{ cfg.wechatNote }}</p>
 
-          <div class="community-topic-pills" style="margin-bottom: 10px">
-            <span class="pill pill-vps">1～{{ cfg.wechatGroupCount || 10 }} 群已建好</span>
-            <span class="pill pill-vps">满 200 人自动切下一群</span>
-            <span class="pill pill-vps">每日合规早报推送</span>
+          <div
+            v-if="wechatGroupList.length > 1"
+            class="community-topic-pills"
+            style="margin-bottom: 10px"
+            role="group"
+            aria-label="选择微信交流群二维码"
+          >
+            <button
+              v-for="(item, idx) in wechatGroupList"
+              :key="item.key"
+              type="button"
+              class="community-cmd-chip mono"
+              :style="selectedWechatGroup === idx ? 'border-color: var(--accent, #10b981); font-weight: 700;' : ''"
+              :aria-pressed="selectedWechatGroup === idx ? 'true' : 'false'"
+              :data-wechat-group-tab="item.groupNumber ?? 'primary'"
+              @click="selectWechatGroup(idx)"
+            >
+              {{ item.label }}
+            </button>
           </div>
 
           <div class="community-qr-stage">
+            <div
+              v-if="isWechatQrMetaPending"
+              class="community-qr-placeholder"
+              data-wechat-qr-loading
+              role="status"
+              aria-live="polite"
+            >
+              <span>正在校验群二维码有效期…</span>
+            </div>
             <img
-              v-if="wechatQrSrc && !wechatQrFallback"
-              :src="wechatQrSrc"
-              alt="站长微信二维码"
+              v-else-if="wechatQrImgSrc && !wechatQrFallback && !isWechatQrExpired"
+              :src="wechatQrImgSrc"
+              :alt="activeWechatGroup?.groupNumber ? `VPS雷达交流${activeWechatGroup.groupNumber}群二维码` : 'VPS雷达交流主群二维码'"
               class="community-qr-img"
               data-wechat-qr
               @error="wechatQrFallback = true"
             />
-            <div v-else class="community-qr-placeholder" data-wechat-qr-fallback>
+            <div
+              v-else
+              class="community-qr-placeholder"
+              data-wechat-qr-fallback
+              :data-wechat-qr-expired="isWechatQrExpired ? 'true' : undefined"
+            >
               <svg width="46" height="46" viewBox="0 0 48 48" fill="none" aria-hidden="true">
                 <rect x="6" y="6" width="14" height="14" rx="2.5" stroke="currentColor" stroke-width="2.4" />
                 <rect x="11" y="11" width="4" height="4" fill="currentColor" />
@@ -237,7 +692,10 @@ function handleTrapTabKeydown(event) {
                 <rect x="11" y="33" width="4" height="4" fill="currentColor" />
                 <path d="M28 28h6v6h-6zM36 36h6v6h-6zM36 28h6v4h-6zM28 36h4v6h-4z" fill="currentColor" opacity="0.65" />
               </svg>
-              <span>站长微信二维码待上传，请先复制微信号添加</span>
+              <span v-if="isWechatQrExpired">
+                当前群二维码已过期，请先复制站长微信号 {{ cfg.wechatId }} 添加拉群
+              </span>
+              <span v-else>站长微信二维码待上传，请先复制微信号添加</span>
             </div>
           </div>
 

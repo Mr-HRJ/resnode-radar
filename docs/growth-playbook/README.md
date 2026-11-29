@@ -52,7 +52,7 @@ flowchart LR
 ### 第 4 步：pSEO 静态矩阵 + 实时 GEO（AI 搜索引擎截流）常态化刷新（Day 1 – 持续）
 本项目已在构建链路内置全套 pSEO + GEO 引擎（`scripts/build-seo-pages.mjs`）：
 1. **薄内容自动熔断（Thin-Content Guard）**：无核验套餐的受阻/待采集商家自动标记 `noindex, follow` 并移出 `sitemap.xml`，绝不向 Google 投喂空壳垃圾页，保护整站抓取预算（Crawl Budget）。
-2. **每次重构建自动 IndexNow 秒推**：通过 `npm run seo:indexnow` 将最新有货 URL 直推 Bing / Edge Copilot / Yandex，绕过传统爬虫漫长排队。
+2. **构建生成 IndexNow 验证文件 + 每日自动 / 手动推送**：构建脚本（`scripts/build-cloudflare.mjs` / `scripts/build-vps.mjs`）在配置 `INDEXNOW_KEY` 时会自动生成 `/${INDEXNOW_KEY}.txt` 验证文件与 `sitemap.xml`（构建阶段本身不发外部请求）；实际推送由守护进程 `scripts/monitor-daemon.mjs` 按日自动调度，也可在站点发布后手动执行 `npm run seo:indexnow`（`node scripts/indexnow-push.mjs`），将最新有货 URL 直推 Bing / Edge Copilot / Yandex，绕过传统爬虫漫长排队。
 3. **抢占 AI 答案首位（GEO）**：当用户在 ChatGPT Search、Perplexity、Claude、DeepSeek 或秘塔搜索询问 *“2026 年有哪些有现货的美国双ISP家宽 VPS？”* 或 *“搬瓦工和 DMIT 哪个有货、有什么优惠码？”* 时，开放放行的 `GPTBot` / `OAI-SearchBot` / `PerplexityBot` / `ClaudeBot` 可直接读取结构化 `/llms.txt`、`/llms-full.txt` 与页面 `ItemList` + `FAQPage` JSON-LD，将 `vpsld.com` 作为权威事实源引用！
 
 ### 第 5 步：小预算精准验证与商业变现放大（Day 45 – Day 100）

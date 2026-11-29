@@ -202,7 +202,15 @@ function parseNosla(source, result, { baseRecord }) {
       const amount = Number(priceMatch[1].replace(/,/g, ""));
       const currency = priceMatch[2].toUpperCase();
       if (!Number.isFinite(amount) || amount <= 0) continue;
-      const periodLabel = /年/i.test(optText) ? "年" : /半年/i.test(optText) ? "半年" : /季/i.test(optText) ? "季" : /月/i.test(optText) ? "月" : "";
+      const periodLabel = /半年|semi[-_ ]?annual/i.test(optText)
+        ? "半年"
+        : /(?<!半)年|(?<!semi[-_ ]?)(?<!bi)(?<!tri)annual/i.test(optText)
+          ? "年"
+          : /季|quarter/i.test(optText)
+            ? "季"
+            : /月|month/i.test(optText)
+              ? "月"
+              : "";
       records.push(baseRecord(source, result, {
         id: `${source.id}:plan:${pricingId}`,
         sourceUrl: pageUrl,
@@ -280,7 +288,7 @@ function parseBwh(source, result, { baseRecord }) {
             : /DUBAI/i.test(blob) ? "阿联酋"
               : /Multiple datacenter locations/i.test(text) ? "多地区（下单选择）" : null;
     const routes = [...new Set(blob.match(/CN2\s*GIA|CN2\s*GT|CN2|CMIN2|9929|4837/gi) || [])].join(" / ") || null;
-    const annual = quotes.find((q) => /Annually/i.test(q.period));
+    const annual = quotes.find((q) => /^Annually$/i.test(q.period));
     const altNote = quotes.length > 1 && annual && annual !== primary ? `；年付 ${annual.currency} ${annual.amount}` : "";
 
     records.push(baseRecord(source, result, {

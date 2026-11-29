@@ -10,6 +10,19 @@ const simulatedBlockMs = Number(workerData?.simulatedBlockMs ?? 0);
 
 let store = null;
 let reconnectTimer = null;
+let pruneTimer = null;
+
+function schedulePeriodicPrune() {
+  if (pruneTimer) return;
+  pruneTimer = setInterval(() => {
+    try {
+      store?.pruneExpiredIdentityData?.(Date.now());
+    } catch {
+      // Non-fatal periodic retention maintenance
+    }
+  }, 3_600_000);
+  pruneTimer.unref?.();
+}
 
 function blockSync(ms) {
   if (!(ms > 0)) return;
@@ -45,11 +58,13 @@ function scheduleReconnect() {
 }
 
 tryOpenStore();
+schedulePeriodicPrune();
 
 parentPort?.on("message", (msg) => {
   if (!msg || typeof msg !== "object") return;
   if (msg.op === "close") {
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pruneTimer) clearInterval(pruneTimer);
     try {
       store?.close();
     } catch {
@@ -101,7 +116,8 @@ parentPort?.on("message", (msg) => {
       const result = store.createSubmission({
         payload: msg.payload,
         ip: msg.ip,
-        nowMs
+        nowMs,
+        idempotencyKey: msg.idempotencyKey || ""
       });
       parentPort?.postMessage({ id: msg.id, ok: true, result });
       return;
@@ -116,13 +132,24 @@ parentPort?.on("message", (msg) => {
     parentPort?.postMessage({ id: msg.id, ok: true, result: publicData });
   } catch (err) {
     const code = err?.code || "SQLITE_ERROR";
-    if (code === "SQLITE_CORRUPT" || code === "SQLITE_CANTOPEN" || code === "SQLITE_NOTADB") {
+    const primaryErrCode = typeof err?.errcode === "number" ? err.errcode & 0xff : -1;
+    const errStr = `${String(err?.errstr || "")} ${String(err?.message || "")}`;
+    const isFatalStorageErr =
+      primaryErrCode === 11 || // SQLITE_CORRUPT
+      primaryErrCode === 14 || // SQLITE_CANTOPEN
+      primaryErrCode === 26 || // SQLITE_NOTADB
+      code === "SQLITE_CORRUPT" ||
+      code === "SQLITE_CANTOPEN" ||
+      code === "SQLITE_NOTADB" ||
+      /not a database|database disk image is malformed|unable to open database/i.test(errStr);
+    if (isFatalStorageErr) {
       try {
         store?.close();
       } catch {
         // ignore
       }
       store = null;
+      parentPort?.postMessage({ type: "stats_snapshot", data: null });
       scheduleReconnect();
     }
     parentPort?.postMessage({ id: msg.id, ok: false, code });

@@ -30,6 +30,10 @@ export class StatsWorkerClient {
   #spawnWorker() {
     if (this.closed || this.worker) return;
     const worker = new Worker(new URL("./stats-worker.js", import.meta.url), {
+      resourceLimits: {
+        maxOldGenerationSizeMb: 24,
+        maxYoungGenerationSizeMb: 4
+      },
       workerData: {
         dbPath: this.dbPath,
         burstWindowMs: this.burstWindowMs,
@@ -154,8 +158,8 @@ export class StatsWorkerClient {
     return this.#dispatch("clicks_summary", { nowMs });
   }
 
-  createSubmission({ payload, ip, nowMs = Date.now() } = {}) {
-    return this.#dispatch("submit", { payload, ip, nowMs });
+  createSubmission({ payload, ip, nowMs = Date.now(), idempotencyKey = "" } = {}) {
+    return this.#dispatch("submit", { payload, ip, nowMs, idempotencyKey });
   }
 
   async close() {
@@ -180,19 +184,27 @@ export class StatsWorkerClient {
 
   async #_gracefulClose(w) {
     await new Promise((resolve) => {
-      const killTimer = setTimeout(() => {
-        w.terminate().finally(resolve);
-      }, 1000);
-      killTimer.unref?.();
-      w.once("exit", () => {
+      let terminateTimer = null;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
         clearTimeout(killTimer);
+        if (terminateTimer) clearTimeout(terminateTimer);
         resolve();
-      });
+      };
+      w.ref?.();
+      const killTimer = setTimeout(() => {
+        w.terminate().finally(finish);
+      }, 1000);
+      w.once("exit", finish);
       try {
         w.postMessage({ id: 0, op: "close" });
-        setTimeout(() => w.terminate().catch(() => {}), 50).unref?.();
+        terminateTimer = setTimeout(() => {
+          w.terminate().catch(() => {});
+        }, 50);
       } catch {
-        w.terminate().finally(resolve);
+        w.terminate().finally(finish);
       }
     });
   }

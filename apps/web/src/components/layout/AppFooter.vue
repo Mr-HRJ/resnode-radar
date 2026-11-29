@@ -48,9 +48,9 @@ function handleOpenPartner() {
         </button>
         <a href="reviews/aaitr.html">AaITR 实测档案</a>
         <a href="reviews/lisahost.html">LisaHost 实测档案</a>
-        <a href="data/products.json" target="_blank" rel="noopener">原始 JSON 快照</a>
-        <a href="llms.txt" target="_blank" rel="noopener">llms.txt</a>
-        <a href="sitemap.xml" target="_blank" rel="noopener">Sitemap</a>
+        <a href="data/products.json" target="_blank" rel="noopener noreferrer">原始 JSON 快照</a>
+        <a href="llms.txt" target="_blank" rel="noopener noreferrer">llms.txt</a>
+        <a href="sitemap.xml" target="_blank" rel="noopener noreferrer">Sitemap</a>
         <a href="https://github.com/Mr-HRJ/resnode-radar" target="_blank" rel="noopener noreferrer">GitHub 源码 ↗</a>
       </div>
     </div>

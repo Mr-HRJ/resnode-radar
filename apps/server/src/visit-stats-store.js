@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { normalizeGoSource } from "@resnode-radar/contracts";
 
 export const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 export const BURST_WINDOW_MS = 500;
@@ -88,11 +89,24 @@ export class VisitStatsStore {
         promo_info TEXT NOT NULL DEFAULT '',
         message TEXT NOT NULL DEFAULT '',
         ip_hash TEXT NOT NULL,
+        idempotency_key TEXT,
         created_ms INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_submissions_ip_created
         ON submissions (ip_hash, created_ms);
+    `);
+
+    // Backfill idempotency_key column on existing pre-migration databases cleanly
+    try {
+      this.db.exec("ALTER TABLE submissions ADD COLUMN idempotency_key TEXT;");
+    } catch {
+      // Column already exists
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_idempotency
+        ON submissions (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
     `);
 
     this.stmtGetSalt = this.db.prepare("SELECT salt FROM daily_salts WHERE day = ?");
@@ -130,6 +144,24 @@ export class VisitStatsStore {
       ON CONFLICT(day, provider_id, product_id, src)
       DO UPDATE SET clicks = clicks + 1, updated_at = excluded.updated_at
     `);
+    this.stmtHasProductClickRow = this.db.prepare(
+      "SELECT 1 AS ok FROM outbound_clicks WHERE day = ? AND provider_id = ? AND product_id = ? LIMIT 1"
+    );
+    this.stmtCountProviderDayProducts = this.db.prepare(
+      "SELECT COUNT(DISTINCT product_id) AS cnt FROM outbound_clicks WHERE day = ? AND provider_id = ? AND product_id != ''"
+    );
+    this.stmtRollupOldClicks = this.db.prepare(`
+      INSERT INTO outbound_clicks (day, provider_id, product_id, src, clicks, updated_at)
+      SELECT day, provider_id, '', src, SUM(clicks), MAX(updated_at)
+      FROM outbound_clicks
+      WHERE day < ? AND product_id != ''
+      GROUP BY day, provider_id, src
+      ON CONFLICT(day, provider_id, product_id, src)
+      DO UPDATE SET clicks = clicks + excluded.clicks, updated_at = MAX(updated_at, excluded.updated_at)
+    `);
+    this.stmtDeleteOldDetailClicks = this.db.prepare(
+      "DELETE FROM outbound_clicks WHERE day < ? AND product_id != ''"
+    );
     this.stmtGetTodayClicks = this.db.prepare(
       "SELECT COALESCE(SUM(clicks), 0) AS todayClicks FROM outbound_clicks WHERE day = ?"
     );
@@ -150,6 +182,12 @@ export class VisitStatsStore {
     this.stmtCountRecentSubmissions = this.db.prepare(
       "SELECT COUNT(*) AS cnt FROM submissions WHERE ip_hash = ? AND created_ms > ?"
     );
+    this.stmtCountRecentSubmissionsDual = this.db.prepare(
+      "SELECT COUNT(*) AS cnt FROM submissions WHERE ip_hash IN (?, ?) AND created_ms > ?"
+    );
+    this.stmtGetSubmissionByKey = this.db.prepare(
+      "SELECT id, created_at FROM submissions WHERE idempotency_key = ?"
+    );
     this.stmtInsertSubmission = this.db.prepare(`
       INSERT INTO submissions (
         type,
@@ -161,10 +199,18 @@ export class VisitStatsStore {
         promo_info,
         message,
         ip_hash,
+        idempotency_key,
         created_ms,
         created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+
+    this.lastPrunedMs = 0;
+    try {
+      this.pruneExpiredIdentityData(Date.now());
+    } catch {
+      // Non-fatal on startup if DB is momentarily read-only/busy
+    }
   }
 
   close() {
@@ -187,19 +233,40 @@ export class VisitStatsStore {
     }
   }
 
+  pruneExpiredIdentityData(nowMs = Date.now()) {
+    const keepAfterDay = beijingDayKey(nowMs - RETENTION_DAYS * 86_400 * 1000);
+    this.transaction(() => {
+      this.stmtPruneVisitors.run(keepAfterDay);
+      this.stmtPruneSalts.run(keepAfterDay);
+      this.stmtRollupOldClicks.run(keepAfterDay);
+      this.stmtDeleteOldDetailClicks.run(keepAfterDay);
+    });
+    this.lastPrunedMs = nowMs;
+  }
+
   #ensureDailySalt(day, nowMs) {
     let saltRow = this.stmtGetSalt.get(day);
     if (!saltRow) {
       const keepAfterDay = beijingDayKey(nowMs - RETENTION_DAYS * 86_400 * 1000);
       this.stmtPruneVisitors.run(keepAfterDay);
       this.stmtPruneSalts.run(keepAfterDay);
+      this.stmtRollupOldClicks.run(keepAfterDay);
+      this.stmtDeleteOldDetailClicks.run(keepAfterDay);
       this.stmtInsertSalt.run(day, randomBytes(32).toString("hex"));
       saltRow = this.stmtGetSalt.get(day);
+      this.lastPrunedMs = nowMs;
     }
     return saltRow.salt;
   }
 
   getSnapshot(nowMs = Date.now()) {
+    if (nowMs - this.lastPrunedMs >= 3_600_000) {
+      try {
+        this.pruneExpiredIdentityData(nowMs);
+      } catch {
+        // Never block snapshot reads if pruning cannot acquire a write lock
+      }
+    }
     const day = beijingDayKey(nowMs);
     const today = this.stmtGetDay.get(day);
     const totals = this.stmtGetTotals.get();
@@ -270,20 +337,33 @@ export class VisitStatsStore {
       return { recorded: false, reason: "bot", day, providerId: cleanProviderId };
     }
 
-    const cleanProductId = String(productId ?? "").trim().slice(0, 120);
-    const cleanSrc =
-      String(src || "web")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "")
-        .slice(0, 24) || "web";
+    let cleanProductId = String(productId ?? "").trim().slice(0, 120);
+    const cleanSrc = normalizeGoSource(src);
     const isoNow = new Date(nowMs).toISOString();
 
-    this.stmtUpsertClick.run(day, cleanProviderId, cleanProductId, cleanSrc, isoNow);
+    this.transaction(() => {
+      if (cleanProductId) {
+        const exists = this.stmtHasProductClickRow.get(day, cleanProviderId, cleanProductId);
+        if (!exists) {
+          const countRow = this.stmtCountProviderDayProducts.get(day, cleanProviderId);
+          if (Number(countRow?.cnt ?? 0) >= 256) {
+            cleanProductId = "";
+          }
+        }
+      }
+      this.stmtUpsertClick.run(day, cleanProviderId, cleanProductId, cleanSrc, isoNow);
+    });
     return { recorded: true, day, providerId: cleanProviderId };
   }
 
   getClickSummary(nowMs = Date.now()) {
+    if (nowMs - this.lastPrunedMs >= 3_600_000) {
+      try {
+        this.pruneExpiredIdentityData(nowMs);
+      } catch {
+        // Never block click summary reads if pruning cannot acquire a write lock
+      }
+    }
     const day = beijingDayKey(nowMs);
     const todayRow = this.stmtGetTodayClicks.get(day);
     const totalRow = this.stmtGetTotalClicks.get();
@@ -301,17 +381,38 @@ export class VisitStatsStore {
     };
   }
 
-  createSubmission({ payload, ip, nowMs = Date.now() } = {}) {
+  createSubmission({ payload, ip, nowMs = Date.now(), idempotencyKey = "" } = {}) {
     const day = beijingDayKey(nowMs);
+    const prevDay = beijingDayKey(nowMs - 86_400 * 1000);
     const isoNow = new Date(nowMs).toISOString();
     const cleanIp = normalizeClientIp(ip);
     const cutoffMs = nowMs - SUBMISSION_WINDOW_MS;
+    const cleanKey = String(idempotencyKey || payload?.idempotencyKey || "").trim().slice(0, 128);
 
     return this.transaction(() => {
+      if (cleanKey) {
+        const existing = this.stmtGetSubmissionByKey.get(cleanKey);
+        if (existing) {
+          return {
+            id: Number(existing.id),
+            createdAt: String(existing.created_at),
+            deduplicated: true
+          };
+        }
+      }
+
       const salt = this.#ensureDailySalt(day, nowMs);
       const ipHash = createHmac("sha256", salt).update(`submission|${cleanIp}`).digest("hex");
 
-      const recent = this.stmtCountRecentSubmissions.get(ipHash, cutoffMs);
+      const prevSaltRow = prevDay !== day ? this.stmtGetSalt.get(prevDay) : null;
+      const recent = prevSaltRow
+        ? this.stmtCountRecentSubmissionsDual.get(
+            ipHash,
+            createHmac("sha256", prevSaltRow.salt).update(`submission|${cleanIp}`).digest("hex"),
+            cutoffMs
+          )
+        : this.stmtCountRecentSubmissions.get(ipHash, cutoffMs);
+
       if (Number(recent?.cnt ?? 0) >= SUBMISSION_MAX_PER_WINDOW) {
         throw Object.assign(new Error("Submission rate limit exceeded"), {
           code: "RATE_LIMITED"
@@ -328,13 +429,15 @@ export class VisitStatsStore {
         String(payload?.promoInfo ?? ""),
         String(payload?.message ?? ""),
         ipHash,
+        cleanKey || null,
         nowMs,
         isoNow
       );
 
       return {
         id: Number(info.lastInsertRowid),
-        createdAt: isoNow
+        createdAt: isoNow,
+        deduplicated: false
       };
     });
   }

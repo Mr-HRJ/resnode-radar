@@ -5,7 +5,6 @@ import { Refresh, RefreshLeft, Search, Share } from "@element-plus/icons-vue";
 import {
   DEFAULT_FILTERS,
   MACRO_REGIONS,
-  buildGoUrl,
   describeLocation,
   describeRouteProfile,
   formatClockTime,
@@ -24,6 +23,7 @@ import AnnouncementsCard from "./AnnouncementsCard.vue";
 import RadarSelect from "../ui/RadarSelect.vue";
 import {
   renderSpecsParts,
+  resolveGoHref,
   routeChipClass,
   shortProviderLabel
 } from "../../utils/plan-presenters.js";
@@ -280,7 +280,7 @@ function getRowMeta(ev, livePlan) {
   const providerKey = livePlan?._providerId || ev.providerId || ev.provider;
   const affMeta = getAffiliateMeta(providerKey);
   const orderHref = rawOrder
-    ? buildGoUrl(providerKey, {
+    ? resolveGoHref(providerKey, {
         targetUrl: rawOrder,
         productId: ev.productId || livePlan?.id || "",
         src: "radar"

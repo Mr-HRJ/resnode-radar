@@ -1,6 +1,53 @@
 import { parse } from "node-html-parser";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+function parseStrictInt(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && Number.isSafeInteger(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+function parseStrictFiniteNumber(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+function parseStrictScalarId(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
+    return trimmed;
+  }
+  return null;
+}
+function parseStrictPositiveId(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? trimmed : null;
+  }
+  return null;
+}
 const regionNames = { "cn-hkg": "香港", "jp-tyo": "日本", "us-lax": "美国", "sg-sin": "新加坡", "sg-sgp": "新加坡" };
 function stockStatus(available, count) {
   if (available === false || count === 0) return "unavailable";
@@ -14,7 +61,10 @@ export function parseCatalogApi(source, result, { baseRecord }) {
   const records = [];
   for (const item of list) {
     if (source.catalogFormat === "100tb" && (item.service_type !== "compute" || item.is_active !== true || item.is_hidden === true)) continue;
-    if (!item.id || !item.name) throw new Error("Public product API schema changed: product identity missing");
+    const itemId = parseStrictScalarId(item?.id);
+    if (!itemId || typeof item?.name !== "string" || !clean(item.name)) {
+      throw new Error("Public product API schema changed: product identity missing");
+    }
     const count = Number.isInteger(item.stock) && item.stock >= 0 ? item.stock : null;
     const status = stockStatus(item.available, count);
     const specs = item.specs ?? {};
@@ -28,14 +78,16 @@ export function parseCatalogApi(source, result, { baseRecord }) {
     const plans = source.catalogFormat === "miraigrid" ? item.plans : [{ id: "default", price: { amount: item.price, currency_code: item.currency }, name: item.billing_cycle }];
     if (!Array.isArray(plans)) throw new Error("Public product API plan prices missing");
     for (const plan of plans) {
-      const amount = Number(plan.price?.amount);
+      const planId = parseStrictScalarId(plan?.id);
+      if (!planId) throw new Error("Public product API schema changed: plan identity missing");
+      const amount = parseStrictFiniteNumber(plan.price?.amount);
       const currency = plan.price?.currency_code;
-      if (!Number.isFinite(amount) || amount <= 0 || !/^[A-Z]{3}$/.test(currency)) throw new Error("Public product API price schema changed");
+      if (amount === null || amount <= 0 || !/^[A-Z]{3}$/.test(currency)) throw new Error("Public product API price schema changed");
       const configurable = specs.product_type === "diy";
       const base = source.website || source.url;
-      const name = item.name_zh_cn || item.name;
+      const name = (typeof item.name_zh_cn === "string" && clean(item.name_zh_cn)) || clean(item.name);
       records.push(baseRecord(source, result, {
-        id: `${source.id}:plan:${item.id}:${plan.id}`, name,
+        id: `${source.id}:plan:${itemId}:${planId}`, name,
         category: /住宅|家宽|residential/i.test(`${name} ${item.category?.name}`) ? "home" : "vps",
         region: source.catalogFormat === "miraigrid" ? "日本" : item.regions?.map((r) => regionNames[r] || r).join(" / ") || null,
         route: source.catalogFormat === "miraigrid" ? "SoftBank 住宅网络" : null,
@@ -45,7 +97,7 @@ export function parseCatalogApi(source, result, { baseRecord }) {
         stockCount: count, orderUrl: base,
         note: configurable ? "可配置套餐，所列为基础价；默认资源及附加项以官网结算为准。" : "官方公开产品接口；计费周期分别列出。",
         evidence: `Official public product API; stock=${count ?? "not stated"}; available=${item.available ?? "not stated"}`,
-        raw: { productId: item.id, planId: plan.id, billingPeriod: plan.billing_period, billingUnit: plan.billing_unit, configurable }
+        raw: { productId: itemId, planId, billingPeriod: plan.billing_period, billingUnit: plan.billing_unit, configurable }
       }));
     }
   }
@@ -58,12 +110,13 @@ export function parseNodeMach(source, result, { baseRecord }) {
   if (!script) throw new Error("NodeMach public product payload missing");
   const list = JSON.parse(script.text).props?.data?.data;
   if (!Array.isArray(list)) throw new Error("NodeMach public product list missing");
-  return list.filter((p) => ["instance", "premium"].includes(p.type)).map((p) => {
-    if (!p.name || typeof p.in_stock !== "boolean" || typeof p.payable !== "boolean" || !Number.isFinite(p.display)) throw new Error("NodeMach product schema changed");
+  return list.filter((p) => ["instance", "premium"].includes(p?.type)).map((p) => {
+    const productId = parseStrictScalarId(p?.id);
+    if (!productId || typeof p.name !== "string" || !clean(p.name) || typeof p.in_stock !== "boolean" || typeof p.payable !== "boolean" || !Number.isFinite(p.display)) throw new Error("NodeMach product schema changed");
     const spec = Object.fromEntries((p.description ?? []).map((s) => [s.key, s.value]));
     const status = p.in_stock && p.payable ? "available" : "unavailable";
     return baseRecord(source, result, {
-      id: `${source.id}:plan:${p.id}`, name: p.name, category: p.type === "premium" ? "vps" : "unclassified",
+      id: `${source.id}:plan:${productId}`, name: clean(p.name), category: p.type === "premium" ? "vps" : "unclassified",
       region: "美国", route: p.type === "premium" ? "CN2 GIA" : null,
       hardware: [spec.CPU, spec["内存"], spec["硬盘"]].filter(Boolean).join(" / "),
       bandwidth: [spec["带宽"], spec["流量"], spec.IP].filter(Boolean).join(" / "),
@@ -122,21 +175,26 @@ export function parseJdidcApi(source, result, { baseRecord }) {
       if (/物理机|面板服|CDN|实名认证|云电脑/i.test(groupName)) continue;
       for (const item of Array.isArray(group?.products) ? group.products : []) {
         if (!["dcimcloud", "cloud"].includes(item?.type)) continue;
-        if (!item?.id || !clean(item?.name)) continue;
-        const amount = Number(item.product_price);
-        if (!Number.isFinite(amount) || amount <= 0) continue;
+        const productId = parseStrictPositiveId(item?.id);
+        if (productId === null) {
+          throw new Error("JDIDC public product API schema changed: invalid product id");
+        }
+        if (typeof item?.name !== "string" || !clean(item.name)) continue;
+        const amount = parseStrictFiniteNumber(item.product_price);
+        if (amount === null || amount <= 0) continue;
         const cycleKey = String(item.billingcycle || "").toLowerCase();
         const cycleLabel = clean(item.billingcycle_zh) || jdidcCycleLabels[cycleKey] || "";
-        const controlled = Number(item.stock_control) === 1;
-        const qty = ["number", "string"].includes(typeof item.qty) && String(item.qty).trim() ? Number(item.qty) : NaN;
-        let status = "available";
+        const stockControl = parseStrictInt(item.stock_control);
+        const controlled = stockControl === 1;
+        const qty = parseStrictInt(item.qty);
+        let status = stockControl === 0 ? "available" : "unknown";
         let stockCount = null;
         if (controlled) {
           status = "unknown";
-          if (Number.isSafeInteger(qty) && qty <= 0) {
+          if (qty !== null && qty <= 0) {
             status = "unavailable";
             stockCount = 0;
-          } else if (Number.isSafeInteger(qty)) {
+          } else if (qty !== null) {
             status = "available";
             stockCount = qty;
           }
@@ -160,9 +218,9 @@ export function parseJdidcApi(source, result, { baseRecord }) {
         const routes = [...new Set(blob.match(/CN2\s*GIA|CN2\s*GT|CN2|CMIN2|9929|4837|BGP|IIJ|HiNet/gi) || [])].join(" / ");
         const route = features["路线"] || features["线路"] || routes || null;
         const isHome = /双\s*ISP|家宽|住宅/i.test(blob);
-        const orderUrl = `${baseOrigin}/user/product-config.php?id=${encodeURIComponent(item.id)}`;
+        const orderUrl = `${baseOrigin}/user/product-config.php?id=${encodeURIComponent(productId)}`;
         records.push(baseRecord(source, result, {
-          id: `${source.id}:plan:${item.id}`,
+          id: `${source.id}:plan:${productId}`,
           sourceUrl: source.url,
           name: clean(item.name),
           category: isHome ? "home" : "vps",
@@ -178,9 +236,9 @@ export function parseJdidcApi(source, result, { baseRecord }) {
           stockCount,
           orderUrl,
           note: `${fgName}${groupName && groupName !== fgName ? ` · ${groupName}` : ""}`,
-          evidence: `Official JDIDC public API; id=${item.id}; stock_control=${controlled ? 1 : 0}; qty=${Number.isFinite(qty) ? qty : "unstated"}`,
+          evidence: `Official JDIDC public API; id=${productId}; stock_control=${stockControl ?? "invalid"}; qty=${qty !== null ? qty : "unstated"}`,
           raw: {
-            productId: item.id,
+            productId: Number(productId),
             groupId: item.gid ?? group?.id ?? null,
             groupName,
             firstGroupName: fgName,

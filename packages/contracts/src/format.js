@@ -353,8 +353,11 @@ export function describePricing(product, exchangeRates, now = Date.now()) {
 
 export function formatEventDelta(event) {
   if (event?.type !== "price") return null;
-  const prev = Number(event.previousPriceValue);
-  const curr = Number(event.priceValue);
+  if (typeof event.previousPriceValue !== "number" || typeof event.priceValue !== "number") {
+    return null;
+  }
+  const prev = event.previousPriceValue;
+  const curr = event.priceValue;
   if (!Number.isFinite(prev) || !Number.isFinite(curr) || prev <= 0) return null;
   const diff = curr - prev;
   const pct = (diff / prev) * 100;
@@ -775,8 +778,11 @@ const countryPatterns = [
   ["TH", /泰国|泰國|\b(?:th|thailand)\b/i]
 ];
 
-const euCodes = new Set(["NL", "FR", "RO", "EE"]);
-const apacCodes = new Set(["AU", "MY", "VN", "IN", "TH", "MO", "CN"]);
+const euCodes = new Set([
+  "NL", "FR", "RO", "EE", "CH", "SE", "IT", "ES", "PL", "FI", "AT", "IS", "BG",
+  "IE", "CZ", "BE", "PT", "NO", "DK", "LU", "GR", "HU", "SK", "LT", "LV", "UA", "MD"
+]);
+const apacCodes = new Set(["AU", "MY", "VN", "IN", "TH", "MO", "CN", "NZ", "ID", "PH"]);
 
 function cleanRegionInput(region) {
   return plain(region)
@@ -854,6 +860,8 @@ const extraIsoPatterns = [
   ["PH", /菲律宾|马尼拉|\b(?:philippines|manila)\b/i]
 ];
 
+const allCountryPatterns = [...countryPatterns, ...extraIsoPatterns];
+
 export function describeLocation(product) {
   const regions = productRegions(product);
   if (regions.length === 0) {
@@ -915,12 +923,16 @@ export function macroRegionsFor(product) {
       continue;
     }
     const cleaned = cleanRegionInput(item);
-    const matchedCodes = countryPatterns.filter(([, pattern]) => pattern.test(cleaned)).map(([code]) => code);
+    const matchedCodes = [...new Set(allCountryPatterns.filter(([, pattern]) => pattern.test(cleaned)).map(([code]) => code))];
     if (declared.length && matchedCodes.length > 1) macros.add("MULTI");
     for (const code of matchedCodes) {
       if (["US", "HK", "JP", "TW", "SG", "GB", "DE", "KR"].includes(code)) macros.add(code);
       else if (euCodes.has(code)) macros.add("EU");
       else if (apacCodes.has(code)) macros.add("APAC");
+    }
+    if (matchedCodes.length === 0) {
+      if (/(?:^|[^a-z])eu(?:[^a-z]|$)|\beurope\b|欧洲|歐洲/i.test(cleaned)) macros.add("EU");
+      else if (/\bapac\b|亚太|亞太/i.test(cleaned)) macros.add("APAC");
     }
     if (!declared.length && macros.size) break;
   }

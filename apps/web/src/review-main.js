@@ -5,6 +5,7 @@ import zhCn from "element-plus/es/locale/lang/zh-cn";
 import { applyTheme, fxExpiresAtMs, loadTheme } from "@resnode-radar/contracts";
 import ReviewLiveBox from "./components/reviews/ReviewLiveBox.vue";
 import { REFRESH_INTERVAL_MS, loadRadarSnapshot } from "./services/snapshot-client.js";
+import { safeGetStorage } from "./utils/safe-storage.js";
 
 export async function mountReviewDossier(endpointOrOptions = null) {
   const options =
@@ -16,7 +17,8 @@ export async function mountReviewDossier(endpointOrOptions = null) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
 
-  let theme = applyTheme(loadTheme(win?.localStorage), win?.localStorage, doc);
+  const localStore = safeGetStorage("localStorage", win);
+  let theme = applyTheme(loadTheme(localStore), localStore, doc);
   const themeBtn = doc?.querySelector?.("[data-action='toggle-theme']");
   const updateThemeBtn = () => {
     if (themeBtn) themeBtn.textContent = theme === "dark" ? "☀ 亮色" : "☾ 暗色";
@@ -26,7 +28,7 @@ export async function mountReviewDossier(endpointOrOptions = null) {
   const onClick = (event) => {
     const btn = event.target?.closest?.("[data-action='toggle-theme']");
     if (!btn) return;
-    theme = applyTheme(theme === "dark" ? "light" : "dark", win?.localStorage, doc);
+    theme = applyTheme(theme === "dark" ? "light" : "dark", safeGetStorage("localStorage", win), doc);
     updateThemeBtn();
   };
   doc?.addEventListener?.("click", onClick);

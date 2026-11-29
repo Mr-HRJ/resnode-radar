@@ -4,12 +4,12 @@ import { ElButton, ElDialog, ElIcon, ElSwitch, ElTag } from "element-plus";
 import { Close, Link } from "@element-plus/icons-vue";
 import {
   MAX_COMPARE,
-  buildGoUrl,
   getAffiliateMeta,
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
+import { resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -45,7 +45,14 @@ const rowDiffMap = computed(() => {
   return {
     planTags: isDiff(list.map((p) => (p._planTags || []).map((t) => t.key).join(",") || "none")),
     provider: isDiff(list.map((p) => `${p._providerName} · ${p._regions.join(" / ") || "未标明"}`)),
-    ipTier: isDiff(list.map((p) => `${p._classify.ipTier.value}|${p._classify.delivery}`)),
+    ipTier: isDiff(
+      list.map(
+        (p) =>
+          `${p._classify.ipTier?.value || ""}|${p._classify.ipTier?.label || ""}|${
+            p._classify.isResidential ? "res" : "dc"
+          }|${p._classify.isNat ? "nat" : "nonat"}|${p._classify.delivery || ""}`
+      )
+    ),
     route: isDiff(list.map((p) => plain(p.route) || p._classify.routes.join(",") || "未标明")),
     hw: isDiff(list.map((p) => `${p._specs.cpu}|${p._specs.memory}|${p._specs.disk}`)),
     bw: isDiff(list.map((p) => `${p._specs.bandwidth}|${p._specs.traffic}`)),
@@ -84,7 +91,7 @@ function handleInspectFromCompare(productId) {
 function getCompareOrderHref(p) {
   const raw = safeUrl(p?.orderUrl);
   if (!raw) return "";
-  return buildGoUrl(p._providerId || p.providerId || p, {
+  return resolveGoHref(p._providerId || p.providerId || p, {
     targetUrl: raw,
     productId: p.id || "",
     src: "compare"

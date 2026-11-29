@@ -270,10 +270,17 @@ export function validateV2PublishedData({
 } = {}) {
   const errors = [];
   const latestPath = join(dataDir, "v2/latest.json");
-  if (!existsSync(latestPath)) return errors;
+  let latestText;
+  try {
+    latestText = readFileSync(latestPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return errors;
+    errors.push(`v2 validation failed: ${err instanceof Error ? err.message : String(err)}`);
+    return errors;
+  }
 
   try {
-    const latestRaw = JSON.parse(readFileSync(latestPath, "utf8"));
+    const latestRaw = JSON.parse(latestText);
     const latest = LatestPointerSchema.parse(latestRaw);
     if (latest.mode === "v1-fallback") {
       return errors;
@@ -306,6 +313,13 @@ export function validateV2PublishedData({
       }
     }
 
+    if (latest.snapshotPath !== `data/snapshots/${latest.snapshotId}/snapshot.json`) {
+      errors.push(`v2 latest.snapshotPath (${latest.snapshotPath}) does not match snapshotId (${latest.snapshotId})`);
+    }
+    if (latest.auditDirPath !== `data/snapshots/${latest.snapshotId}/audit`) {
+      errors.push(`v2 latest.auditDirPath (${latest.auditDirPath}) does not match snapshotId (${latest.snapshotId})`);
+    }
+
     const snapDir = join(dataDir, "snapshots", latest.snapshotId);
     const snapJsonPath = join(snapDir, "snapshot.json");
     const snapGzPath = `${snapJsonPath}.gz`;
@@ -323,6 +337,9 @@ export function validateV2PublishedData({
     const compact = CompactSnapshotSchema.parse(JSON.parse(snapBytes.toString("utf8")));
     if (compact.snapshotId !== latest.snapshotId) {
       errors.push("snapshot.json snapshotId mismatch with latest.json");
+    }
+    if (compact.v1Sha256 !== expectedSha) {
+      errors.push(`snapshot.json v1Sha256 (${compact.v1Sha256}) !== products.json sha256 (${expectedSha})`);
     }
 
     for (const sourceId of Object.keys(compact.sources)) {

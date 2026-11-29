@@ -176,3 +176,24 @@ test("missing cards and unpriced cards retain visible parser errors", () => {
     assert.equal(summary.error, 1);
   }
 });
+
+test("Lagom card with stock text but no order link emits status unknown with honest evidence and populates providerId", () => {
+  const { products, summary } = runMonitor(
+    [
+      card({ name: "No Link Stock VPS", stock: "3 可用", href: null }),
+      card({ name: "Linked Stock VPS", stock: "2 可用", href: "/store/krisp/linked-1" })
+    ].join(""),
+    { providerId: "yinnet" }
+  );
+  assert.equal(products.length, 2);
+  assert.equal(summary.unknown, 1);
+  assert.equal(summary.available, 1);
+  const unlinked = products.find((p) => p.name === "No Link Stock VPS");
+  assert.equal(unlinked.status, "unknown");
+  assert.equal(unlinked.orderUrl, null);
+  assert.equal(unlinked.providerId, "yinnet");
+  assert.match(unlinked.evidence, /no order link/i);
+  const linked = products.find((p) => p.name === "Linked Stock VPS");
+  assert.equal(linked.status, "available");
+  assert.equal(linked.providerId, "yinnet");
+});

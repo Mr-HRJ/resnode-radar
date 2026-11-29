@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ElButton } from "element-plus";
 import { useWindowVirtualizer } from "@tanstack/vue-virtual";
 import {
-  buildGoUrl,
   formatEventDelta,
   getAffiliateMeta,
   plain,
@@ -13,6 +12,7 @@ import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import PlanCard from "./PlanCard.vue";
 import {
   renderSpecsParts,
+  resolveGoHref,
   roleSolidBadgeClass,
   routeChipClass,
   shortProviderLabel
@@ -288,7 +288,7 @@ function getAffMeta(plan) {
 function getOrderHref(plan) {
   const raw = safeUrl(plan?.orderUrl);
   if (!raw) return "";
-  return buildGoUrl(plan._providerId || plan.providerId || plan, {
+  return resolveGoHref(plan._providerId || plan.providerId || plan, {
     targetUrl: raw,
     productId: plan.id || "",
     src: "table"
@@ -434,9 +434,18 @@ function cardsForVirtualRow(rowIndex) {
                       优惠码 {{ getAffMeta(items[vRow.index]).promoCode }}
                     </button>
                   </div>
-                  <div class="plan-title" :title="plain(items[vRow.index].name)">
+                  <button
+                    type="button"
+                    class="plan-title plan-title-btn"
+                    data-stop-row
+                    data-action="inspect-plan-title"
+                    :data-product-id="items[vRow.index].id"
+                    :title="plain(items[vRow.index].name)"
+                    :aria-label="`查看套餐证据详情：${plain(items[vRow.index].name)}`"
+                    @click.stop="store.openInspector(items[vRow.index].id)"
+                  >
                     {{ plain(items[vRow.index].name) }}
-                  </div>
+                  </button>
                 </div>
               </div>
             </td>

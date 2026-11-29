@@ -8,6 +8,7 @@ import {
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
+import { resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   providerId: {
@@ -54,11 +55,22 @@ const unavailableCount = computed(
 const diagCount = computed(() => matched.value.filter((p) => p.diagnostic).length);
 
 const sampleRows = computed(() =>
-  matched.value.slice(0, 6).map((p) => ({
-    plan: p,
-    pricing: describePricing(p, props.payload?.exchangeRates, props.nowMs),
-    href: safeUrl(p.orderUrl)
-  }))
+  matched.value.slice(0, 6).map((p) => {
+    const rawOrder = safeUrl(p.orderUrl);
+    const goHref = rawOrder
+      ? resolveGoHref(p.providerId || props.providerId || p, {
+          targetUrl: rawOrder,
+          productId: p.id || "",
+          src: "review"
+        })
+      : "";
+    return {
+      plan: p,
+      pricing: describePricing(p, props.payload?.exchangeRates, props.nowMs),
+      href: goHref || rawOrder,
+      isGoHref: Boolean(goHref)
+    };
+  })
 );
 </script>
 
@@ -109,7 +121,7 @@ const sampleRows = computed(() =>
 
     <div class="dossier-live-list">
       <div
-        v-for="({ plan, pricing, href }, idx) in sampleRows"
+        v-for="({ plan, pricing, href, isGoHref }, idx) in sampleRows"
         :key="plan.id"
         class="dossier-live-row"
         :style="{ '--stagger-i': idx }"
@@ -156,20 +168,24 @@ const sampleRows = computed(() =>
         </div>
 
         <div
-          v-if="href"
+          v-if="plan.id || href"
           style="display: flex; justify-content: space-between; align-items: center; margin-top: 2px"
         >
           <a
+            v-if="plan.id"
             :href="`../index.html?inspect=${encodeURIComponent(plan.id)}`"
             style="font-size: 11px"
+            data-review-inspect-link
           >
             在终端解剖证据 →
           </a>
           <a
+            v-if="href"
             :href="href"
             target="_blank"
-            rel="nofollow noopener noreferrer"
+            :rel="isGoHref ? 'sponsored nofollow noopener noreferrer' : 'nofollow noopener noreferrer'"
             style="font-size: 11px"
+            data-review-order-link
           >
             官网 ↗
           </a>

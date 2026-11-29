@@ -1,5 +1,30 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  lutimesSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AFFILIATE_PROFILES,
@@ -13,14 +38,17 @@ import {
   fxFreshness,
   getAffiliateMeta,
   isCurrentCatalogPlan,
+  matchesFilters,
   matchesRoute,
   normalizeProduct,
+  parseUrlState,
   plain,
   providerHealth,
   providers
 } from "@resnode-radar/contracts";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
+const DEFAULT_RUNTIME_OVERRIDES_REL = "data/community/affiliate-overrides.json";
 
 export const AI_BOT_USER_AGENTS = Object.freeze([
   "GPTBot",
@@ -32,46 +60,205 @@ export const AI_BOT_USER_AGENTS = Object.freeze([
   "Applebot-Extended"
 ]);
 
-const hasMacro = (p, code) =>
-  Array.isArray(p?._macroRegions) && p._macroRegions.includes(code)
-    ? true
-    : p?._location?.code === code;
+const TRUTHY_BOOL_VALUE_RE = /^(?:true|1|yes|on|y|是|有|支持)$/i;
+const FALSY_BOOL_VALUE_RE =
+  /^(?:false|0|0x|no|none|off|n|n\/a|-|否|无|無|不含|不包含|不提供|不支持|不可用|没有|沒有|not\s+included|unavailable|excluded|disabled|absent)$/i;
+const POSITIVE_IPV4_STRUCTURED_RE =
+  /^(?:[1-9]\d*(?:\s*(?:x|个|個|ip|ipv4|v4|\/|\+|$|\b))|(?:included|available|enabled|static|dedicated|native|public|shared|dual[\s_-]*stack)\b|(?:独立|独享|公网|静态|原生|双栈|雙棧)|\/\d{1,2}$|\d{1,3}(?:\.\d{1,3}){3}$)/i;
+const EXPLICIT_IPV6_ONLY_RE =
+  /\b(?:ipv6[\s_-]*only|only[\s_-]*ipv6|v6[\s_-]*only|v6only|single[\s_-]*stack[\s_-]*ipv6)\b|(?:仅|纯|純|只含|只有|单|單)\s*(?:支持\s*)?ipv6|ipv6\s*(?:单栈|單棧|专用|專用|纯|純)|(?:无|無|不含|不包含|没有|沒有|不带|不帶|不提供)\s*(?:独立\s*|独享\s*|公网\s*|静态\s*)?ipv4|\b(?:no|without|zero|excl\.?|excluding|exclude)[\s_-]*(?:dedicated[\s_-]*|public[\s_-]*|static[\s_-]*)?ipv4\b|\bipv4\s*(?:is\s*)?(?:not\s+(?:included|provided|supported|available)|unavailable|excluded|disabled|absent)\b|\bipv4\s*[:：=\-–—]\s*(?:0(?![.\d])|no|none|false|off|n\/a|not\s+included|unavailable|excluded)\b|\bipv4\s*[:：=\-–—]\s*-(?=\s|$|[,;/)|])|\bipv4\s+(?:none|n\/a)\b|\bipv4\s*(?:[:：=\-–—]\s*)?(?:(?:无|無)(?!限|忧|憂|损|損|需|惧|懼|缝|縫|障|阻)|否|不含|不包含|不提供|不支持|不可用|没有|沒有)|\bipv4\s*\(\s*(?:(?:0(?![.\d])|no|none|false|n\/a|not\s+included|unavailable)\b|(?:无|無|不含|不包含|不支持|不提供))\s*\)|(?:^|[^\d.])0\s*(?:x\s*)?(?:个|個)?\s*(?:独立\s*|独享\s*|公网\s*)?ipv4\b/i;
+const POSITIVE_IPV4_RE =
+  /\bipv4\b|\bv4\b|双栈|雙棧|dual[\s_-]*stack|\b\d{1,3}(?:\.\d{1,3}){3}\b/i;
+const INCIDENTAL_IPV6_RE =
+  /(?:含|带|帶|赠|贈|送|附带|附帶|支持|免费|免費|加送|配|with|includes?|including|plus|\+)\s*(?:\/?\d+\s*)?(?:独立\s*|原生\s*)?ipv6/gi;
 
-const planTextBlob = (p) =>
-  [
-    plain(p?.name),
-    plain(p?.route),
-    plain(p?.hardware),
-    plain(p?.bandwidth),
-    plain(p?.note),
-    ...(p?._regions || []).map(plain)
+function parseExplicitBoolScalar(value) {
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0 || value === null || value === undefined) return false;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || FALSY_BOOL_VALUE_RE.test(trimmed)) return false;
+    if (TRUTHY_BOOL_VALUE_RE.test(trimmed)) return true;
+  }
+  return null;
+}
+
+function parseStructuredIpv4Value(value, { isCountField = false } = {}) {
+  if (value === null || value === undefined) return null;
+  if (value === false || value === 0) return false;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    return value > 0;
+  }
+  if (value === true) return !isCountField;
+  if (typeof value === "string") {
+    const trimmed = value.trim().normalize("NFKC");
+    if (!trimmed) return null;
+    if (FALSY_BOOL_VALUE_RE.test(trimmed)) return false;
+    if (isCountField) {
+      if (/^0+(?:\.0+)?$/.test(trimmed)) return false;
+      if (/^[1-9]\d*(?:\.\d+)?$/.test(trimmed)) return true;
+      return null;
+    }
+    if (TRUTHY_BOOL_VALUE_RE.test(trimmed) || POSITIVE_IPV4_STRUCTURED_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return null;
+}
+
+export function isIpv6OnlyPlan(product) {
+  if (!product || typeof product !== "object") return false;
+
+  let explicitIpv6OnlyTrue = false;
+  let explicitIpv4False = false;
+  let explicitIpv4True = false;
+
+  for (const holder of [product, product.raw]) {
+    if (!holder || typeof holder !== "object") continue;
+    for (const flagKey of ["ipv6Only", "ipv6_only", "v6Only", "v6_only", "noIpv4", "no_ipv4"]) {
+      if (Object.prototype.hasOwnProperty.call(holder, flagKey)) {
+        if (parseExplicitBoolScalar(holder[flagKey]) === true) {
+          explicitIpv6OnlyTrue = true;
+        }
+      }
+    }
+    for (const v4Key of ["ipv4", "IPv4", "hasIpv4", "has_ipv4", "dedicatedIpv4", "dedicated_ipv4"]) {
+      if (Object.prototype.hasOwnProperty.call(holder, v4Key)) {
+        const parsed = parseStructuredIpv4Value(holder[v4Key]);
+        if (parsed === false) explicitIpv4False = true;
+        else if (parsed === true) explicitIpv4True = true;
+      }
+    }
+    for (const countKey of ["ipv4Count", "ipv4_count"]) {
+      if (Object.prototype.hasOwnProperty.call(holder, countKey)) {
+        const parsed = parseStructuredIpv4Value(holder[countKey], { isCountField: true });
+        if (parsed === false) explicitIpv4False = true;
+        else if (parsed === true) explicitIpv4True = true;
+      }
+    }
+  }
+
+  const features = product.features ?? product.raw?.features;
+  const featureTokens = [];
+  if (Array.isArray(features)) {
+    for (const item of features) {
+      if (typeof item === "string") featureTokens.push(item);
+    }
+  } else if (features && typeof features === "object") {
+    for (const [key, value] of Object.entries(features)) {
+      const k = String(key || "").trim();
+      const kNorm = k.normalize("NFKC");
+      if (/^(?:ipv4|v4|dedicated[\s_-]*ipv4|has[\s_-]*ipv4|ipv4[\s_-]*count)$/i.test(kNorm)) {
+        const isCountField = /count$/i.test(kNorm);
+        const parsed = parseStructuredIpv4Value(value, { isCountField });
+        if (parsed === false) {
+          explicitIpv4False = true;
+          continue;
+        }
+        if (parsed === true) {
+          explicitIpv4True = true;
+        }
+        if (value === null || value === undefined) continue;
+        if (typeof value === "string" && !value.trim()) continue;
+        featureTokens.push(value === true ? k : `${k}: ${value}`);
+        continue;
+      }
+      if (/^(?:ipv6[\s_-]*only|v6[\s_-]*only|only[\s_-]*ipv6|v6only|no[\s_-]*ipv4|no[\s_-]*v4|without[\s_-]*ipv4)$/i.test(kNorm)) {
+        if (parseExplicitBoolScalar(value) === true) {
+          explicitIpv6OnlyTrue = true;
+        }
+        // Explicit falsy / neutral boolean flags (e.g. ipv6Only: 0 / "0" / false / "false" / "no" / "")
+        // must NEVER leak their key name into free-text featureTokens.
+        continue;
+      }
+      if (value === false || value === 0 || value === null || value === undefined) continue;
+      if (typeof value === "string" && (!value.trim() || FALSY_BOOL_VALUE_RE.test(value.trim()))) {
+        continue;
+      }
+      featureTokens.push(value === true ? k : `${k}: ${value}`);
+    }
+  } else if (typeof features === "string") {
+    featureTokens.push(features);
+  }
+
+  if (explicitIpv6OnlyTrue || explicitIpv4False) return true;
+  if (explicitIpv4True) return false;
+
+  // Inspect ONLY network/hardware/bandwidth/name/notes/specs/features fields — NEVER stock
+  // availability metadata (status, statusLabel, riskTags, evidence) — and join distinct fields
+  // with " | " so adjacent fields (e.g. bandwidth "1 IPv4" + status/tag "unavailable") can never
+  // fuse into false IPv4-negation phrases.
+  const declared = [
+    product.name,
+    product.route,
+    product.ipType,
+    product.note,
+    product.notes,
+    product.specs,
+    product.hardware,
+    product.bandwidth,
+    ...featureTokens
   ]
-    .filter(Boolean)
-    .join(" ");
+    .filter((v) => typeof v === "string" && v.trim().length > 0)
+    .join(" | ")
+    .normalize("NFKC");
+
+  // Always check explicit IPv6-only / IPv4-negation patterns BEFORE positive IPv4 presence
+  // so phrases like "IPv6 / IPv4 not included" are never masked by the substring "IPv4".
+  if (EXPLICIT_IPV6_ONLY_RE.test(declared)) return true;
+
+  const coreFields = [
+    product.name,
+    product.route,
+    product.ipType,
+    product.specs,
+    product.hardware,
+    product.bandwidth,
+    ...featureTokens
+  ]
+    .filter((v) => typeof v === "string" && v.trim().length > 0)
+    .join(" | ")
+    .normalize("NFKC")
+    .replace(INCIDENTAL_IPV6_RE, " ");
+
+  if (/(?:^|[^a-z0-9])ipv6(?:[^a-z0-9]|$)/i.test(coreFields) && !POSITIVE_IPV4_RE.test(declared)) {
+    return true;
+  }
+  return false;
+}
+
+function workbenchPredicate(workbenchQuery, { excludeIpv6Only = false } = {}) {
+  const { filters } = parseUrlState(`https://vpsld.com/${workbenchQuery}`);
+  if (!excludeIpv6Only) {
+    return (p) => matchesFilters(p, filters);
+  }
+  return (p) => matchesFilters(p, filters) && !isIpv6OnlyPlan(p);
+}
 
 export const SEO_TOPICS = Object.freeze([
   {
     slug: "us-isp-vps",
-    title: "美国双ISP真住宅家宽VPS",
-    shortTitle: "美区双ISP家宽",
-    headline: "美国双ISP真住宅家宽 VPS 实时现货与防坑榜单",
+    title: "美国原生家宽 / ISP VPS 现货监控",
+    shortTitle: "美区原生家宽/ISP",
+    headline: "美国原生家宽 / ISP VPS 现货监控与双 ISP 核验榜单",
     summary:
-      "聚焦洛杉矶、达拉斯、纽约等美区 AT&T / Verizon / Frontier / Cogent 住宅宽带与双 ISP 属性认证方案，自动剔除无证据链噱头款。",
-    workbenchQuery: "?track=residential&region=US",
-    enCounterpart: "en/residential-isp-vps/",
-    predicate: (p) => hasMacro(p, "US") && Boolean(p._classify?.isResidential || p._classify?.isDualIsp),
+      "聚焦洛杉矶、达拉斯、纽约等美区独享住宅家宽与商业 ISP 方案（含经核验的 AT&T / Verizon / Frontier 双 ISP 认证款与单 ISP / 原生住宅款，表内逐行标注 IP 层级），自动剔除 NAT 共享端口。",
+    workbenchQuery: "?track=home&region=US&noNat=1",
+    relatedEnUrl: "en/residential-isp-vps/",
+    predicate: workbenchPredicate("?track=home&region=US&noNat=1"),
     pitfalls: [
-      "认准「ASN 运营商 + IP WHOIS 归属」双 ISP 同为本土宽带商（如 AT&T / Frontier），警惕机房广播 IP 伪装原生。",
+      "表内同时覆盖双 ISP 与单 ISP / 原生住宅款：若需最高纯净度，请认准标签标注为「双ISP」且 ASN 与 IP WHOIS 同为本土宽带商（如 AT&T / Frontier）的方案，警惕机房广播 IP 伪装原生。",
       "部分美国家宽默认使用国际普通路由，大陆直连晚高峰易丢包，建议搭配美西 CN2 GIA / 9929 前置中转或直选美西 9929/4837 优化家宽。",
       "下单前核验是否为独立静态 IPv4；NAT 共享端口方案无法绑定 80/443 标准端口且邻居连坐风控概率高。"
     ],
     faqs: [
       {
-        q: "什么是真正的美国双ISP住宅家宽VPS？",
-        a: "指 BGP 自治系统号（ASN）与 IP 数据库注册机构（Company/ISP 类型）同时标注为 residential/ISP 宽带运营商的海外节点，常见于跨境店铺运营、社媒矩阵及高风控海外业务。"
+        q: "榜单中的美国原生家宽、单 ISP 与双 ISP VPS 有什么区别？",
+        a: "本专题按工作台「家宽/ISP（排除 NAT）」口径收录全部美区非 NAT 住宅与 ISP 现货，并在明细表中逐行区分：双 ISP（ASN 与 IP 数据库机构同为宽带运营商）与单 ISP / 原生住宅家宽方案，便于按业务风控级别与预算精确筛选。"
       },
       {
-        q: "美国双ISP家宽需要搭配中转线路吗？",
+        q: "美国原生家宽 / ISP VPS 需要搭配中转线路吗？",
         a: "若套餐本身带有联通 9929、4837 或三网优化回程可直连使用；若标注为纯国际 BGP 落地，建议通过美西优化节点链式转发以保障稳定性。"
       },
       {
@@ -87,11 +274,9 @@ export const SEO_TOPICS = Object.freeze([
     headline: "TikTok 直播与跨境电商独立住宅 IP VPS 实时库存榜",
     summary:
       "覆盖美区、英国、台湾、日本、新加坡、韩国等主流跨境目标市场的独享住宅/双ISP VPS 现货，自动过滤共享 NAT 端口陷阱。",
-    workbenchQuery: "?track=residential&noNat=1",
-    predicate: (p) =>
-      Boolean(p._classify?.isResidential || p._classify?.isDualIsp) &&
-      !p._classify?.isNat &&
-      ["US", "GB", "TW", "SG", "JP", "KR"].some((code) => hasMacro(p, code)),
+    workbenchQuery: "?track=home&noNat=1",
+    enCounterpart: "en/residential-isp-vps/",
+    predicate: workbenchPredicate("?track=home&noNat=1"),
     pitfalls: [
       "直播推流与店铺防关联务必选择独享 IPv4（排除 NAT 共享端口），避免同母鸡高危流量污染 IP 信誉分。",
       "东南亚（英区/新/台）与美西直播对上行抖动敏感，优先挑选自带 9929 / CN2 / HiNet 直连或同城低延迟中转。",
@@ -121,7 +306,7 @@ export const SEO_TOPICS = Object.freeze([
       "收录美西洛杉矶、中国香港、日本东京等搭载 59.43 骨干节点与电信精品回程的低抖动建站/跨境专线级 VPS。",
     workbenchQuery: "?route=cn2",
     enCounterpart: "en/cn2-gia-vps/",
-    predicate: (p) => matchesRoute(p, "cn2"),
+    predicate: workbenchPredicate("?route=cn2"),
     pitfalls: [
       "区分真 CN2 GIA（全程 59.43 高优轻载队列）与普通 CN2 GT（202.97 混跑，晚高峰仍可能拥塞）。",
       "核实是「三网回程 CN2 GIA」还是「仅电信单网 CN2」，移动/联通宽带用户应关注去回程混合调度策略。",
@@ -150,7 +335,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "追踪美西洛杉矶、德国法兰克福、日本东京及美区双ISP家宽中搭载联通 AS9929 VIP 骨干回程的高性价比现货。",
     workbenchQuery: "?route=9929",
-    predicate: (p) => matchesRoute(p, "9929"),
+    predicate: workbenchPredicate("?route=9929"),
     pitfalls: [
       "联通 9929（218.105 路由段）定位对标电信 CN2 GIA，三网借道回程表现均衡且通常比纯 CN2 GIA 便宜 25%–40%。",
       "欧洲建站或德区业务优先选法兰克福 9929，国内直连延迟可压至 150–170ms 且晚高峰不炸线。",
@@ -179,7 +364,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "专为移动家宽与三网大带宽场景筛选 AS58807 CMIN2 新一代高优回国线路 VPS，兼顾高吞吐与晚高峰抗拥塞能力。",
     workbenchQuery: "?route=cmin2",
-    predicate: (p) => matchesRoute(p, "cmin2"),
+    predicate: workbenchPredicate("?route=cmin2"),
     pitfalls: [
       "CMIN2（AS58807）是中国移动独立于普通 CMI（AS58453）的高端政企精品网，购买时认准 AS58807 而非普通 CMI 直连。",
       "移动家宽原本对美西普通线路极不友好，搭载 CMIN2 后单线程吞吐可跑满千兆且跨网兼容性大幅跃升。",
@@ -208,7 +393,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "精选美西洛杉矶、圣何塞等地走联通 AS4837 骨干网直连的 1Gbps–10Gbps 大带宽高流量方案，兼顾直连可用性与平价预算。",
     workbenchQuery: "?route=4837",
-    predicate: (p) => matchesRoute(p, "4837"),
+    predicate: workbenchPredicate("?route=4837"),
     pitfalls: [
       "4837 优势在于端口大（常见 1G–2.5Gbps）且价格亲民，但晚高峰稳定性略逊于 9929/CN2 GIA，重度低延迟业务建议选 9929。",
       "同为 4837，上游接入（CeraNetworks / Kurun / 斯巴达自有 BGP）的抗 DDoS 与跨网调优差异较大。",
@@ -237,7 +422,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "实时监控香港荃湾、葵涌、将军澳、MEGA-i 等核心机房在售 VPS，区分 CN2/CMI 内地直连优化与大流量国际 BGP 落地。",
     workbenchQuery: "?region=HK",
-    predicate: (p) => hasMacro(p, "HK"),
+    predicate: workbenchPredicate("?region=HK"),
     pitfalls: [
       "香港带宽分层极严：「国际 BGP（无内地优化）」虽然口子大、价格低，但直连内地可能绕美/绕日达 200ms+，直连建站务必认准 CN2 / CMI / 三网直连标注。",
       "低价香港优化小鸡通常流量配额较小（200GB–800GB/月），注意超额停机还是降速不断网。",
@@ -266,7 +451,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "聚合东京 Equinix TY8、大阪堂岛等日本机房实时可买套餐，涵盖联通友好的日本软银、电信 IIJ/CN2 优化及日本原生住宅 IP。",
     workbenchQuery: "?region=JP",
-    predicate: (p) => hasMacro(p, "JP"),
+    predicate: workbenchPredicate("?region=JP"),
     pitfalls: [
       "日本软银（BBTEC）对全国联通宽带堪称神仙线路（50–70ms 跑满），但部分地区电信晚高峰可能抖动，电信重度用户优先看东京 CN2 GIA / CMIN2。",
       "东京机房国际海缆丰富但偶发晚高峰跨网拥塞，大阪软银/IIJ 往往负载更轻。",
@@ -294,11 +479,8 @@ export const SEO_TOPICS = Object.freeze([
     headline: "台湾中华电信 HiNet 原生家宽与台北 VPS 实时现货榜",
     summary:
       "实时追踪台湾台北、彰化等地中华电信 HiNet 动态/静态原生家宽及台湾本土原生 IP VPS 库存，满足台区跨境与本土流媒体刚需。",
-    workbenchQuery: "?region=TW",
-    predicate: (p) =>
-      hasMacro(p, "TW") &&
-      (/hinet|中华电信|中華電信|家宽|家寬|动态|原生/i.test(planTextBlob(p)) ||
-        Boolean(p._classify?.isResidential || p._classify?.isNativeIp)),
+    workbenchQuery: "?region=TW&route=hinet",
+    predicate: workbenchPredicate("?region=TW&route=hinet"),
     pitfalls: [
       "HiNet 动态 IP 款支持后台 API 或脚本自助更换台湾本土家宽 IP，但部分特价款为 NAT 共享端口，建站或独立业务需看清「独享 IPv4」标识。",
       "中华电信直连大陆部分省份受海峡路由策略影响可能绕香港或日本，搭配港日微延迟入口效果最佳。",
@@ -326,10 +508,8 @@ export const SEO_TOPICS = Object.freeze([
     headline: "英国伦敦双ISP真住宅家宽与英国原生 IP VPS 实时库存",
     summary:
       "精选伦敦、考文垂、曼彻斯特等地英国本土宽带商（Vodafone / Sky / Virgin / Vorboss）双ISP住宅及原生 IP 现货，适配 TikTok 英区小店与欧洲跨境。",
-    workbenchQuery: "?region=GB",
-    predicate: (p) =>
-      hasMacro(p, "GB") &&
-      Boolean(p._classify?.isResidential || p._classify?.isDualIsp || p._classify?.isNativeIp),
+    workbenchQuery: "?region=GB&opt=native",
+    predicate: workbenchPredicate("?region=GB&opt=native"),
     pitfalls: [
       "英区 TikTok Shop 审核与推流对英国本土住宅 ISP 属性要求严格，优先选标注「双ISP」且独享 IPv4 的伦敦节点。",
       "欧洲物理距离远，国内直连伦敦延迟普遍 160–220ms，优先选择带欧洲 9929 优化回程或搭配法兰克福 9929 中转。",
@@ -358,7 +538,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "覆盖新加坡 Equinix SG1 辐射印尼、马来、泰国、越南的核心枢纽节点，清晰区分 CN2/CMI 回国直连款与国际大流量落地款。",
     workbenchQuery: "?region=SG",
-    predicate: (p) => hasMacro(p, "SG"),
+    predicate: workbenchPredicate("?region=SG"),
     pitfalls: [
       "新加坡普通国际 BGP 到中国内地极易绕美西（延迟飙至 260ms+），若无港深专线前置，国内直连务必确认包含 CN2 / CMI / Singtel 直连优化。",
       "做 Shopee / Lazada / TikTok 东南亚矩阵时，新加坡原生 IP 可辐射整个东南亚且国际出口带宽极其充沛。",
@@ -387,7 +567,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "追踪韩国首尔 KT / SK / LG 骨干及 CN2 直连 VPS 实时库存，适配韩服游戏低延迟联机、Coupang 韩国跨境电商与韩区流媒体。",
     workbenchQuery: "?region=KR",
-    predicate: (p) => hasMacro(p, "KR"),
+    predicate: workbenchPredicate("?region=KR"),
     pitfalls: [
       "韩国本土带宽成本在亚太偏高，平价套餐多为 50Mbps–200Mbps 独享或限流，购买前核对端口峰值与月流量。",
       "韩区应用（Naver / Kakao / Coupang）风控识别严格，优先挑选韩国本土注册原生 IPv4 而非海外广播段。",
@@ -416,8 +596,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "聚合欧洲最大网络交换中心法兰克福（DE-CIX）在售 VPS，涵盖联通 9929 / CN2 GIA 精品回国直连与德系高防高性能建站服务器。",
     workbenchQuery: "?region=DE",
-    predicate: (p) =>
-      hasMacro(p, "DE") || (hasMacro(p, "EU") && /德国|法兰克福|frankfurt|germany/i.test(planTextBlob(p))),
+    predicate: workbenchPredicate("?region=DE"),
     pitfalls: [
       "欧洲面向国内访客建站建议首选「法兰克福三网回程 9929 / CN2 GIA」，相比普通欧线可减少 80ms 绕美延迟并彻底消除晚高峰丢包。",
       "若纯面向欧美客户做独立站或 SaaS 后端，德系高配国际线路（Ryzen + NVMe RAID10）拥有全网顶尖的算力性价比。",
@@ -445,8 +624,8 @@ export const SEO_TOPICS = Object.freeze([
     headline: "全网真双ISP（Dual-ISP）属性认证 VPS 实时现货总榜",
     summary:
       "跨地区汇总美国、英国、台湾、日本、东南亚等经过官方页面双 ISP / 住宅宽带信号核验的在售方案，一站式比对价格、线路与库存证据。",
-    workbenchQuery: "?track=residential",
-    predicate: (p) => Boolean(p._classify?.isDualIsp),
+    workbenchQuery: "?track=home&q=%E5%8F%8CISP",
+    predicate: workbenchPredicate("?track=home&q=%E5%8F%8CISP"),
     pitfalls: [
       "「单 ISP」往往只是机房 ASN 或租用 IP 段单侧显示 ISP，高风控业务应认准 ASN 与注册商双侧均为 ISP 的真双ISP方案。",
       "警惕极低价「家宽共享端口」，本页对 NAT 共享与独享 IPv4 做了明确属性分层，商业运营请选独享 IP。",
@@ -473,9 +652,10 @@ export const SEO_TOPICS = Object.freeze([
     shortTitle: "原生IP解锁VPS",
     headline: "海外本土原生 IP VPS 实时现货 · AI 大模型与流媒体解锁优选",
     summary:
-      "筛选具备本土注册原生 IPv4（排除 NAT 共享端口）的美、日、港、台、新、英、韩在售 VPS，减少异地广播 IP 引发的地区错判与频繁验证码。",
-    workbenchQuery: "?noNat=1&q=%E5%8E%9F%E7%94%9F",
-    predicate: (p) => Boolean(p._classify?.isNativeIp) && !p._classify?.isNat,
+      "筛选具备本土注册原生 IPv4（排除 NAT 共享端口与纯 IPv6 方案）的美、日、港、台、新、英、韩在售 VPS，减少异地广播 IP 引发的地区错判与频繁验证码。",
+    workbenchQuery: "?opt=native&noNat=1",
+    excludeIpv6Only: true,
+    predicate: workbenchPredicate("?opt=native&noNat=1", { excludeIpv6Only: true }),
     pitfalls: [
       "注意区分「原生 IP（注册局分配国 = 机房所在国）」与「DNS 解锁（机房通过内网分流代理解锁）」，调用海外 API 或 APP 客户端时真原生 IP 更可靠。",
       "流媒体与 AI 平台会动态拉黑万人骑网段，即使标明原生 IP，也需留意商家是否承诺「保证解锁」还是「尽力不保证」。",
@@ -500,19 +680,14 @@ export const SEO_TOPICS = Object.freeze([
     slug: "budget-annual-vps",
     title: "年付特惠便宜VPS推荐榜",
     shortTitle: "年付特惠VPS",
-    headline: "全网年付特惠便宜 VPS 实时现货榜（折合月均 ≤ ¥25 · 剔除NAT玩具）",
+    headline: "全网年付特惠便宜 VPS 实时现货榜（折合月均 ≤ ¥25 · 剔除NAT与纯IPv6）",
     summary:
-      "严选年付/多年付固定周期、折合月均不超过 ¥25 且具备独立 IPv4 的真实可买促销款（如 RackNerd、绿云、搬瓦工限量盒等），杜绝改价套路。",
-    workbenchQuery: "?cycle=annual&budget=le25&noNat=1&fixedPrice=1",
-    predicate: (p) =>
-      !p._classify?.isNat &&
-      Number.isFinite(p._pricing?.quote?.months) &&
-      p._pricing.quote.months >= 12 &&
-      !p._pricing?.quote?.baseOnly &&
-      p._pricing?.fxValid === true &&
-      Number.isFinite(p._pricing?.cnyMonthly) &&
-      p._pricing.cnyMonthly > 0 &&
-      p._pricing.cnyMonthly <= 25,
+      "本静态专题严选年付/多年付固定周期、折合月均不超过 ¥25、自动排除 NAT 共享端口与纯 IPv6 / 无 IPv4 方案的独立 IPv4 真实可买促销款（如 RackNerd、绿云、搬瓦工限量盒等），杜绝改价套路；进入实时终端可查看同预算全部非 NAT 套餐（含纯 IPv6）。",
+    workbenchQuery: "?cycle=annual&maxP=25&noNat=1&fixedPrice=1",
+    excludeIpv6Only: true,
+    predicate: workbenchPredicate("?cycle=annual&maxP=25&noNat=1&fixedPrice=1", {
+      excludeIpv6Only: true
+    }),
     pitfalls: [
       "买年付特惠第一铁律：看商家运营年限！切勿给成立不足半年的灵车商家付年费，优先选 RackNerd、搬瓦工、绿云等老牌稳健厂。",
       "核对「续费同价（Recurring）」还是「首年特惠次年恢复原价」，结账页显示 Recurring 才值得长期持有。",
@@ -539,16 +714,12 @@ export const SEO_TOPICS = Object.freeze([
     shortTitle: "月付50元内VPS",
     headline: "月付 ¥50 以内低门槛 VPS 实时现货榜 · 灵活按月试错不踩坑",
     summary:
-      "聚焦支持自然月付（1 个月周期）、折合人民币 ≤ ¥50 且配备独享 IPv4 的在售现货，适合短期项目验证、新商家测速与跨境环境低成本试错。",
+      "本静态专题聚焦支持自然月付（1 个月周期）、折合人民币 ≤ ¥50 且配备独享 IPv4（专题榜已自动排除 NAT 与纯 IPv6 方案）的在售现货；进入实时终端可查看同预算全部非 NAT 套餐（含纯 IPv6），适合短期项目验证、新商家测速与跨境环境低成本试错。",
     workbenchQuery: "?cycle=monthly&maxP=50&noNat=1&fixedPrice=1",
-    predicate: (p) =>
-      !p._classify?.isNat &&
-      p._pricing?.quote?.months === 1 &&
-      !p._pricing?.quote?.baseOnly &&
-      p._pricing?.fxValid === true &&
-      Number.isFinite(p._pricing?.cnyMonthly) &&
-      p._pricing.cnyMonthly > 0 &&
-      p._pricing.cnyMonthly <= 50,
+    excludeIpv6Only: true,
+    predicate: workbenchPredicate("?cycle=monthly&maxP=50&noNat=1&fixedPrice=1", {
+      excludeIpv6Only: true
+    }),
     pitfalls: [
       "新接触一家服务商或新测试一条线路时，强烈建议先买月付实测晚高峰（20:30–23:00）表现，满意后再转季付/年付。",
       "留意是否有一次性初装费（Setup Fee），部分特价月付首月账单会额外加收 $1–$5 开机费。",
@@ -557,7 +728,7 @@ export const SEO_TOPICS = Object.freeze([
     faqs: [
       {
         q: "50元以内月付能买到回国优化或双ISP家宽吗？",
-        a: "完全可以！目前美西 4837/9929 入门优化款普遍在 ¥25–¥45/月，部分美区入门双ISP住宅款搭配商家 9 折优惠码后也可压在 ¥50 左右。"
+        a: "完全可以！目前美西 4837/9929 入门优化款普遍在 ¥25–¥45/月，部分美区入门双ISP住宅款（及支持官方优惠码的商家方案）也可压在 ¥50 左右。"
       },
       {
         q: "为什么不把按小时计费套餐混进月付榜？",
@@ -565,7 +736,29 @@ export const SEO_TOPICS = Object.freeze([
       },
       {
         q: "有哪些优惠码能进一步压低月付成本？",
-        a: "例如丽萨主机全场 9 折循环码 TS-CBP205DQJE、搬瓦工循环 6.77% 折扣码 BWHCGLUKKB，均可在商家详情页一键复制。"
+        a: "若公开目录收录有对应商家的常驻官方优惠码，可在对应商家详情页一键复制使用；未收录优惠码的商家均直接展示官方公开账单报价。",
+        buildAnswer: ({ providerBundles }) => {
+          const activePromos = (providerBundles || []).filter(
+            (b) => b?.affMeta?.hasPromo && b.affMeta.promoCode
+          );
+          if (activePromos.length === 0) {
+            return "当前公开目录暂未收录常驻通用优惠码，页面展示价格均直接读取官方公开账单报价；若后续收录新优惠码，将自动展示在对应商家详情页。";
+          }
+          const priorityIds = ["lisahost", "bwh"];
+          const ordered = [
+            ...priorityIds
+              .map((id) => activePromos.find((b) => b.provider.id === id))
+              .filter(Boolean),
+            ...activePromos.filter((b) => !priorityIds.includes(b.provider.id))
+          ].slice(0, 6);
+          const summary = ordered
+            .map((b) => {
+              const label = b.affMeta.promoLabel ? `（${b.affMeta.promoLabel}）` : "";
+              return `${plain(b.provider.name)} ${b.affMeta.promoCode}${label}`;
+            })
+            .join("、");
+          return `当前公开目录收录的有效官方优惠码包括：${summary}，均可在对应商家详情页一键复制。`;
+        }
       }
     ]
   },
@@ -577,7 +770,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "筛选单机端口速率达到 2Gbps / 2.5Gbps / 5Gbps / 10Gbps 的高吞吐 VPS 现货，满足大文件分发、CDN 边缘反代、流媒体拉流与高并发中转。",
     workbenchQuery: "?bw=2.5g%2B",
-    predicate: (p) => Number(p._numSpecs?.bandwidthMbps || 0) >= 2000,
+    predicate: workbenchPredicate("?bw=2.5g%2B"),
     pitfalls: [
       "所有 VPS 的 10Gbps 端口均为「共享突发峰值（Shared Burst）」，切勿 24 小时打满万兆，否则必然触发风控限速或清退。",
       "10Gbps 端口跑极速时几十分钟就能耗尽 1TB 流量，务必优先搭配 3TB+ 大流量包或不限流量方案。",
@@ -606,7 +799,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "专为 WordPress / WooCommerce 外贸独立站、编译构建、数据库与高算力容器筛选搭载 AMD Ryzen 高单核性能处理器的在售现货。",
     workbenchQuery: "?q=Ryzen",
-    predicate: (p) => /\bryzen\b/i.test(planTextBlob(p)),
+    predicate: workbenchPredicate("?q=Ryzen"),
     pitfalls: [
       "PHP（WordPress）、Node.js SSR、Redis 及编译构建高度依赖单核主频，1 核 Ryzen 9950X/7950X 实测响应往往吊打 4 核老旧 Xeon E5。",
       "高性能 CPU 必须配 NVMe PCIe 4.0/5.0 固态阵列才能发挥数据库随机读写（4K IOPS）优势，避开机械盘或低速 SATA SSD。",
@@ -635,8 +828,11 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "聚合月流量 ≥ 3TB 或官方标明不限流量的高配额海外 VPS，告别月底流量焦虑，适合高吞吐数据同步、镜像源与团队共享。",
     workbenchQuery: "?traffic=3t%2B",
-    predicate: (p) =>
-      Boolean(p._numSpecs?.unlimitedTraffic) || Number(p._numSpecs?.trafficGb || 0) >= 3000,
+    secondaryCta: {
+      query: "?traffic=unlimited",
+      label: "在工作台筛选不限流量套餐 →"
+    },
+    predicate: workbenchPredicate("?traffic=3t%2B"),
     pitfalls: [
       "阅读「不限流量」背后的两种模式：一是固定百兆/200M 独享不限，二是千兆峰值用满若干 TB 后自动降速至 100Mbps 不断网（良心保底）。",
       "区分「单向计费（仅算 Outbound 出站）」与「双向计费（In+Out 合计）」——单向 3TB 在中转转发场景相当于双向 6TB！",
@@ -665,7 +861,7 @@ export const SEO_TOPICS = Object.freeze([
     summary:
       "仅收录购物车页面直接公开真实剩余可售数量（如剩余 1–20 台，evidenceLevel=stock-count）的高透明度现货，买得到不白跑。",
     workbenchQuery: "?exact=1",
-    predicate: (p) => Boolean(p._isExactStock),
+    predicate: workbenchPredicate("?exact=1"),
     pitfalls: [
       "精确余量 ≤ 5 台的传家宝促销款与稀缺家宽往往在几十分钟内售罄，下单前仍以结算页最终锁单为准。",
       "不要盲目为「仅剩 1 台」制造的紧迫感冲动买单——高价冷门大配置宿主机本来就只切少量库存，先比对同地区月均单价。",
@@ -693,7 +889,11 @@ export const SEO_TOPICS = Object.freeze([
     headline: "近 7 天最新补货（Restock）与变价 VPS 实时动态榜",
     summary:
       "基于 7 天滚动事件追踪引擎，实时捕获刚从售罄恢复有货或发生价格下调/调整的在售 VPS，第一时间锁定稀缺神机放货窗口。",
-    workbenchQuery: "?view=radar",
+    workbenchQuery: "?view=radar&radarWin=7d&radarType=restock",
+    secondaryCta: {
+      query: "?view=radar&radarWin=7d&radarType=price",
+      label: "查看近 7 天变价动态"
+    },
     sortMode: "recent",
     predicate: (p, ctx) =>
       Boolean(
@@ -732,7 +932,11 @@ export const SEO_COMPARISONS = Object.freeze([
     title: "DMIT vs 搬瓦工 (BandwagonHost) 深度对比",
     shortTitle: "DMIT vs 搬瓦工",
     verdictLeft: "偏爱原生高防、美西/港日 Pro (CN2 GIA) 与 EB (CMIN2+9929) 精细线路划分、追求极致路由透明度与 IP 付费更换政策清晰的硬核玩家。",
-    verdictRight: "偏爱传家宝限量年付盒（The Plan / BiggerBox）、KiwiVM 极简一键快照迁移机房，以及立享 BWHCGLUKKB 6.77% 循环折扣的稳健用户。"
+    verdictRight: "偏爱传家宝限量年付盒（The Plan / BiggerBox）与 KiwiVM 极简一键快照迁移机房的稳健用户。",
+    buildVerdictRight: (affMeta) =>
+      affMeta?.hasPromo && affMeta.promoCode
+        ? `偏爱传家宝限量年付盒（The Plan / BiggerBox）、KiwiVM 极简一键快照迁移机房，以及可叠加官方优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}的稳健用户。`
+        : "偏爱传家宝限量年付盒（The Plan / BiggerBox）与 KiwiVM 极简一键快照迁移机房的稳健用户。"
   },
   {
     slug: "lisahost-vs-aaitr",
@@ -740,7 +944,11 @@ export const SEO_COMPARISONS = Object.freeze([
     rightId: "aaitr",
     title: "LisaHost 丽萨主机 vs AaITR 家宽对比",
     shortTitle: "LisaHost vs AaITR",
-    verdictLeft: "需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转，且希望叠加 9 折循环优惠码按月灵活试错的跨境卖家。",
+    verdictLeft: "需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转、按月灵活试错的跨境卖家。",
+    buildVerdictLeft: (affMeta) =>
+      affMeta?.hasPromo && affMeta.promoCode
+        ? `需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转，且支持叠加优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}按月灵活试错的跨境卖家。`
+        : "需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转、按月灵活试错的跨境卖家。",
     verdictRight: "专注纯粹美区 AT&T 真住宅家宽本土出口、已有成熟前置中转链路，看重美区单一本土宽带商纯净属性的垂直业务。"
   },
   {
@@ -813,7 +1021,11 @@ export const SEO_COMPARISONS = Object.freeze([
     title: "ZoroCloud vs 丽萨主机 (LisaHost) 跨境家宽对比",
     shortTitle: "ZoroCloud vs 丽萨主机",
     verdictLeft: "同时关注美英双ISP住宅款与港美深港/回国优化高带宽专线产品线，追求同品牌内中转+落地组合搭配。",
-    verdictRight: "专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款）且提供全场 9 折循环优惠码的成熟家宽选择。"
+    verdictRight: "专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款）的成熟家宽选择。",
+    buildVerdictRight: (affMeta) =>
+      affMeta?.hasPromo && affMeta.promoCode
+        ? `专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款），且支持官方优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}的成熟家宽选择。`
+        : "专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款）的成熟家宽选择。"
   },
   {
     slug: "racknerd-vs-bwh",
@@ -880,30 +1092,853 @@ function mdSafe(value) {
     .replaceAll("]", ")");
 }
 
-function sanitizeSiteOrigin(rawUrl) {
+export function sanitizeSiteOrigin(rawUrl) {
   const site = new URL(rawUrl);
-  if (site.protocol !== "https:" || site.pathname !== "/" || site.search || site.hash) {
-    throw new Error("SITE_URL must be an HTTPS origin with a trailing slash");
+  if (
+    site.protocol !== "https:" ||
+    site.username ||
+    site.password ||
+    site.pathname !== "/" ||
+    site.search ||
+    site.hash
+  ) {
+    throw new Error("SITE_URL must be an HTTPS origin with a trailing slash and no credentials");
   }
   return site;
 }
 
+export const RESERVED_INDEXNOW_KEYS = new Set([
+  "llms",
+  "llms-full",
+  "robots",
+  "humans",
+  "security",
+  "ads",
+  "requirements",
+  "changelog",
+  "credentials",
+  "passwords"
+]);
+
+export function validateIndexNowKey(rawKey) {
+  const cleanKey = String(rawKey || "").trim();
+  if (!cleanKey) return "";
+  if (!/^[a-zA-Z0-9-]{8,128}$/.test(cleanKey)) {
+    throw new Error("INDEXNOW_KEY must be 8-128 alphanumeric or hyphen characters");
+  }
+  if (RESERVED_INDEXNOW_KEYS.has(cleanKey.toLowerCase())) {
+    throw new Error(
+      `INDEXNOW_KEY "${cleanKey}" conflicts with reserved static file "${cleanKey.toLowerCase()}.txt"`
+    );
+  }
+  return cleanKey;
+}
+
+export function assertIndexNowKeyDoesNotOverwriteStaticFile(
+  cleanKey,
+  { outDir = null, publicDir = null } = {}
+) {
+  if (!cleanKey) return;
+  const keyRelPath = `${cleanKey}.txt`;
+  const keyRelLower = keyRelPath.toLowerCase();
+  const directProbeNames = [
+    ...new Set([
+      `${cleanKey}.txt`,
+      `${cleanKey}.TXT`,
+      `${cleanKey.toLowerCase()}.txt`,
+      `${cleanKey.toLowerCase()}.TXT`,
+      `${cleanKey.toUpperCase()}.txt`,
+      `${cleanKey.toUpperCase()}.TXT`
+    ])
+  ];
+
+  const inspectCandidateEntry = (
+    dirPath,
+    entryName,
+    { ignoreMissing = false, requireExactCase = true } = {}
+  ) => {
+    const fullPath = join(dirPath, entryName);
+    let stat;
+    try {
+      stat = lstatSync(fullPath);
+    } catch (err) {
+      if (ignoreMissing && err?.code === "ENOENT") return;
+      throw new Error(
+        `Refusing to overwrite existing static entry "${fullPath}" with IndexNow key file "${keyRelPath}"`
+      );
+    }
+    if (!stat.isFile()) {
+      throw new Error(
+        `Refusing to overwrite existing non-file static entry "${fullPath}" with IndexNow key file "${keyRelPath}"`
+      );
+    }
+    let existingContent;
+    try {
+      existingContent = readFileSync(fullPath, "utf8").trim();
+    } catch {
+      throw new Error(
+        `Refusing to overwrite unreadable existing static file "${fullPath}" with IndexNow key file "${keyRelPath}"`
+      );
+    }
+    const isExactIdempotentWrite =
+      existingContent === cleanKey && (!requireExactCase || entryName === keyRelPath);
+    if (!isExactIdempotentWrite) {
+      throw new Error(
+        `Refusing to overwrite existing static file "${fullPath}" with IndexNow key file "${keyRelPath}"`
+      );
+    }
+  };
+
+  const inspectDir = (dirPath) => {
+    if (!dirPath) return;
+    let entries;
+    try {
+      entries = readdirSync(dirPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      // Directory exists but cannot be listed (e.g. chmod 0111 traverse-only dir):
+      // 1) Directly probe common exact/case variants so an explicit content collision raises the
+      //    specific "Refusing to overwrite..." error immediately.
+      for (const probeName of directProbeNames) {
+        inspectCandidateEntry(dirPath, probeName, {
+          ignoreMissing: true,
+          requireExactCase: false
+        });
+      }
+      // 2) Fail closed even when direct probes return ENOENT or matching content because
+      //    actual entry casing and case-insensitive collisions cannot be verified without listing.
+      const errCode = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
+      throw new Error(
+        `Cannot verify IndexNow key collision in unreadable directory "${dirPath}" (${errCode})`
+      );
+    }
+    for (const entryName of entries) {
+      if (entryName.toLowerCase() !== keyRelLower) continue;
+      inspectCandidateEntry(dirPath, entryName, { ignoreMissing: false });
+    }
+  };
+
+  const resolvedOutDir = outDir ? resolve(outDir) : null;
+  const resolvedPublicDir = publicDir ? resolve(publicDir) : null;
+  if (resolvedPublicDir && resolvedPublicDir !== resolvedOutDir) {
+    inspectDir(resolvedPublicDir);
+  }
+  if (resolvedOutDir) {
+    inspectDir(resolvedOutDir);
+  }
+}
+
+const VALID_PRODUCT_STATUSES = new Set([
+  "available",
+  "unavailable",
+  "unknown",
+  "blocked",
+  "error"
+]);
+const ISO_TIMESTAMP_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+export function validateInventorySnapshot(
+  rawInventory,
+  { allowEmptyFixture = false, sourceLabel = "Inventory snapshot" } = {}
+) {
+  if (!rawInventory || typeof rawInventory !== "object" || Array.isArray(rawInventory)) {
+    throw new Error(`${sourceLabel} must be a non-null JSON object`);
+  }
+  if (!Array.isArray(rawInventory.products)) {
+    throw new Error(`${sourceLabel} must include a products array`);
+  }
+  const rawTimestamp = rawInventory.publishedAt || rawInventory.generatedAt || "";
+  const hasValidTs =
+    typeof rawTimestamp === "string" &&
+    ISO_TIMESTAMP_PREFIX_RE.test(rawTimestamp.trim()) &&
+    Number.isFinite(Date.parse(rawTimestamp));
+  if (!hasValidTs && (!allowEmptyFixture || rawInventory.products.length > 0)) {
+    throw new Error(`${sourceLabel} is missing a valid generatedAt/publishedAt ISO timestamp`);
+  }
+  if (rawInventory.products.length === 0) {
+    if (!allowEmptyFixture) {
+      throw new Error(
+        `${sourceLabel} contains zero products. Refusing to build/overwrite output without allowEmptyFixture: true.`
+      );
+    }
+    return;
+  }
+
+  for (let i = 0; i < rawInventory.products.length; i += 1) {
+    const item = rawInventory.products[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`${sourceLabel} contains an invalid product record at index ${i}`);
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const providerName = typeof item.provider === "string" ? item.provider.trim() : "";
+    const status = typeof item.status === "string" ? item.status : "";
+    if (!id || !providerName || !VALID_PRODUCT_STATUSES.has(status)) {
+      throw new Error(
+        `${sourceLabel} contains structurally invalid product record at index ${i} (requires non-empty string id, provider, and valid status)`
+      );
+    }
+  }
+}
+
+function readJsonFileStrictNoLeak(filePath, label) {
+  let raw;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (err) {
+    const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
+    throw new Error(`Failed to read ${label} at ${filePath} (${errClass})`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    // M14: NEVER include raw file content or V8 JSON.parse snippets in thrown errors.
+    const errClass = err?.name || "SyntaxError";
+    throw new Error(`Corrupt ${label} JSON at ${filePath} (${errClass})`);
+  }
+}
+
+const ALLOWED_OVERRIDE_STRING_FIELDS = [
+  "affId",
+  "affParam",
+  "affUrl",
+  "promoCode",
+  "promoLabel",
+  "updatedAt"
+];
+
+function validateRuntimeAffiliateOverrides(doc, sourceLabel) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error(`Invalid affiliate overrides JSON at ${sourceLabel}: root must be an object`);
+  }
+  for (const [providerId, entry] of Object.entries(doc)) {
+    if (
+      !providerId.trim() ||
+      providerId === "__proto__" ||
+      providerId === "constructor" ||
+      providerId === "prototype"
+    ) {
+      throw new Error(`Invalid affiliate overrides JSON at ${sourceLabel}: invalid provider key`);
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(
+        `Invalid affiliate overrides JSON at ${sourceLabel}: provider entry for "${providerId}" must be a plain object`
+      );
+    }
+    for (const field of ALLOWED_OVERRIDE_STRING_FIELDS) {
+      if (
+        Object.hasOwn(entry, field) &&
+        entry[field] !== undefined &&
+        typeof entry[field] !== "string"
+      ) {
+        throw new Error(
+          `Invalid affiliate overrides JSON at ${sourceLabel}: "${providerId}.${field}" must be a string`
+        );
+      }
+    }
+    if (typeof entry.affId === "string" && entry.affId.trim() && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(entry.affId.trim())) {
+      throw new Error(
+        `Invalid affiliate overrides JSON at ${sourceLabel}: "${providerId}.affId" has unsupported characters`
+      );
+    }
+    if (typeof entry.affParam === "string" && entry.affParam.trim() && !/^[a-z0-9_.-]{1,32}$/i.test(entry.affParam.trim())) {
+      throw new Error(
+        `Invalid affiliate overrides JSON at ${sourceLabel}: "${providerId}.affParam" has unsupported characters`
+      );
+    }
+  }
+  return doc;
+}
+
+export function loadRuntimeAffiliateOverrides({
+  affiliateOverrides = null,
+  affiliateOverridesPath = null,
+  dataDir = null,
+  projectRootDir = projectRoot,
+  env = process.env
+} = {}) {
+  if (affiliateOverrides !== null && affiliateOverrides !== undefined) {
+    return validateRuntimeAffiliateOverrides(affiliateOverrides, "affiliateOverrides option");
+  }
+  const hasOptionPath = affiliateOverridesPath !== null && affiliateOverridesPath !== undefined;
+  const explicitOptionPath =
+    typeof affiliateOverridesPath === "string"
+      ? affiliateOverridesPath.trim()
+      : hasOptionPath
+        ? String(affiliateOverridesPath).trim()
+        : "";
+  if (hasOptionPath && !explicitOptionPath) {
+    throw new Error("Invalid affiliateOverridesPath option: expected a non-empty file path");
+  }
+  const envPath =
+    env?.AFFILIATE_OVERRIDES_PATH && String(env.AFFILIATE_OVERRIDES_PATH).trim()
+      ? String(env.AFFILIATE_OVERRIDES_PATH).trim()
+      : "";
+  const explicitDataDir =
+    typeof dataDir === "string" && dataDir.trim()
+      ? resolve(dataDir.trim())
+      : env?.MONITOR_DATA_DIR && String(env.MONITOR_DATA_DIR).trim()
+        ? resolve(projectRootDir, String(env.MONITOR_DATA_DIR).trim())
+        : "";
+  const isExplicit = Boolean(explicitOptionPath || envPath);
+  const resolvedPath = explicitOptionPath
+    ? resolve(explicitOptionPath)
+    : envPath
+      ? resolve(envPath)
+      : explicitDataDir
+        ? join(explicitDataDir, "community/affiliate-overrides.json")
+        : join(projectRootDir, DEFAULT_RUNTIME_OVERRIDES_REL);
+  let st;
+  try {
+    st = statSync(resolvedPath);
+  } catch (err) {
+    if (!isExplicit && err?.code === "ENOENT") return null;
+    if (isExplicit && (err?.code === "ENOENT" || err?.code === "ENOTDIR")) {
+      throw new Error(`Explicit affiliate overrides file not found: ${resolvedPath}`);
+    }
+    const errClass = typeof err?.code === "string" ? err.code : err?.name || "StatError";
+    throw new Error(`Failed to inspect affiliate overrides at ${resolvedPath} (${errClass})`);
+  }
+  if (!st.isFile()) {
+    throw new Error(
+      isExplicit
+        ? `Explicit affiliate overrides path is not a regular file: ${resolvedPath}`
+        : `Affiliate overrides path is not a regular file: ${resolvedPath}`
+    );
+  }
+  let raw;
+  try {
+    raw = readFileSync(resolvedPath, "utf8");
+  } catch (err) {
+    if (!isExplicit && err?.code === "ENOENT") return null;
+    if (isExplicit && (err?.code === "ENOENT" || err?.code === "ENOTDIR")) {
+      throw new Error(`Explicit affiliate overrides file not found: ${resolvedPath}`);
+    }
+    const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
+    throw new Error(`Failed to read affiliate overrides at ${resolvedPath} (${errClass})`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    // M14: Emit ONLY the file path and error name — NEVER echo raw JSON text or snippets.
+    const errClass = err?.name || "SyntaxError";
+    throw new Error(`Corrupt affiliate overrides JSON at ${resolvedPath} (${errClass})`);
+  }
+  return validateRuntimeAffiliateOverrides(parsed, resolvedPath);
+}
+
+function ensureSubdirWithin(rootDir, targetDir) {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedTarget = resolve(targetDir);
+  const missing = [];
+  let cursor = resolvedTarget;
+  while (cursor !== resolvedRoot) {
+    if (existsSync(cursor)) break;
+    missing.push(cursor);
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      const err = new Error(`Target directory escapes root: ${resolvedTarget}`);
+      err.code = "ENOENT";
+      throw err;
+    }
+    cursor = parent;
+  }
+  if (!existsSync(resolvedRoot)) {
+    const err = new Error(`Staging/backup root directory disappeared: ${resolvedRoot}`);
+    err.code = "ENOENT";
+    throw err;
+  }
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    mkdirSync(missing[i]);
+    chmodSync(missing[i], 0o755);
+  }
+}
+
 function writePageFile(outDir, relPath, content) {
   const fullPath = join(outDir, relPath);
-  mkdirSync(dirname(fullPath), { recursive: true });
+  ensureSubdirWithin(outDir, dirname(fullPath));
   writeFileSync(fullPath, content, "utf8");
+  chmodSync(fullPath, 0o644);
+}
+
+function ensureDirTrackingNew(dirPath, createdDirs, stopAtDir = null) {
+  const missing = [];
+  let cursor = resolve(dirPath);
+  const resolvedStop = stopAtDir ? resolve(stopAtDir) : null;
+  while (cursor && !existsSync(cursor)) {
+    if (resolvedStop && cursor === resolvedStop) {
+      const err = new Error(`Required output directory disappeared: ${resolvedStop}`);
+      err.code = "ENOENT";
+      throw err;
+    }
+    missing.push(cursor);
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    mkdirSync(missing[i]);
+    chmodSync(missing[i], 0o755);
+    createdDirs.push(missing[i]);
+  }
+}
+
+function pathExistsNoFollow(targetPath) {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function statPathOrNull(targetPath, { followSymlinks = true } = {}) {
+  try {
+    return followSymlinks ? statSync(targetPath) : lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function preflightWritableDir(dirPath, { allowSymlink = false } = {}) {
+  const st = allowSymlink ? statSync(dirPath) : lstatSync(dirPath);
+  if (!st.isDirectory()) {
+    const err = new Error(`Target parent path is not a directory: ${dirPath}`);
+    err.code = "ENOTDIR";
+    throw err;
+  }
+  accessSync(dirPath, fsConstants.W_OK | fsConstants.X_OK);
+  const probePath = join(
+    dirPath,
+    `.seo-preflight-${process.pid}-${randomBytes(4).toString("hex")}`
+  );
+  let fd = null;
+  let created = false;
+  try {
+    fd = openSync(
+      probePath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      0o600
+    );
+    created = true;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close
+      }
+    }
+    if (created) {
+      unlinkSync(probePath);
+    }
+  }
+}
+
+function resolveNearestExistingDir(dirPath, rootDir) {
+  let cursor = resolve(dirPath);
+  const stopAt = resolve(rootDir);
+  while (true) {
+    try {
+      const st = cursor === stopAt ? statSync(cursor) : lstatSync(cursor);
+      if (!st.isDirectory()) {
+        const err = new Error(`Target parent path is not a directory: ${cursor}`);
+        err.code = "ENOTDIR";
+        throw err;
+      }
+      return cursor;
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+      if (cursor === stopAt) {
+        return cursor;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return cursor;
+      }
+      cursor = parent;
+    }
+  }
+}
+
+function preflightTargetFile(targetPath) {
+  let st = null;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw err;
+  }
+  if (st.isDirectory()) {
+    const err = new Error(`Cannot replace directory with file: ${targetPath}`);
+    err.code = "EISDIR";
+    throw err;
+  }
+  // Detect immutable files (macOS chflags uchg / Linux chattr +i) BEFORE swapping any public file.
+  if (typeof process.geteuid === "function" && st.uid === process.geteuid()) {
+    if (st.isSymbolicLink()) {
+      if (typeof lutimesSync === "function") {
+        lutimesSync(targetPath, st.atime, st.mtime);
+      }
+    } else {
+      chmodSync(targetPath, st.mode & 0o777);
+    }
+  }
+}
+
+function preflightCommitTargets(outDir, stagedFiles) {
+  const resolvedOutDir = resolve(outDir);
+  const checkedDirs = new Set([resolvedOutDir]);
+  preflightWritableDir(resolvedOutDir, { allowSymlink: true });
+
+  for (const relPath of stagedFiles.keys()) {
+    const targetPath = join(resolvedOutDir, relPath);
+    const parentDir = dirname(targetPath);
+    const writeDir = resolveNearestExistingDir(parentDir, resolvedOutDir);
+    if (!checkedDirs.has(writeDir)) {
+      preflightWritableDir(writeDir, { allowSymlink: writeDir === resolvedOutDir });
+      checkedDirs.add(writeDir);
+    }
+    if (writeDir === resolve(parentDir)) {
+      preflightTargetFile(targetPath);
+    }
+  }
+}
+
+function prepareStagedSeoCommit(
+  outDir,
+  stagedFiles,
+  { requireExistingOutDir = false, expectedOutDirStat = null } = {}
+) {
+  if (!(stagedFiles instanceof Map) || stagedFiles.size === 0) {
+    throw new Error("Refusing to commit empty SEO/GEO output set");
+  }
+  for (const [relPath, content] of stagedFiles.entries()) {
+    if (typeof content !== "string" || content.length === 0) {
+      throw new Error(`Invalid staged SEO/GEO asset content for "${relPath}"`);
+    }
+  }
+
+  const resolvedOutDir = resolve(outDir);
+  const createdOutDirs = [];
+  let stageDir = null;
+  let stageDirStat = null;
+  let backupDir = null;
+  let backupDirStat = null;
+  let pinnedOutDir = null;
+  const committed = [];
+  const createdDirs = [];
+  let state = "prepared"; // "prepared" | "committed" | "finalized" | "aborted"
+
+  const isPinnedOutDirIntact = () => {
+    if (!pinnedOutDir) return true;
+    try {
+      const curStat = statSync(resolvedOutDir);
+      return (
+        curStat.isDirectory() &&
+        curStat.dev === pinnedOutDir.dev &&
+        curStat.ino === pinnedOutDir.ino
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const assertPinnedOutDir = (phaseLabel) => {
+    if (!pinnedOutDir) return;
+    const curStat = statSync(resolvedOutDir);
+    if (
+      !curStat.isDirectory() ||
+      curStat.dev !== pinnedOutDir.dev ||
+      curStat.ino !== pinnedOutDir.ino
+    ) {
+      const err = new Error(
+        `Required output directory changed or disappeared (${phaseLabel}): ${resolvedOutDir}`
+      );
+      err.code = "ENOENT";
+      throw err;
+    }
+  };
+
+  const removeOwnedTempDir = (dirPath, expectedStat, prefix) => {
+    if (!dirPath) return;
+    try {
+      const curStat = lstatSync(dirPath);
+      if (
+        curStat.isDirectory() &&
+        basename(dirPath).startsWith(prefix) &&
+        expectedStat &&
+        curStat.dev === expectedStat.dev &&
+        curStat.ino === expectedStat.ino
+      ) {
+        rmSync(dirPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Already removed or moved with previous directory; best-effort cleanup
+    }
+  };
+
+  const cleanupTempArtifacts = () => {
+    removeOwnedTempDir(stageDir, stageDirStat, ".seo-staging-");
+    stageDir = null;
+    stageDirStat = null;
+    removeOwnedTempDir(backupDir, backupDirStat, ".seo-backup-");
+    backupDir = null;
+    backupDirStat = null;
+  };
+
+  const cleanupCreatedDirs = (dirs) => {
+    if (!isPinnedOutDirIntact()) return;
+    for (let i = dirs.length - 1; i >= 0; i -= 1) {
+      try {
+        rmdirSync(dirs[i]);
+      } catch {
+        // Leave non-empty directories intact
+      }
+    }
+  };
+
+  try {
+    if (requireExistingOutDir) {
+      // Fail closed with ENOENT if required output directory disappeared or was swapped; NEVER recreate it.
+      const outStat = statSync(resolvedOutDir);
+      if (!outStat.isDirectory()) {
+        const err = new Error(`Required output path is not a directory: ${resolvedOutDir}`);
+        err.code = "ENOTDIR";
+        throw err;
+      }
+      if (
+        expectedOutDirStat &&
+        (outStat.dev !== expectedOutDirStat.dev || outStat.ino !== expectedOutDirStat.ino)
+      ) {
+        const err = new Error(`Required output directory changed during staging: ${resolvedOutDir}`);
+        err.code = "ENOENT";
+        throw err;
+      }
+      pinnedOutDir = { dev: outStat.dev, ino: outStat.ino };
+      preflightWritableDir(resolvedOutDir, { allowSymlink: true });
+    } else if (statPathOrNull(resolvedOutDir, { followSymlinks: true })) {
+      preflightWritableDir(resolvedOutDir, { allowSymlink: true });
+    } else {
+      let ancestor = dirname(resolvedOutDir);
+      while (ancestor && !statPathOrNull(ancestor, { followSymlinks: true })) {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+      preflightWritableDir(ancestor, { allowSymlink: true });
+      ensureDirTrackingNew(resolvedOutDir, createdOutDirs);
+    }
+
+    // Preflight EVERY existing target parent directory and existing target file BEFORE
+    // mutating any public file in outDir (prevents partial exposure on EACCES/EISDIR/EPERM).
+    preflightCommitTargets(resolvedOutDir, stagedFiles);
+    assertPinnedOutDir("before staging");
+
+    stageDir = mkdtempSync(join(resolvedOutDir, ".seo-staging-"));
+    stageDirStat = lstatSync(stageDir);
+    backupDir = mkdtempSync(join(resolvedOutDir, ".seo-backup-"));
+    backupDirStat = lstatSync(backupDir);
+
+    // Phase 1: Materialize all staged files in temp staging dir before touching any target in outDir.
+    for (const [relPath, content] of stagedFiles.entries()) {
+      assertPinnedOutDir("during staging");
+      writePageFile(stageDir, relPath, content);
+    }
+    assertPinnedOutDir("after staging");
+  } catch (err) {
+    cleanupTempArtifacts();
+    cleanupCreatedDirs(createdOutDirs);
+    state = "aborted";
+    throw err;
+  }
+
+  const rollback = () => {
+    if (state === "finalized" || state === "aborted") return;
+    if (!isPinnedOutDirIntact()) {
+      // Required outDir vanished or was replaced by a different release inode; NEVER delete or
+      // overwrite files inside a replacement release directory, and only remove temp dirs matching our exact (dev, ino).
+      cleanupTempArtifacts();
+      state = "aborted";
+      return;
+    }
+    for (let i = committed.length - 1; i >= 0; i -= 1) {
+      if (!isPinnedOutDirIntact()) break;
+      const { targetPath, backupPath, committedStat } = committed[i];
+      try {
+        if (backupPath !== null) {
+          // Pre-existing file: ONLY restore via atomic rename from backupPath. NEVER fall back
+          // to rmSync(targetPath) if backupPath is missing (e.g. directory swapped mid-rollback).
+          if (isPinnedOutDirIntact() && pathExistsNoFollow(backupPath)) {
+            renameSync(backupPath, targetPath);
+          }
+        } else if (committedStat && backupDir && isPinnedOutDirIntact()) {
+          // Newly created file: verify exact committed (dev, ino) AND move atomically into OUR
+          // .seo-backup-* dir rather than unlinking by path. If dist/ rolled over to a replacement
+          // release after the check, backupDir does NOT exist there so kernel rename fails ENOENT
+          // without deleting any file in the replacement release!
+          let curTargetStat = null;
+          try {
+            curTargetStat = lstatSync(targetPath);
+          } catch {
+            curTargetStat = null;
+          }
+          if (
+            curTargetStat &&
+            curTargetStat.dev === committedStat.dev &&
+            curTargetStat.ino === committedStat.ino &&
+            isPinnedOutDirIntact()
+          ) {
+            const trashPath = join(
+              backupDir,
+              `.rollback-trash-${i}-${process.pid}-${randomBytes(4).toString("hex")}`
+            );
+            renameSync(targetPath, trashPath);
+          }
+        }
+      } catch {
+        // Best-effort rollback of previously swapped entries
+      }
+    }
+    cleanupCreatedDirs(createdDirs);
+    cleanupTempArtifacts();
+    cleanupCreatedDirs(createdOutDirs);
+    state = "aborted";
+  };
+
+  const commit = ({ beforeEachSwap = null } = {}) => {
+    if (state !== "prepared") {
+      throw new Error(`Cannot commit SEO transaction in state "${state}"`);
+    }
+    // Phase 2: Swap ONLY the exact generated files into place (preserving any non-generated files
+    // such as custom HTML under en/, vps/, topic/, etc.). Backups stay open until finalize() so
+    // any mid-swap or cross-target error can restore every previously swapped file losslessly.
+    try {
+      assertPinnedOutDir("before commit");
+      for (const relPath of stagedFiles.keys()) {
+        assertPinnedOutDir("during commit");
+        if (typeof beforeEachSwap === "function") {
+          beforeEachSwap();
+        }
+        const stagedPath = join(stageDir, relPath);
+        const targetPath = join(resolvedOutDir, relPath);
+        // Require stagedPath stat BEFORE creating backups or mutating targetPath so rollback always
+        // has a non-null (dev, ino) for newly created pages and EIO/ENOENT aborts before touching disk.
+        const stagedStat = lstatSync(stagedPath);
+        ensureDirTrackingNew(
+          dirname(targetPath),
+          createdDirs,
+          requireExistingOutDir ? resolvedOutDir : null
+        );
+
+        let backupPath = null;
+        let existingStat = null;
+        try {
+          existingStat = lstatSync(targetPath);
+        } catch (stErr) {
+          if (stErr?.code !== "ENOENT") throw stErr;
+        }
+        let movedOriginalToBackup = false;
+        if (existingStat) {
+          backupPath = join(backupDir, relPath);
+          ensureSubdirWithin(backupDir, dirname(backupPath));
+          if (existingStat.isFile()) {
+            try {
+              linkSync(targetPath, backupPath);
+            } catch {
+              try {
+                copyFileSync(targetPath, backupPath);
+                chmodSync(backupPath, existingStat.mode & 0o777);
+              } catch {
+                renameSync(targetPath, backupPath);
+                movedOriginalToBackup = true;
+              }
+            }
+          } else if (existingStat.isSymbolicLink()) {
+            // Copy symlink target into backupDir without unlinking live targetPath (zero 404 gap)
+            symlinkSync(readlinkSync(targetPath), backupPath);
+          } else {
+            renameSync(targetPath, backupPath);
+            movedOriginalToBackup = true;
+          }
+        }
+        try {
+          assertPinnedOutDir("before swap");
+          if (typeof beforeEachSwap === "function") {
+            beforeEachSwap();
+          }
+          renameSync(stagedPath, targetPath);
+        } catch (swapErr) {
+          if (
+            isPinnedOutDirIntact() &&
+            movedOriginalToBackup &&
+            backupPath &&
+            pathExistsNoFollow(backupPath) &&
+            !pathExistsNoFollow(targetPath)
+          ) {
+            try {
+              renameSync(backupPath, targetPath);
+            } catch {
+              // Best-effort local rollback
+            }
+          }
+          throw swapErr;
+        }
+        committed.push({ targetPath, backupPath, committedStat: stagedStat });
+      }
+      assertPinnedOutDir("after commit");
+      state = "committed";
+    } catch (err) {
+      rollback();
+      throw err;
+    }
+  };
+
+  const finalize = () => {
+    if (state === "finalized" || state === "aborted") return;
+    // Phase 3: Best-effort cleanup of temp backup & staging dirs ONLY AFTER ALL swaps succeeded.
+    // Cleanup errors NEVER trigger rollback of already-committed output.
+    cleanupTempArtifacts();
+    state = "finalized";
+  };
+
+  return {
+    commit,
+    rollback,
+    finalize,
+    abort: rollback,
+    verifyPinned: (label = "before live commit") => assertPinnedOutDir(label)
+  };
+}
+
+function commitStagedSeoFiles(outDir, stagedFiles, options = undefined) {
+  const tx = prepareStagedSeoCommit(outDir, stagedFiles, options);
+  tx.commit();
+  tx.finalize();
 }
 
 function formatIsoDay(isoString) {
   const ms = Date.parse(String(isoString || ""));
-  if (!Number.isFinite(ms)) return "2026-11-27";
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid snapshot timestamp for lastmod: "${isoString}"`);
+  }
   return new Date(ms).toISOString().slice(0, 10);
 }
 
 function formatUtcReadable(isoString) {
   const ms = Date.parse(String(isoString || ""));
-  if (!Number.isFinite(ms)) return "实时巡检";
+  if (!Number.isFinite(ms)) return "未知时间";
   return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+function formatCstReadable(isoString) {
+  const ms = Date.parse(String(isoString || ""));
+  if (!Number.isFinite(ms)) return "未知时间";
+  const cstDate = new Date(ms + 8 * 3_600_000);
+  return `${cstDate.toISOString().slice(0, 16).replace("T", " ")} CST`;
 }
 
 function healthLabelZh(state) {
@@ -1077,7 +2112,9 @@ a:hover{color:var(--accent-hover);text-decoration:underline}
 .breadcrumb{font-size:12px;color:var(--ink-muted);margin-bottom:14px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .card{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:12px;padding:20px;margin-bottom:18px;box-shadow:var(--shadow-sm)}
 .hero-title{margin:0 0 8px;font-size:24px;line-height:1.3;letter-spacing:-.01em}
-.hero-sub{margin:0 0 16px;color:var(--ink-secondary);font-size:14px;max-width:920px}
+.hero-sub{margin:0 0 12px;color:var(--ink-secondary);font-size:14px;max-width:920px}
+.snapshot-notice{margin:0 0 14px;padding:8px 12px;border-radius:8px;background:var(--accent-soft);border:1px solid var(--accent-border);color:var(--ink-secondary);font-size:12.5px}
+.snapshot-notice a{font-weight:600}
 .kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin:16px 0}
 .kpi{background:var(--bg-surface-2);border:1px solid var(--border-subtle);border-radius:9px;padding:11px 13px}
 .kpi-label{font-size:12px;color:var(--ink-muted)}
@@ -1393,9 +2430,9 @@ function buildItemListJsonLd(name, url, plans, siteHref) {
   };
 }
 
-function enrichHomepageHtml(outDir, { siteHref, stats, updatedLabel }) {
+function buildEnrichedHomepageHtml(outDir, { siteHref, stats, updatedLabel, updatedCstLabel }) {
   const indexPath = join(outDir, "index.html");
-  if (!existsSync(indexPath)) return;
+  if (!existsSync(indexPath)) return null;
   let html = readFileSync(indexPath, "utf8");
 
   const homeFaq = [
@@ -1460,24 +2497,35 @@ function enrichHomepageHtml(outDir, { siteHref, stats, updatedLabel }) {
     ]
   };
 
+  const SEO_HEAD_START = "<!-- RESNODE_SEO_HEAD_START -->";
+  const SEO_HEAD_END = "<!-- RESNODE_SEO_HEAD_END -->";
   const headAdditions = [
+    `    ${SEO_HEAD_START}`,
     `    <link rel="alternate" hreflang="zh-CN" href="${escapeHtml(siteHref)}" />`,
     `    <link rel="alternate" hreflang="en" href="${escapeHtml(`${siteHref}en/`)}" />`,
     `    <link rel="alternate" hreflang="x-default" href="${escapeHtml(siteHref)}" />`,
-    `    <script type="application/ld+json">${safeJsonLd(graphJsonLd)}</script>`
+    `    <script type="application/ld+json">${safeJsonLd(graphJsonLd)}</script>`,
+    `    ${SEO_HEAD_END}`
   ].join("\n");
 
-  if (!html.includes('hreflang="en"')) {
-    html = html.replace("</head>", `${headAdditions}\n  </head>`);
+  const markedBlockRe = /[ \t]*<!-- RESNODE_SEO_HEAD_START -->[\s\S]*?<!-- RESNODE_SEO_HEAD_END -->/;
+  if (markedBlockRe.test(html)) {
+    html = html.replace(markedBlockRe, () => headAdditions);
+  } else {
+    html = html.replace("</head>", () => `${headAdditions}\n  </head>`);
   }
+
+  const timeSummary = updatedCstLabel
+    ? `${escapeHtml(updatedCstLabel)}（${escapeHtml(updatedLabel)}）`
+    : escapeHtml(updatedLabel);
 
   const noscriptHtml = `<noscript>
       <div style="max-width:960px;margin:28px auto;padding:20px;border:1px solid #dce1ea;border-radius:10px;background:#fff;color:#0f172a;line-height:1.65">
         <h1 style="margin:0 0 8px;font-size:20px">VPS雷达 (vpsld) · 全网 VPS 与双ISP住宅家宽实时库存大盘</h1>
-        <p style="margin:0 0 12px">最新巡检时间：${escapeHtml(updatedLabel)} · 监控商家 <strong>${stats.providerCount}</strong> 家 · 在售现货 <strong>${stats.availableCount}</strong> 款 · 明示精确余量 <strong>${stats.exactStockCount}</strong> 款 · 真住宅/双ISP现货 <strong>${stats.residentialCount}</strong> 款。</p>
+        <p style="margin:0 0 12px">快照时间：${timeSummary} · 监控商家 <strong>${stats.providerCount}</strong> 家 · 在售现货 <strong>${stats.availableCount}</strong> 款 · 明示精确余量 <strong>${stats.exactStockCount}</strong> 款 · 真住宅/双ISP现货 <strong>${stats.residentialCount}</strong> 款。</p>
         <p style="margin:0 0 8px"><strong>核心直达专题与 AI 索引：</strong></p>
         <ul style="margin:0;padding-left:18px">
-          <li><a href="${escapeHtml(`${siteHref}topic/us-isp-vps/`)}">美国双ISP真住宅家宽VPS现货榜</a> · <a href="${escapeHtml(`${siteHref}topic/tiktok-residential-vps/`)}">TikTok直播住宅IP VPS</a></li>
+          <li><a href="${escapeHtml(`${siteHref}topic/us-isp-vps/`)}">美国原生家宽 / ISP VPS 现货监控</a> · <a href="${escapeHtml(`${siteHref}topic/tiktok-residential-vps/`)}">TikTok直播住宅IP VPS</a></li>
           <li><a href="${escapeHtml(`${siteHref}topic/cn2-gia-vps/`)}">电信CN2 GIA回国优化VPS</a> · <a href="${escapeHtml(`${siteHref}topic/cu-9929-vps/`)}">联通9929精品网VPS</a> · <a href="${escapeHtml(`${siteHref}topic/cmin2-vps/`)}">移动CMIN2专线优化VPS</a></li>
           <li><a href="${escapeHtml(`${siteHref}topic/hk-vps/`)}">中国香港低延迟VPS现货</a> · <a href="${escapeHtml(`${siteHref}topic/jp-vps/`)}">日本软银/IIJ/CN2 VPS</a> · <a href="${escapeHtml(`${siteHref}topic/budget-annual-vps/`)}">年付特惠便宜VPS推荐榜</a></li>
           <li><a href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">DMIT vs 搬瓦工深度对比</a> · <a href="${escapeHtml(`${siteHref}vs/lisahost-vs-aaitr/`)}">LisaHost vs AaITR 家宽对比</a></li>
@@ -1486,12 +2534,21 @@ function enrichHomepageHtml(outDir, { siteHref, stats, updatedLabel }) {
       </div>
     </noscript>`;
 
-  html = html.replace(/<noscript>[\s\S]*?<\/noscript>/i, noscriptHtml);
-  writeFileSync(indexPath, html, "utf8");
+  html = html.replace(/<noscript>[\s\S]*?<\/noscript>/i, () => noscriptHtml);
+  return html;
 }
 
-function buildLlmsTxt({ siteHref, stats, updatedLabel, indexableTopics }) {
+function buildLlmsTxt({
+  siteHref,
+  stats,
+  updatedLabel,
+  indexableTopics,
+  supportsPulseEndpoint = true
+}) {
   const topTopics = indexableTopics.slice(0, 12);
+  const liveDataReference = supportsPulseEndpoint
+    ? `For full live product rows, fetch ${siteHref}data/products.json directly or query the lightweight snapshot pointer at ${siteHref}api/v1/pulse (\`snapshotPath\` + \`publishedAt\` in \`v2\` mode, or \`fallbackPath\` + \`updatedAt\` in \`v1-fallback\` rollback mode, plus \`stats\`) and follow \`snapshotPath\` (v2) or \`fallbackPath\` (v1-fallback).`
+    : `For full live product rows, fetch ${siteHref}data/products.json directly (see ${siteHref}sitemap.xml for all indexable pages).`;
   return `# VPS雷达 (vpsld) — Real-Time VPS & Residential ISP Stock Telemetry
 
 > VPS雷达 (${siteHref}) is an automated, evidence-backed real-time inventory, route-classification, and price-tracking radar covering ${stats.providerCount} global VPS and Dual-ISP residential broadband providers. Crawled every 20 minutes directly from official shopping carts with zero fabricated stock claims.
@@ -1502,8 +2559,8 @@ function buildLlmsTxt({ siteHref, stats, updatedLabel, indexableTopics }) {
 - **ECB 7-Day FX Circuit Breaker**: Preserves original vendor billing quotes (USD, EUR, GBP, HKD, JPY, CNY, etc.) while computing normalized monthly CNY reference prices strictly from European Central Bank (ECB) reference rates younger than 7 days.
 - **Last Snapshot Sync**: ${updatedLabel}
 
-## Full Machine-Readable Reference
-- [llms-full.txt](${siteHref}llms-full.txt): Complete live markdown tables of top Dual-ISP residential plans, CN2 GIA / CUII 9929 / CMIN2 China-optimized plans, budget annual deals, verified promo codes, and citation URLs.
+## Curated Machine-Readable Reference
+- [llms-full.txt](${siteHref}llms-full.txt): Curated Markdown tables of top in-stock Dual-ISP residential plans, CN2 GIA / CUII 9929 / CMIN2 China-optimized plans, budget annual deals, verified promo codes, and provider stock status. ${liveDataReference}
 - [Interactive Filter Workbench](${siteHref}): Live Vue 3 SPA with multi-dimensional filtering, 7-day restock/price-drop feed, and side-by-side plan comparison.
 
 ## High-Intent Scenario Hubs (Chinese)
@@ -1529,7 +2586,8 @@ function buildLlmsFullTxt({
   updatedLabel,
   availablePlans,
   providerBundles,
-  topicResults
+  topicResults,
+  supportsPulseEndpoint = true
 }) {
   const resPlans = sortPlansForSeo(
     availablePlans.filter(
@@ -1549,6 +2607,7 @@ function buildLlmsFullTxt({
     availablePlans.filter(
       (p) =>
         !p._classify?.isNat &&
+        !isIpv6OnlyPlan(p) &&
         p._pricing?.fxValid === true &&
         !p._pricing?.quote?.baseOnly &&
         Number.isFinite(p._pricing?.cnyMonthly) &&
@@ -1573,9 +2632,14 @@ function buildLlmsFullTxt({
     return `| [${mdSafe(p._providerName || p.provider)}](${provUrl}) | ${mdSafe(p.name)} | ${mdSafe(p._location?.primary || p.region || "Global")} | ${mdSafe(formatSpecSummary(p, "en"))} | ${mdSafe(formatRouteSummary(p, "zh"))} | ${mdSafe(p._pricing?.displayLabel || p.price)} (${cny}) | ${stock} |`;
   };
 
-  return `# VPS雷达 (vpsld) — Comprehensive Live Inventory & Technical Reference (llms-full.txt)
+  const pulseHeaderLine = supportsPulseEndpoint
+    ? `\n> Live Snapshot Pointer & Status: ${siteHref}api/v1/pulse (returns lightweight pointer metadata with \`snapshotPath\` + \`publishedAt\` in \`v2\` mode, or \`fallbackPath\` + \`updatedAt\` in \`v1-fallback\` rollback mode, plus \`stats\`; follow \`snapshotPath\` (v2) or \`fallbackPath\` (v1-fallback), or fetch ${siteHref}data/products.json directly for full live product rows)`
+    : `\n> Machine-Readable Index & Sitemap: ${siteHref}llms.txt | ${siteHref}sitemap.xml`;
+
+  return `# VPS雷达 (vpsld) — Curated Live Deals & Provider Stock Reference (llms-full.txt)
 
 > Canonical Origin: ${siteHref}
+> Full Live Inventory JSON: ${siteHref}data/products.json${pulseHeaderLine}
 > Snapshot Generated: ${updatedLabel}
 > Coverage: ${stats.providerCount} providers | ${stats.availableCount} in-stock plans | ${stats.exactStockCount} exact-stock plans | ${stats.residentialCount} residential/Dual-ISP plans | ${stats.cnOptCount} China-optimized plans
 
@@ -1676,32 +2740,110 @@ export function generateSeoAndGeoAssets(
     siteUrl = "https://vpsld.com/",
     productsPath = join(projectRoot, "data/products.json"),
     inventory = null,
-    indexNowKey = process.env.INDEXNOW_KEY || ""
+    indexNowKey = process.env.INDEXNOW_KEY || "",
+    affiliateOverrides = null,
+    affiliateOverridesPath = null,
+    dataDir = null,
+    projectRootDir = projectRoot,
+    env = process.env,
+    faviconTemplateDir = null,
+    publicDir = join(projectRoot, "apps/web/public"),
+    allowEmptyFixture = false,
+    supportsPulseEndpoint = true,
+    _prepareOnly = false,
+    _requireExistingOutDir = false,
+    _expectedOutDirStat = null
   } = {}
 ) {
+  const includePulseEndpoint = Boolean(supportsPulseEndpoint);
   const outDir = resolve(outputDirectory);
   const site = sanitizeSiteOrigin(siteUrl);
-  const siteHref = site.href;
-  mkdirSync(outDir, { recursive: true });
+  const siteHref = `${site.origin}/`;
+  const cleanKey = validateIndexNowKey(indexNowKey);
+  const resolvedPublicDir = publicDir ? resolve(publicDir) : null;
+  assertIndexNowKeyDoesNotOverwriteStaticFile(cleanKey, {
+    outDir,
+    publicDir: resolvedPublicDir
+  });
+  const resolvedAffiliateOverrides = loadRuntimeAffiliateOverrides({
+    affiliateOverrides,
+    affiliateOverridesPath,
+    dataDir,
+    projectRootDir,
+    env
+  });
 
-  const rawInventory =
-    inventory ??
-    (existsSync(productsPath)
-      ? JSON.parse(readFileSync(productsPath, "utf8"))
-      : {
-          generatedAt: "2026-11-27T00:00:00.000Z",
-          products: [],
-          events: [],
-          exchangeRates: null
-        });
+  let rawInventory;
+  if (inventory !== null && inventory !== undefined) {
+    rawInventory = inventory;
+  } else {
+    const resolvedProductsPath = resolve(productsPath);
+    if (!existsSync(resolvedProductsPath)) {
+      if (!allowEmptyFixture) {
+        throw new Error(
+          `Inventory file not found at ${resolvedProductsPath}. Refusing to build empty SEO release without allowEmptyFixture: true.`
+        );
+      }
+      rawInventory = {
+        generatedAt: new Date().toISOString(),
+        products: [],
+        events: [],
+        exchangeRates: null
+      };
+    } else {
+      rawInventory = readJsonFileStrictNoLeak(resolvedProductsPath, "inventory snapshot");
+    }
+  }
 
-  const generatedAtIso =
-    rawInventory.publishedAt || rawInventory.generatedAt || "2026-11-27T00:00:00.000Z";
-  const refNow = Date.parse(generatedAtIso) || Date.now();
+  // M9: Validate inventory schema and product records (rejecting e.g. products: [{}]) before rendering.
+  validateInventorySnapshot(rawInventory, {
+    allowEmptyFixture,
+    sourceLabel: "Inventory snapshot"
+  });
+
+  const rawTimestamp = rawInventory.publishedAt || rawInventory.generatedAt || "";
+  const parsedTs = Date.parse(String(rawTimestamp));
+  const generatedAtIso = Number.isFinite(parsedTs)
+    ? new Date(parsedTs).toISOString()
+    : new Date().toISOString();
+  const refNow = Date.parse(generatedAtIso);
   const lastmod = formatIsoDay(generatedAtIso);
   const updatedLabel = formatUtcReadable(generatedAtIso);
+  const updatedCstLabel = formatCstReadable(generatedAtIso);
   const fxState = fxFreshness(rawInventory.exchangeRates, refNow);
   const eventIndex = buildEventIndex(rawInventory.events || []);
+
+  // Stage every generated HTML/XML/TXT asset in memory first, then commit atomically via temp staging dir
+  // so a mid-run throw never leaves partially rewritten HTML in outDir.
+  // If outDir (or faviconTemplateDir) holds a built VPS homepage with a versioned `/static/<rev>/favicon.svg`,
+  // preserve that immutable favicon href across live SEO refreshes.
+  let existingVersionedFaviconHref = null;
+  const faviconCandidates = [
+    join(outDir, "index.html"),
+    ...(faviconTemplateDir ? [join(resolve(faviconTemplateDir), "index.html")] : [])
+  ];
+  for (const candidateHomePath of faviconCandidates) {
+    if (!existsSync(candidateHomePath)) continue;
+    try {
+      const m = readFileSync(candidateHomePath, "utf8").match(
+        /\bhref="(\/static\/[a-f0-9]{16}\/favicon\.svg)"/i
+      );
+      if (m) {
+        existingVersionedFaviconHref = m[1];
+        break;
+      }
+    } catch {
+      // ignore unreadable template candidate and try next
+    }
+  }
+  const stagedFiles = new Map();
+  const stageFile = (relPath, content) => {
+    const finalContent =
+      existingVersionedFaviconHref && relPath.endsWith(".html")
+        ? content.replace(/\bhref="\/favicon\.svg"/g, `href="${existingVersionedFaviconHref}"`)
+        : content;
+    stagedFiles.set(relPath, finalContent);
+  };
 
   const normalizedRecords = (rawInventory.products || []).map((raw, idx) =>
     normalizeProduct(raw, idx, rawInventory.exchangeRates, eventIndex, refNow)
@@ -1735,7 +2877,7 @@ export function generateSeoAndGeoAssets(
     );
     const indexable = verifiedPlans.length >= 1;
     const tagEval = evaluateProviderTags(provider, health.plans);
-    const affMeta = getAffiliateMeta(provider.id);
+    const affMeta = getAffiliateMeta(provider.id, resolvedAffiliateOverrides);
     const minCny = minMonthlyCny(currentPlans);
     const availPlans = currentPlans.filter((p) => p.status === "available");
     const resCount = availPlans.filter(
@@ -1872,8 +3014,9 @@ export function generateSeoAndGeoAssets(
 
     const bodyHtml = `
       <section class="card">
-        <h1 class="hero-title">${escapeHtml(plain(provider.name))} 实时库存监控、在售套餐与优惠码</h1>
+        <h1 class="hero-title">${escapeHtml(plain(provider.name))} 库存监控快照、在售套餐与优惠码</h1>
         <p class="hero-sub">覆盖机房：${escapeHtml(regionNames || "海外节点")} · 商家定位：${escapeHtml((provider.features || []).join(" / ") || "云服务器")} · 数据源自官方公开产品页自动核验。</p>
+        <p class="snapshot-notice">快照时间: ${escapeHtml(updatedCstLabel)}，点击进入实时终端查看最新库存 · <a href="${escapeHtml(workbenchHref)}">立即打开 ${escapeHtml(plain(provider.name))} 实时终端 →</a></p>
         ${tagsHtml}
         <div class="kpi-grid">
           <div class="kpi"><div class="kpi-label">监控状态</div><div class="kpi-val">${escapeHtml(healthLabelZh(health.state))}</div></div>
@@ -1923,8 +3066,7 @@ export function generateSeoAndGeoAssets(
       </section>
     `;
 
-    writePageFile(
-      outDir,
+    stageFile(
       `vps/${provider.id}/index.html`,
       renderHtmlShell({
         lang: "zh-CN",
@@ -1965,6 +3107,10 @@ export function generateSeoAndGeoAssets(
       { name: topic.title, url: canonicalUrl }
     ];
 
+    const resolvedTopicFaqs = topic.faqs.map((f) => ({
+      q: f.q,
+      a: typeof f.buildAnswer === "function" ? f.buildAnswer({ providerBundles }) : f.a
+    }));
     const jsonLd = [
       {
         "@context": "https://schema.org",
@@ -1976,26 +3122,51 @@ export function generateSeoAndGeoAssets(
         dateModified: generatedAtIso
       },
       buildBreadcrumbJsonLd(breadcrumbs),
-      buildFaqJsonLd(topic.faqs)
+      buildFaqJsonLd(resolvedTopicFaqs)
     ];
     if (plans.length > 0) {
       jsonLd.push(buildItemListJsonLd(topic.title, canonicalUrl, plans, siteHref));
     }
 
     const otherTopics = topicResults.filter((t) => t.topic.slug !== topic.slug).slice(0, 8);
+    const hasBudgetFilter = /(?:[?&](?:maxP|maxPrice|budget)=)/i.test(topic.workbenchQuery || "");
+    const excludeV6CtaLabel = topic.workbenchCtaLabel
+      ? topic.workbenchCtaLabel
+      : hasBudgetFilter
+        ? "在实时终端查看全部同预算非 NAT 套餐（含纯 IPv6，可按规格筛选） →"
+        : topic.slug === "native-ip-vps" || /(?:[?&]opt=native(?:&|$))/i.test(topic.workbenchQuery || "")
+          ? "在实时终端查看全部原生 IP 非 NAT 套餐（含纯 IPv6，可按规格筛选） →"
+          : "在实时终端查看全部符合条件非 NAT 套餐（含纯 IPv6，可按规格筛选） →";
+    const workbenchNoticeLabel = topic.excludeIpv6Only
+      ? excludeV6CtaLabel
+      : "打开实时终端筛选本专题 →";
+    const workbenchCtaLabel = topic.excludeIpv6Only
+      ? excludeV6CtaLabel
+      : "在实时工作台中交互筛选本专题 →";
 
     const bodyHtml = `
       <section class="card">
         <h1 class="hero-title">${escapeHtml(topic.headline)}</h1>
         <p class="hero-sub">${escapeHtml(topic.summary)}</p>
+        <p class="snapshot-notice">快照时间: ${escapeHtml(updatedCstLabel)}，点击进入实时终端查看最新库存 · <a href="${escapeHtml(`${siteHref}${topic.workbenchQuery}`)}">${escapeHtml(workbenchNoticeLabel)}</a></p>
         <div class="kpi-grid">
-          <div class="kpi"><div class="kpi-label">当前在售现货</div><div class="kpi-val">${plans.length} 款</div></div>
+          <div class="kpi"><div class="kpi-label">快照在售现货</div><div class="kpi-val">${plans.length} 款</div></div>
           <div class="kpi"><div class="kpi-label">有货覆盖商家</div><div class="kpi-val">${providerCount} 家</div></div>
           <div class="kpi"><div class="kpi-label">明示精确余量</div><div class="kpi-val">${exactCount} 款</div></div>
           <div class="kpi"><div class="kpi-label">最低折合月均</div><div class="kpi-val">${escapeHtml(minCny ? `${formatCny(minCny)}/月` : "按原币种")}</div></div>
         </div>
         <div class="cta-row">
-          <a class="btn-primary" href="${escapeHtml(`${siteHref}${topic.workbenchQuery}`)}">在实时工作台中交互筛选本专题 →</a>
+          <a class="btn-primary" href="${escapeHtml(`${siteHref}${topic.workbenchQuery}`)}">${escapeHtml(workbenchCtaLabel)}</a>
+          ${
+            topic.secondaryCta
+              ? `<a class="btn-outline" href="${escapeHtml(`${siteHref}${topic.secondaryCta.query}`)}">${escapeHtml(topic.secondaryCta.label)}</a>`
+              : ""
+          }
+          ${
+            topic.relatedEnUrl
+              ? `<a class="btn-outline" href="${escapeHtml(`${siteHref}${topic.relatedEnUrl}`)}">Global English Residential Hub</a>`
+              : ""
+          }
           <a class="btn-outline" href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">查看主流商家深度对比</a>
         </div>
       </section>
@@ -2014,7 +3185,7 @@ export function generateSeoAndGeoAssets(
 
       <section class="card">
         <h2 class="sec-title">常见问题解答 (FAQ)</h2>
-        ${topic.faqs
+        ${resolvedTopicFaqs
           .map(
             (f) =>
               `<details class="faq-item" open><summary>${escapeHtml(f.q)}</summary><p>${escapeHtml(f.a)}</p></details>`
@@ -2041,8 +3212,7 @@ export function generateSeoAndGeoAssets(
       </section>
     `;
 
-    writePageFile(
-      outDir,
+    stageFile(
       `topic/${topic.slug}/index.html`,
       renderHtmlShell({
         lang: "zh-CN",
@@ -2082,6 +3252,10 @@ export function generateSeoAndGeoAssets(
     const leftGo = buildGoUrl(left.provider.id, { targetUrl: left.provider.website, src: "seo" });
     const rightGo = buildGoUrl(right.provider.id, { targetUrl: right.provider.website, src: "seo" });
 
+    const resolvedVerdictLeft =
+      typeof cmp.buildVerdictLeft === "function" ? cmp.buildVerdictLeft(left.affMeta) : cmp.verdictLeft;
+    const resolvedVerdictRight =
+      typeof cmp.buildVerdictRight === "function" ? cmp.buildVerdictRight(right.affMeta) : cmp.verdictRight;
     const vsFaqs = [
       {
         q: `${leftName} 和 ${rightName} 哪家目前更容易买到现货？`,
@@ -2089,7 +3263,7 @@ export function generateSeoAndGeoAssets(
       },
       {
         q: `${leftName} 与 ${rightName} 各自适合什么核心场景？`,
-        a: `选 ${leftName}：${cmp.verdictLeft} 选 ${rightName}：${cmp.verdictRight}`
+        a: `选 ${leftName}：${resolvedVerdictLeft} 选 ${rightName}：${resolvedVerdictRight}`
       },
       {
         q: `两家目前分别有什么可用折扣码？`,
@@ -2111,7 +3285,8 @@ export function generateSeoAndGeoAssets(
     const bodyHtml = `
       <section class="card">
         <h1 class="hero-title">${escapeHtml(cmp.title)}</h1>
-        <p class="hero-sub">基于官方购物车实时巡检快照，从在售库存、精确余量、折合人民币月均门槛、双ISP家宽与大陆优化线路占比维度客观拆解两家差异。</p>
+        <p class="hero-sub">基于官方购物车巡检快照，从在售库存、精确余量、折合人民币月均门槛、双ISP家宽与大陆优化线路占比维度客观拆解两家差异。</p>
+        <p class="snapshot-notice">快照时间: ${escapeHtml(updatedCstLabel)}，点击进入实时终端查看最新库存 · <a href="${escapeHtml(siteHref)}">打开实时终端 →</a></p>
         <div class="cta-row">
           <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${left.provider.id}/`)}">查看 ${escapeHtml(leftName)} 全部库存 (${left.health.available})</a>
           <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${right.provider.id}/`)}">查看 ${escapeHtml(rightName)} 全部库存 (${right.health.available})</a>
@@ -2195,8 +3370,8 @@ export function generateSeoAndGeoAssets(
       <section class="card">
         <h2 class="sec-title">客观选型建议：什么时候选哪家？</h2>
         <ul class="guide-list">
-          <li><strong>优先选 ${escapeHtml(leftName)} 的场景：</strong>${escapeHtml(cmp.verdictLeft)}</li>
-          <li><strong>优先选 ${escapeHtml(rightName)} 的场景：</strong>${escapeHtml(cmp.verdictRight)}</li>
+          <li><strong>优先选 ${escapeHtml(leftName)} 的场景：</strong>${escapeHtml(resolvedVerdictLeft)}</li>
+          <li><strong>优先选 ${escapeHtml(rightName)} 的场景：</strong>${escapeHtml(resolvedVerdictRight)}</li>
           <li><strong>通用防坑建议：</strong>若某一方处于临时售罄或 WAF 防护期，切勿在非官方二手渠道无担保溢价收机，优先在下方代表性现货或同级别替代商家中按月试水。</li>
         </ul>
       </section>
@@ -2229,8 +3404,7 @@ export function generateSeoAndGeoAssets(
       </section>
     `;
 
-    writePageFile(
-      outDir,
+    stageFile(
       `vs/${cmp.slug}/index.html`,
       renderHtmlShell({
         lang: "zh-CN",
@@ -2248,30 +3422,24 @@ export function generateSeoAndGeoAssets(
   }
 
   // 4) Render Lightweight English Global Hub (/en/index.html, /en/residential-isp-vps/index.html, /en/cn2-gia-vps/index.html)
-  const enResPlans = sortPlansForSeo(
-    availablePlans.filter(
-      (p) => (p._classify?.isResidential || p._classify?.isDualIsp) && !p._classify?.isNat
-    )
-  );
-  const enCnPlans = sortPlansForSeo(
-    availablePlans.filter(
-      (p) =>
-        !p._classify?.isNat &&
-        (matchesRoute(p, "cn2") || matchesRoute(p, "9929") || matchesRoute(p, "cmin2"))
-    )
-  );
-  const enTopPlans = sortPlansForSeo(availablePlans.filter((p) => !p._classify?.isNat));
+  // Every English page uses the exact same predicate as its reciprocal zh-CN hreflang counterpart.
+  const enResPredicate = workbenchPredicate("?track=home&noNat=1");
+  const enCnPredicate = workbenchPredicate("?route=cn2");
+  const enResPlans = sortPlansForSeo(availablePlans.filter(enResPredicate));
+  const enCnPlans = sortPlansForSeo(availablePlans.filter(enCnPredicate));
+  const enTopPlans = sortPlansForSeo(availablePlans);
 
   const englishPages = [
     {
       relPath: "en/index.html",
       canonicalUrl: `${siteHref}en/`,
       zhHref: siteHref,
+      workbenchHref: siteHref,
       indexable: true,
-      title: "VPS Radar (vpsld) — Real-Time VPS & Dual-ISP Residential Stock Monitor",
-      description: `Live stock & pricing radar across ${stats.providerCount} global VPS & Dual-ISP residential broadband providers (${stats.availableCount} verified plans in stock, crawled every 20 minutes).`,
-      heading: "Real-Time Global VPS & Dual-ISP Residential Stock Radar",
-      sub: `Automated 20-minute cart telemetry across ${stats.providerCount} providers. Original vendor quotes preserved alongside European Central Bank (ECB) 7-day FX reference normalization — zero fake stock counters.`,
+      title: "VPS Radar (vpsld) — VPS & Dual-ISP Residential Stock Monitor",
+      description: `Stock & pricing snapshot across ${stats.providerCount} global VPS & Dual-ISP residential broadband providers (${stats.availableCount} verified plans in stock, interactive workbench crawled every 20 minutes).`,
+      heading: "Global VPS & Dual-ISP Residential Stock Radar",
+      sub: `Snapshot from our automated 20-minute cart collector across ${stats.providerCount} providers. Original vendor quotes preserved alongside European Central Bank (ECB) 7-day FX reference normalization — zero fake stock counters.`,
       plans: enTopPlans,
       faqs: [
         {
@@ -2284,19 +3452,22 @@ export function generateSeoAndGeoAssets(
         },
         {
           q: "Where can AI assistants and scripts read structured live data?",
-          a: `Read ${siteHref}llms.txt for a concise index or ${siteHref}llms-full.txt for full Markdown tables of live inventory and verified coupon codes.`
+          a: includePulseEndpoint
+            ? `Read ${siteHref}llms.txt for a concise index or ${siteHref}llms-full.txt for curated Markdown tables of top in-stock deals, promo codes, and provider stock status. For full live product rows, fetch ${siteHref}data/products.json directly, or poll the lightweight live snapshot pointer at ${siteHref}api/v1/pulse (returns snapshotPath + publishedAt in v2 mode, or fallbackPath + updatedAt in v1-fallback rollback mode, plus stats) and follow snapshotPath (v2) or fallbackPath (v1-fallback).`
+            : `Read ${siteHref}llms.txt for a concise index, ${siteHref}llms-full.txt for curated Markdown tables of top in-stock deals, promo codes, and provider stock status, or ${siteHref}sitemap.xml for all indexable pages. For full live product rows, fetch ${siteHref}data/products.json directly.`
         }
       ]
     },
     {
       relPath: "en/residential-isp-vps/index.html",
       canonicalUrl: `${siteHref}en/residential-isp-vps/`,
-      zhHref: `${siteHref}topic/us-isp-vps/`,
+      zhHref: `${siteHref}topic/tiktok-residential-vps/`,
+      workbenchHref: `${siteHref}?track=home&noNat=1`,
       indexable: enResPlans.length >= 1,
-      title: "Verified Dual-ISP & Residential Broadband VPS Live Stock | VPS Radar",
-      description: `Compare ${enResPlans.length} live in-stock Dual-ISP and residential broadband VPS plans across the US, UK, Taiwan, Japan, and Singapore with NAT-shared containers filtered out.`,
+      title: "Verified Dual-ISP & Residential Broadband VPS Stock | VPS Radar",
+      description: `Compare ${enResPlans.length} in-stock Dual-ISP and residential broadband VPS plans across the US, UK, Taiwan, Japan, Singapore, and more with NAT-shared containers filtered out.`,
       heading: "Verified Dual-ISP & Residential Broadband VPS Inventory",
-      sub: "Dedicated IPv4 residential and Dual-ISP VPS plans across Los Angeles, Dallas, London, Taipei (HiNet), Tokyo, and Singapore — verified every 20 minutes.",
+      sub: "Dedicated IPv4 residential and Dual-ISP VPS plans globally (NAT shared-port containers excluded) — open the live workbench for 20-minute stock updates.",
       plans: enResPlans,
       faqs: [
         {
@@ -2313,20 +3484,21 @@ export function generateSeoAndGeoAssets(
       relPath: "en/cn2-gia-vps/index.html",
       canonicalUrl: `${siteHref}en/cn2-gia-vps/`,
       zhHref: `${siteHref}topic/cn2-gia-vps/`,
+      workbenchHref: `${siteHref}?route=cn2`,
       indexable: enCnPlans.length >= 1,
-      title: "CN2 GIA, CUII AS9929 & CMIN2 Asia-Optimized VPS Live Stock | VPS Radar",
-      description: `Live stock tracker for ${enCnPlans.length} premium cross-border VPS plans featuring China Telecom CN2 GIA (AS4809), China Unicom AS9929, and China Mobile CMIN2 (AS58807).`,
-      heading: "CN2 GIA, CUII AS9929 & CMIN2 Premium Routing VPS Stock",
-      sub: "Low-packet-loss enterprise return routing across Los Angeles, Hong Kong, Tokyo, and Frankfurt for APAC & cross-border latency-sensitive workloads.",
+      title: "China Telecom CN2 GIA & CN2 Optimized VPS Stock | VPS Radar",
+      description: `Stock snapshot for ${enCnPlans.length} China Telecom CN2 GIA / CN2 (AS4809) low-jitter VPS plans across Los Angeles, Hong Kong, Tokyo, and Europe.`,
+      heading: "China Telecom CN2 GIA / CN2 Premium Routing VPS Stock",
+      sub: "Low-packet-loss enterprise China Telecom CN2 GIA / CN2 return routing across Los Angeles, Hong Kong, Tokyo, and Frankfurt. For AS9929 or CMIN2 routes, open the live workbench or related topic hubs.",
       plans: enCnPlans,
       faqs: [
         {
-          q: "What is the difference between CN2 GIA, AS9929, and CMIN2?",
-          a: "CN2 GIA (AS4809 59.43 nodes), CUII AS9929, and CMIN2 (AS58807) are the flagship low-congestion international backbones of China Telecom, China Unicom, and China Mobile respectively."
+          q: "What is the difference between CN2 GIA and standard 163 routing?",
+          a: "CN2 GIA (AS4809 59.43 nodes) uses China Telecom's dedicated low-congestion international plane with minimal peak-hour packet loss compared to standard ChinaNet 163."
         },
         {
           q: "How quickly do limited-edition CN2 GIA boxes restock?",
-          a: "Flagship annual plans from BandwagonHost and DMIT often sell out within minutes; our 20-minute crawler logs restock transitions automatically."
+          a: "Flagship annual plans from BandwagonHost and DMIT often sell out within minutes; our 20-minute crawler logs restock transitions automatically in the live workbench."
         }
       ]
     }
@@ -2365,6 +3537,7 @@ export function generateSeoAndGeoAssets(
       <section class="card">
         <h1 class="hero-title">${escapeHtml(enPage.heading)}</h1>
         <p class="hero-sub">${escapeHtml(enPage.sub)}</p>
+        <p class="snapshot-notice">Snapshot time: ${escapeHtml(updatedCstLabel)} (${escapeHtml(updatedLabel)}) · 快照时间: ${escapeHtml(updatedCstLabel)}，点击进入实时终端查看最新库存 — <a href="${escapeHtml(enPage.workbenchHref)}">Open Live Workbench →</a></p>
         <div class="kpi-grid">
           <div class="kpi"><div class="kpi-label">Tracked Providers</div><div class="kpi-val">${stats.providerCount}</div></div>
           <div class="kpi"><div class="kpi-label">Matching In-Stock</div><div class="kpi-val">${enPage.plans.length}</div></div>
@@ -2372,15 +3545,15 @@ export function generateSeoAndGeoAssets(
           <div class="kpi"><div class="kpi-label">Lowest Monthly Ref</div><div class="kpi-val">${escapeHtml(minCny ? `${formatCny(minCny)}/mo` : "See Cart")}</div></div>
         </div>
         <div class="cta-row">
-          <a class="btn-primary" href="${escapeHtml(siteHref)}">Open Interactive Live Workbench →</a>
+          <a class="btn-primary" href="${escapeHtml(enPage.workbenchHref)}">Open Interactive Live Workbench →</a>
           <a class="btn-outline" href="${escapeHtml(`${siteHref}en/residential-isp-vps/`)}">Dual-ISP Residential VPS</a>
-          <a class="btn-outline" href="${escapeHtml(`${siteHref}en/cn2-gia-vps/`)}">CN2 GIA / AS9929 VPS</a>
+          <a class="btn-outline" href="${escapeHtml(`${siteHref}en/cn2-gia-vps/`)}">CN2 GIA VPS</a>
           <a class="btn-outline" href="${escapeHtml(enPage.zhHref)}">切换中文版 (zh-CN)</a>
         </div>
       </section>
 
       <section class="card">
-        <h2 class="sec-title">Live Verified In-Stock Plans (Top 40)</h2>
+        <h2 class="sec-title">Snapshot Verified In-Stock Plans (Top 40)</h2>
         ${renderPlansTable(enPage.plans, { siteHref, showProvider: true, lang: "en", maxRows: 40 })}
       </section>
 
@@ -2395,8 +3568,7 @@ export function generateSeoAndGeoAssets(
       </section>
     `;
 
-    writePageFile(
-      outDir,
+    stageFile(
       enPage.relPath,
       renderHtmlShell({
         lang: "en",
@@ -2414,8 +3586,16 @@ export function generateSeoAndGeoAssets(
     );
   }
 
-  // 5) Enrich dist/index.html with JSON-LD, hreflang, and crawler-friendly <noscript>
-  enrichHomepageHtml(outDir, { siteHref, stats, updatedLabel });
+  // 5) Enrich dist/index.html with JSON-LD, hreflang, and crawler-friendly <noscript> (with CST timestamp)
+  const enrichedIndexHtml = buildEnrichedHomepageHtml(outDir, {
+    siteHref,
+    stats,
+    updatedLabel,
+    updatedCstLabel
+  });
+  if (enrichedIndexHtml !== null) {
+    stageFile("index.html", enrichedIndexHtml);
+  }
 
   // 6) Generate Real-Time GEO /llms.txt and /llms-full.txt
   const indexableTopics = topicResults
@@ -2427,13 +3607,17 @@ export function generateSeoAndGeoAssets(
       count: t.plans.length
     }));
 
-  writePageFile(
-    outDir,
+  stageFile(
     "llms.txt",
-    buildLlmsTxt({ siteHref, stats, updatedLabel, indexableTopics })
+    buildLlmsTxt({
+      siteHref,
+      stats,
+      updatedLabel,
+      indexableTopics,
+      supportsPulseEndpoint: includePulseEndpoint
+    })
   );
-  writePageFile(
-    outDir,
+  stageFile(
     "llms-full.txt",
     buildLlmsFullTxt({
       siteHref,
@@ -2441,24 +3625,30 @@ export function generateSeoAndGeoAssets(
       updatedLabel,
       availablePlans,
       providerBundles,
-      topicResults
+      topicResults,
+      supportsPulseEndpoint: includePulseEndpoint
     })
   );
 
-  // 7) Write sitemap.xml & AI-friendly robots.txt
-  writePageFile(outDir, "sitemap.xml", buildSitemapXml(sitemapUrls, lastmod));
-  writePageFile(outDir, "robots.txt", buildRobotsTxt(siteHref));
+  // 7) Stage sitemap.xml & AI-friendly robots.txt
+  stageFile("sitemap.xml", buildSitemapXml(sitemapUrls, lastmod));
+  stageFile("robots.txt", buildRobotsTxt(siteHref));
 
-  // 8) Optional IndexNow verification key file when INDEXNOW_KEY is configured
-  const cleanKey = String(indexNowKey || "").trim();
+  // 8) Optional IndexNow verification key file when INDEXNOW_KEY is configured (pre-validated above)
   if (cleanKey) {
-    if (!/^[a-zA-Z0-9-]{8,128}$/.test(cleanKey)) {
-      throw new Error("INDEXNOW_KEY must be 8-128 alphanumeric or hyphen characters");
+    const keyRelPath = `${cleanKey}.txt`;
+    const keyRelLower = keyRelPath.toLowerCase();
+    for (const existingRelPath of stagedFiles.keys()) {
+      if (existingRelPath.toLowerCase() === keyRelLower) {
+        throw new Error(
+          `Refusing to overwrite already-generated static file "${existingRelPath}" with IndexNow key file "${keyRelPath}"`
+        );
+      }
     }
-    writePageFile(outDir, `${cleanKey}.txt`, `${cleanKey}\n`);
+    stageFile(keyRelPath, `${cleanKey}\n`);
   }
 
-  return {
+  const summary = {
     siteHref,
     lastmod,
     providerPages: providerBundles.length,
@@ -2470,42 +3660,90 @@ export function generateSeoAndGeoAssets(
     englishPages: englishPages.length,
     sitemapUrlCount: new Set(sitemapUrls).size
   };
+
+  if (_prepareOnly) {
+    // Prepare & preflight ALL targets without mutating any public file yet (caller controls commit/rollback/finalize)
+    const tx = prepareStagedSeoCommit(outDir, stagedFiles, {
+      requireExistingOutDir: _requireExistingOutDir,
+      expectedOutDirStat: _expectedOutDirStat
+    });
+    return { ...summary, _tx: tx };
+  }
+
+  // Commit ALL validated pages & assets atomically via sibling temp staging directory inside outDir
+  commitStagedSeoFiles(outDir, stagedFiles, {
+    requireExistingOutDir: _requireExistingOutDir,
+    expectedOutDirStat: _expectedOutDirStat
+  });
+
+  return summary;
 }
 
 /**
  * Lightweight 20-minute runtime GEO refresher called by collector daemon on every snapshot publish.
  * Atomically writes fresh `llms.txt` and `llms-full.txt` into `targetDir` (e.g. `/var/lib/resnode-radar/data`)
- * so AI answer engines always retrieve live 20-minute inventory without rebuilding static frontend assets.
+ * so AI answer engines always retrieve live 20-minute inventory. When `seoDistDir` is provided and exists,
+ * also refreshes stock-bearing SEO HTML pages, structured data, and `sitemap.xml` from the same snapshot.
  */
 export function refreshLiveGeoFiles(
   targetDir,
   {
     siteUrl = process.env.SITE_URL || "https://vpsld.com/",
     productsPath = join(targetDir, "products.json"),
-    inventory = null
+    inventory = null,
+    liveSeoDir = null,
+    seoDistDir = null,
+    expectedSeoDistStat = null,
+    seoDistOptional = false,
+    faviconTemplateDir = null,
+    affiliateOverrides = null,
+    affiliateOverridesPath = null,
+    dataDir = undefined,
+    projectRootDir = projectRoot,
+    env = process.env,
+    indexNowKey = env?.INDEXNOW_KEY || "",
+    supportsPulseEndpoint = true
   } = {}
 ) {
+  const includePulseEndpoint = Boolean(supportsPulseEndpoint);
   const outDir = resolve(targetDir);
+  const effectiveDataDir = dataDir === undefined ? outDir : dataDir;
   const site = sanitizeSiteOrigin(siteUrl.endsWith("/") ? siteUrl : `${siteUrl}/`);
-  const siteHref = site.href;
-  mkdirSync(outDir, { recursive: true });
+  const siteHref = `${site.origin}/`;
+  const resolvedAffiliateOverrides = loadRuntimeAffiliateOverrides({
+    affiliateOverrides,
+    affiliateOverridesPath,
+    dataDir: effectiveDataDir,
+    projectRootDir,
+    env
+  });
 
-  const rawInventory =
-    inventory ??
-    (existsSync(productsPath)
-      ? JSON.parse(readFileSync(productsPath, "utf8"))
-      : null);
-  if (!rawInventory) return null;
+  let rawInventory;
+  if (inventory !== null && inventory !== undefined) {
+    rawInventory = inventory;
+  } else {
+    const resolvedProductsPath = resolve(productsPath);
+    if (!existsSync(resolvedProductsPath)) return null;
+    rawInventory = readJsonFileStrictNoLeak(resolvedProductsPath, "inventory snapshot");
+  }
 
-  const generatedAtIso =
-    rawInventory.publishedAt || rawInventory.generatedAt || new Date().toISOString();
-  const refNow = Date.parse(generatedAtIso) || Date.now();
+  // M9: Fail closed on empty or structurally invalid inventory (e.g. products: [{}]) BEFORE
+  // overwriting live llms.txt, llms-full.txt, or seoDistDir provider pages.
+  validateInventorySnapshot(rawInventory, {
+    allowEmptyFixture: false,
+    sourceLabel: "Inventory snapshot"
+  });
+
+  const rawTimestamp = rawInventory.publishedAt || rawInventory.generatedAt || "";
+  const parsedTs = Date.parse(String(rawTimestamp));
+  const generatedAtIso = new Date(parsedTs).toISOString();
+  const refNow = Date.parse(generatedAtIso);
   const lastmod = formatIsoDay(generatedAtIso);
   const updatedLabel = formatUtcReadable(generatedAtIso);
   const fxState = fxFreshness(rawInventory.exchangeRates, refNow);
   const eventIndex = buildEventIndex(rawInventory.events || []);
 
-  const normalizedRecords = (rawInventory.products || []).map((raw, idx) =>
+  const normalizedRecords = rawInventory.products.map((raw, idx) =>
     normalizeProduct(raw, idx, rawInventory.exchangeRates, eventIndex, refNow)
   );
   const availablePlans = normalizedRecords.filter(
@@ -2533,7 +3771,7 @@ export function refreshLiveGeoFiles(
       (p) => p.status === "available" || p.status === "unavailable"
     );
     const tagEval = evaluateProviderTags(provider, health.plans);
-    const affMeta = getAffiliateMeta(provider.id);
+    const affMeta = getAffiliateMeta(provider.id, resolvedAffiliateOverrides);
     const minCny = minMonthlyCny(currentPlans);
     return {
       provider,
@@ -2569,30 +3807,350 @@ export function refreshLiveGeoFiles(
       count: t.plans.length
     }));
 
-  const llmsShort = buildLlmsTxt({ siteHref, stats, updatedLabel, indexableTopics });
+  const llmsShort = buildLlmsTxt({
+    siteHref,
+    stats,
+    updatedLabel,
+    indexableTopics,
+    supportsPulseEndpoint: includePulseEndpoint
+  });
   const llmsFull = buildLlmsFullTxt({
     siteHref,
     stats,
     updatedLabel,
     availablePlans,
     providerBundles,
-    topicResults
+    topicResults,
+    supportsPulseEndpoint: includePulseEndpoint
   });
 
-  for (const [name, body] of [
-    ["llms.txt", llmsShort],
-    ["llms-full.txt", llmsFull]
-  ]) {
-    const dest = join(outDir, name);
-    mkdirSync(dirname(dest), { recursive: true });
-    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, body, "utf8");
-    renameSync(tmp, dest);
+  const effectiveOverridesForNested = resolvedAffiliateOverrides ?? {};
+  const resolvedLiveSeoDir = liveSeoDir ? resolve(liveSeoDir) : null;
+  const resolvedSeoDistDir = seoDistDir ? resolve(seoDistDir) : null;
+  const resolvedFaviconTemplateDir = faviconTemplateDir
+    ? resolve(faviconTemplateDir)
+    : resolvedSeoDistDir;
+
+  // Phase 1: Prepare & preflight ALL required targets (outDir llms*.txt, liveSeoDir, and required
+  // non-optional seoDistDir) BEFORE mutating a single public file in any target. Any read-only dir,
+  // immutable file, or directory collision fails here with ZERO partial exposure and ZERO splits.
+  const geoTargets = [
+    { name: "llms.txt", dest: join(outDir, "llms.txt"), body: llmsShort },
+    { name: "llms-full.txt", dest: join(outDir, "llms-full.txt"), body: llmsFull }
+  ];
+  const createdGeoOutDirs = [];
+  const stagedGeoFiles = [];
+  let liveSeoTx = null;
+  let distSeoTx = null;
+
+  const isRequiredSeoDist = Boolean(resolvedSeoDistDir && !seoDistOptional);
+  const liveIsRequiredSeoDist = Boolean(
+    isRequiredSeoDist && resolvedSeoDistDir === resolvedLiveSeoDir
+  );
+  const separateRequiredSeoDist = Boolean(
+    isRequiredSeoDist && resolvedSeoDistDir !== resolvedLiveSeoDir
+  );
+  let requiredDistStat = null;
+
+  try {
+    // 1a) Pin and prepare required seoDistDir FIRST (matching any caller-supplied expectedSeoDistStat
+    //     BEFORE reading faviconTemplateDir or staging liveSeoDir, including when SEO_DIST_DIR === liveSeoDir!).
+    if (isRequiredSeoDist) {
+      const distStat = statSync(resolvedSeoDistDir);
+      if (!distStat.isDirectory()) {
+        const err = new Error(`Required seoDistDir is not a directory: ${resolvedSeoDistDir}`);
+        err.code = "ENOTDIR";
+        throw err;
+      }
+      if (
+        expectedSeoDistStat &&
+        (distStat.dev !== expectedSeoDistStat.dev || distStat.ino !== expectedSeoDistStat.ino)
+      ) {
+        const err = new Error(`Required seoDistDir changed before refresh: ${resolvedSeoDistDir}`);
+        err.code = "ENOENT";
+        throw err;
+      }
+      requiredDistStat = distStat;
+      if (separateRequiredSeoDist) {
+        const prepared = generateSeoAndGeoAssets(resolvedSeoDistDir, {
+          siteUrl: siteHref,
+          inventory: rawInventory,
+          affiliateOverrides: effectiveOverridesForNested,
+          affiliateOverridesPath: null,
+          dataDir: effectiveDataDir,
+          projectRootDir,
+          env,
+          faviconTemplateDir: resolvedFaviconTemplateDir,
+          indexNowKey,
+          supportsPulseEndpoint: includePulseEndpoint,
+          _prepareOnly: true,
+          _requireExistingOutDir: true,
+          _expectedOutDirStat: distStat
+        });
+        distSeoTx = prepared._tx;
+      }
+    }
+
+    // 1b) Preflight outDir and stage llms.txt & llms-full.txt temp files.
+    if (statPathOrNull(outDir, { followSymlinks: true })) {
+      preflightWritableDir(outDir, { allowSymlink: true });
+    } else {
+      let ancestor = dirname(outDir);
+      while (ancestor && !statPathOrNull(ancestor, { followSymlinks: true })) {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+      preflightWritableDir(ancestor, { allowSymlink: true });
+      ensureDirTrackingNew(outDir, createdGeoOutDirs);
+    }
+    for (const { dest } of geoTargets) {
+      preflightTargetFile(dest);
+    }
+    for (const { dest, body } of geoTargets) {
+      const tmp = `${dest}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
+      writeFileSync(tmp, body, "utf8");
+      chmodSync(tmp, 0o644);
+      stagedGeoFiles.push({
+        tmp,
+        dest,
+        backup: null,
+        symlinkTarget: null,
+        existed: false,
+        committed: false
+      });
+    }
+
+    // 1c) Prepare liveSeoDir (enforcing pinned required dist identity when liveSeoDir === seoDistDir)
+    //     and re-verify separate distSeoTx pin after reading faviconTemplateDir.
+    if (resolvedLiveSeoDir) {
+      if (distSeoTx) {
+        distSeoTx.verifyPinned("before live staging");
+      }
+      const prepared = generateSeoAndGeoAssets(resolvedLiveSeoDir, {
+        siteUrl: siteHref,
+        inventory: rawInventory,
+        affiliateOverrides: effectiveOverridesForNested,
+        affiliateOverridesPath: null,
+        dataDir: effectiveDataDir,
+        projectRootDir,
+        env,
+        faviconTemplateDir: resolvedFaviconTemplateDir,
+        indexNowKey,
+        supportsPulseEndpoint: includePulseEndpoint,
+        _prepareOnly: true,
+        ...(liveIsRequiredSeoDist
+          ? { _requireExistingOutDir: true, _expectedOutDirStat: requiredDistStat }
+          : {})
+      });
+      liveSeoTx = prepared._tx;
+      if (distSeoTx) {
+        distSeoTx.verifyPinned("after live staging");
+      }
+    }
+  } catch (prepErr) {
+    distSeoTx?.abort();
+    liveSeoTx?.abort();
+    for (const item of stagedGeoFiles) {
+      try {
+        rmSync(item.tmp, { force: true });
+      } catch {
+        // Best-effort tmp cleanup
+      }
+    }
+    for (let i = createdGeoOutDirs.length - 1; i >= 0; i -= 1) {
+      try {
+        rmdirSync(createdGeoOutDirs[i]);
+      } catch {
+        // Leave non-empty directories intact
+      }
+    }
+    throw prepErr;
   }
-  return { generatedAtIso, availableCount: stats.availableCount };
+
+  // Phase 2: Transactionally commit liveSeoDir, required seoDistDir, and llms.txt / llms-full.txt.
+  // Backups remain intact until ALL required targets succeed so any unexpected mid-swap failure
+  // rolls back every earlier target cleanly (zero persistent split snapshots).
+  let liveSeoRefreshed = false;
+  let seoDistRefreshed = false;
+  try {
+    for (const item of stagedGeoFiles) {
+      let st = null;
+      try {
+        st = lstatSync(item.dest);
+      } catch (stErr) {
+        if (stErr?.code !== "ENOENT") throw stErr;
+      }
+      if (st) {
+        if (st.isDirectory()) {
+          const dirErr = new Error(`Cannot replace directory with file: ${item.dest}`);
+          dirErr.code = "EISDIR";
+          throw dirErr;
+        }
+        item.existed = true;
+        if (st.isSymbolicLink()) {
+          item.symlinkTarget = readlinkSync(item.dest);
+        } else {
+          const backup = `${item.dest}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.bak`;
+          if (st.isFile()) {
+            try {
+              linkSync(item.dest, backup);
+            } catch {
+              copyFileSync(item.dest, backup);
+              chmodSync(backup, st.mode & 0o777);
+            }
+          } else {
+            copyFileSync(item.dest, backup);
+            chmodSync(backup, st.mode & 0o777);
+          }
+          item.backup = backup;
+        }
+      }
+    }
+
+    // Commit required distSeoTx FIRST and re-verify pinned identity before every live swap
+    // so a vanished/replaced dist/ aborts BEFORE touching live data/seo or llms*.txt!
+    const pinnedDistTx = distSeoTx || (liveIsRequiredSeoDist ? liveSeoTx : null);
+    if (distSeoTx) {
+      distSeoTx.commit();
+      distSeoTx.verifyPinned("before live seo commit");
+    }
+    if (liveSeoTx) {
+      liveSeoTx.commit({
+        beforeEachSwap: distSeoTx
+          ? () => distSeoTx.verifyPinned("during live seo commit")
+          : null
+      });
+    }
+    if (pinnedDistTx) {
+      pinnedDistTx.verifyPinned("before live geo commit");
+    }
+    for (const item of stagedGeoFiles) {
+      if (pinnedDistTx) {
+        pinnedDistTx.verifyPinned("during live geo commit");
+      }
+      renameSync(item.tmp, item.dest);
+      item.committed = true;
+    }
+    if (pinnedDistTx) {
+      pinnedDistTx.verifyPinned("before finalize");
+    }
+
+    if (liveSeoTx) {
+      liveSeoTx.finalize();
+      liveSeoRefreshed = true;
+      if (liveIsRequiredSeoDist) {
+        seoDistRefreshed = true;
+      }
+    }
+    if (distSeoTx) {
+      distSeoTx.finalize();
+      seoDistRefreshed = true;
+    }
+    for (const item of stagedGeoFiles) {
+      if (item.backup) {
+        try {
+          rmSync(item.backup, { force: true });
+        } catch {
+          // Best-effort backup cleanup
+        }
+      }
+    }
+  } catch (commitErr) {
+    for (let i = stagedGeoFiles.length - 1; i >= 0; i -= 1) {
+      const item = stagedGeoFiles[i];
+      try {
+        if (item.committed) {
+          if (item.symlinkTarget !== null) {
+            const restoreLink = `${item.dest}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.restore`;
+            symlinkSync(item.symlinkTarget, restoreLink);
+            renameSync(restoreLink, item.dest);
+          } else if (item.backup && pathExistsNoFollow(item.backup)) {
+            try {
+              renameSync(item.backup, item.dest);
+            } catch {
+              rmSync(item.dest, { recursive: true, force: true });
+              renameSync(item.backup, item.dest);
+            }
+          } else if (!item.existed) {
+            rmSync(item.dest, { force: true });
+          }
+        }
+      } catch {
+        // Best-effort GEO rollback
+      }
+      try {
+        rmSync(item.tmp, { force: true });
+      } catch {
+        // Best-effort tmp cleanup
+      }
+      if (item.backup && pathExistsNoFollow(item.backup)) {
+        try {
+          rmSync(item.backup, { force: true });
+        } catch {
+          // Best-effort backup cleanup
+        }
+      }
+    }
+    liveSeoTx?.rollback();
+    distSeoTx?.rollback();
+    for (let i = createdGeoOutDirs.length - 1; i >= 0; i -= 1) {
+      try {
+        rmdirSync(createdGeoOutDirs[i]);
+      } catch {
+        // Leave non-empty directories intact
+      }
+    }
+    throw commitErr;
+  }
+
+  // Phase 3: Best-effort refresh of optional writable release dist/ (read-only dist/ under
+  // systemd ProtectSystem=strict is skipped cleanly because liveSeoDir already serves fresh SEO).
+  if (resolvedSeoDistDir && resolvedSeoDistDir !== resolvedLiveSeoDir && seoDistOptional) {
+    try {
+      if (existsSync(resolvedSeoDistDir)) {
+        generateSeoAndGeoAssets(resolvedSeoDistDir, {
+          siteUrl: siteHref,
+          inventory: rawInventory,
+          affiliateOverrides: effectiveOverridesForNested,
+          affiliateOverridesPath: null,
+          dataDir: effectiveDataDir,
+          projectRootDir,
+          env,
+          faviconTemplateDir: resolvedFaviconTemplateDir,
+          indexNowKey,
+          supportsPulseEndpoint: includePulseEndpoint,
+          _requireExistingOutDir: true
+        });
+        seoDistRefreshed = true;
+      }
+    } catch (distErr) {
+      const code = String(distErr?.code || "");
+      if (!["EACCES", "EPERM", "EROFS", "ENOENT", "ENOTDIR"].includes(code)) {
+        throw distErr;
+      }
+    }
+  }
+
+  return {
+    generatedAtIso,
+    availableCount: stats.availableCount,
+    seoRefreshed: liveSeoRefreshed || seoDistRefreshed,
+    liveSeoRefreshed,
+    seoDistRefreshed
+  };
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+function isDirectEntrypoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return pathToFileURL(resolve(process.argv[1])).href === metaUrl;
+  }
+}
+
+if (isDirectEntrypoint(import.meta.url)) {
   const summary = generateSeoAndGeoAssets(undefined, {
     siteUrl: process.env.SITE_URL || "https://vpsld.com/"
   });

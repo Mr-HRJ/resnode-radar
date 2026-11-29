@@ -3,10 +3,13 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -14,17 +17,21 @@ import {
   utimesSync,
   writeSync
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
+  CompactSnapshotSchema,
   DICT_VERSION,
   LatestPointerSchema,
   PublishJournalSchema,
+  SourceAuditSchema,
   assertLosslessParity,
   formatSnapshotId,
   projectToCompact
 } from "@resnode-radar/contracts";
 import { withPublishLock } from "../lock.js";
+import { timestampMs, trackEvents } from "../events/radar-events.js";
 import { validateMonitorPayload } from "../validate.js";
 
 export const SNAPSHOT_HARD_CEILING_BYTES = 20 * 1024 * 1024;
@@ -36,6 +43,772 @@ export function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+const realpathNative =
+  typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
+
+/**
+ * Resolves symlinks (and true on-disk filename casing via `realpathSync.native` on
+ * case-insensitive volumes like macOS APFS) on the deepest existing ancestor (and any
+ * dangling symlink hops) before re-attaching non-existent trailing path segments, so two
+ * paths targeting the same physical file compare equal across release symlinks, case
+ * variants, or before creation.
+ */
+export function canonicalizePath(targetPath) {
+  let current = resolve(targetPath);
+  const trailing = [];
+  let symlinkHops = 0;
+
+  while (true) {
+    try {
+      const real = realpathNative(current);
+      return trailing.length ? join(real, ...trailing.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        return trailing.length ? join(current, ...trailing.reverse()) : current;
+      }
+      if (err?.code === "ENOENT" && symlinkHops < 40) {
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            const linkTarget = readlinkSync(current);
+            const parentDir = dirname(current);
+            let linkBaseDir = parentDir;
+            try {
+              linkBaseDir = realpathNative(parentDir);
+            } catch {
+              linkBaseDir = parentDir;
+            }
+            current = resolve(linkBaseDir, linkTarget);
+            symlinkHops += 1;
+            continue;
+          }
+        } catch {
+          // Path is absent (not a dangling symlink) -> walk to parent
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return trailing.length ? join(current, ...trailing.reverse()) : current;
+      }
+      trailing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function flipAsciiCase(segment) {
+  let changed = false;
+  let out = "";
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    const lower = ch.toLowerCase();
+    const upper = ch.toUpperCase();
+    if (ch !== lower) {
+      out += lower;
+      changed = true;
+    } else if (ch !== upper) {
+      out += upper;
+      changed = true;
+    } else {
+      out += ch;
+    }
+  }
+  return changed ? out : null;
+}
+
+function findDeepestExistingPath(absPath) {
+  let current = resolve(absPath);
+  while (true) {
+    try {
+      lstatSync(current);
+      return current;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        return current;
+      }
+      const parent = dirname(current);
+      if (parent === current) return current;
+      current = parent;
+    }
+  }
+}
+
+function sameExistingInode(pathA, pathB) {
+  try {
+    const stA = statSync(pathA);
+    const stB = statSync(pathB);
+    return stA.dev === stB.dev && stA.ino === stB.ino;
+  } catch {
+    return false;
+  }
+}
+
+function isPathOnCaseInsensitiveFs(existingPath) {
+  let orig;
+  try {
+    orig = lstatSync(existingPath);
+  } catch {
+    return process.platform === "darwin" || process.platform === "win32";
+  }
+
+  let current = existingPath;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    let curStat;
+    let parentStat;
+    try {
+      curStat = lstatSync(current);
+      parentStat = lstatSync(parent);
+    } catch {
+      break;
+    }
+    if (curStat.dev !== orig.dev || parentStat.dev !== orig.dev) break;
+    const flipped = flipAsciiCase(basename(current));
+    if (flipped) {
+      try {
+        const flippedStat = lstatSync(join(parent, flipped));
+        return flippedStat.dev === curStat.dev && flippedStat.ino === curStat.ino;
+      } catch (err) {
+        if (err?.code === "ENOENT") return false;
+        return process.platform === "darwin" || process.platform === "win32";
+      }
+    }
+    current = parent;
+  }
+
+  if (orig.isDirectory()) {
+    try {
+      for (const entry of readdirSync(existingPath)) {
+        const flipped = flipAsciiCase(entry);
+        if (!flipped) continue;
+        const entryStat = lstatSync(join(existingPath, entry));
+        if (!entryStat.isDirectory() && entryStat.nlink !== 1) continue;
+        try {
+          const flippedStat = lstatSync(join(existingPath, flipped));
+          return flippedStat.dev === entryStat.dev && flippedStat.ino === entryStat.ino;
+        } catch (err) {
+          if (err?.code === "ENOENT") return false;
+          return process.platform === "darwin" || process.platform === "win32";
+        }
+      }
+    } catch {
+      // fall through to platform default
+    }
+  }
+
+  return process.platform === "darwin" || process.platform === "win32";
+}
+
+function sameExistingDirectoryInode(dirA, dirB) {
+  try {
+    const stA = statSync(dirA);
+    const stB = statSync(dirB);
+    return stA.isDirectory() && stB.isDirectory() && stA.dev === stB.dev && stA.ino === stB.ino;
+  } catch {
+    return false;
+  }
+}
+
+function isSameDirectoryPath(dirA, dirB) {
+  const canonA = canonicalizePath(dirA);
+  const canonB = canonicalizePath(dirB);
+  if (canonA === canonB) return true;
+  if (sameExistingDirectoryInode(dirA, dirB) || sameExistingDirectoryInode(canonA, canonB)) {
+    return true;
+  }
+  if (canonA.toLowerCase() === canonB.toLowerCase()) {
+    const ancestorA = findDeepestExistingPath(canonA);
+    const ancestorB = findDeepestExistingPath(canonB);
+    if (
+      (ancestorA === ancestorB || sameExistingDirectoryInode(ancestorA, ancestorB)) &&
+      isPathOnCaseInsensitiveFs(ancestorA)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether two paths refer to the exact same canonical directory entry (supporting
+ * parent directory symlinks such as `<release>/data/products.json` and same-directory case
+ * aliases on case-insensitive filesystems like APFS `data/PRODUCTS.JSON`), WITHOUT treating
+ * cross-path hard links or file symlinks at different directory entries as equal.
+ */
+export function isSameDirectoryEntryPath(pathA, pathB) {
+  if (typeof pathA !== "string" || !pathA.trim() || typeof pathB !== "string" || !pathB.trim()) {
+    return false;
+  }
+  const resA = resolve(pathA);
+  const resB = resolve(pathB);
+  if (resA === resB) return true;
+
+  const baseA = basename(resA);
+  const baseB = basename(resB);
+  const dirA = dirname(resA);
+  const dirB = dirname(resB);
+
+  if (baseA === baseB) {
+    return isSameDirectoryPath(dirA, dirB);
+  }
+  if (baseA.toLowerCase() === baseB.toLowerCase()) {
+    if (isSameDirectoryPath(dirA, dirB)) {
+      const probeDir = findDeepestExistingPath(canonicalizePath(dirA));
+      return isPathOnCaseInsensitiveFs(probeDir);
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when `aliasPath` is a regular file hard-linked to `targetPath` (`dev:ino`
+ * match) at a DIFFERENT directory entry (so atomic rename onto `targetPath` would break the
+ * link and leave `aliasPath` pointing at the stale inode).
+ */
+export function isHardLinkAliasToPath(aliasPath, targetPath) {
+  if (
+    typeof aliasPath !== "string" ||
+    !aliasPath.trim() ||
+    typeof targetPath !== "string" ||
+    !targetPath.trim()
+  ) {
+    return false;
+  }
+  if (isSameDirectoryEntryPath(aliasPath, targetPath)) {
+    return false;
+  }
+  try {
+    const stAlias = lstatSync(resolve(aliasPath));
+    if (stAlias.isSymbolicLink() || !stAlias.isFile()) return false;
+    const stTarget = lstatSync(resolve(targetPath));
+    if (stTarget.isSymbolicLink() || !stTarget.isFile()) return false;
+    return stAlias.dev === stTarget.dev && stAlias.ino === stTarget.ino;
+  } catch {
+    return false;
+  }
+}
+
+function isHardLinkedIntoDirectory(filePath, dirPath) {
+  let targetStat;
+  try {
+    targetStat = lstatSync(resolve(filePath));
+  } catch {
+    return false;
+  }
+  if (targetStat.isSymbolicLink() || !targetStat.isFile() || targetStat.nlink <= 1) {
+    return false;
+  }
+  const canonDir = canonicalizePath(dirPath);
+  let dirStat;
+  try {
+    dirStat = statSync(canonDir);
+  } catch {
+    return false;
+  }
+  if (!dirStat.isDirectory()) return false;
+
+  const visitedDirs = new Set([`${dirStat.dev}:${dirStat.ino}`]);
+  const stack = [canonDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const entryName of entries) {
+      const fullPath = join(dir, entryName);
+      let st;
+      try {
+        st = lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        const dirKey = `${st.dev}:${st.ino}`;
+        if (!visitedDirs.has(dirKey)) {
+          visitedDirs.add(dirKey);
+          stack.push(fullPath);
+        }
+      } else if (st.isFile() && st.dev === targetStat.dev && st.ino === targetStat.ino) {
+        if (!isSameDirectoryEntryPath(filePath, fullPath)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const PROTECTED_PROD_RELATIVE_FILES = [
+  "products.json",
+  "products.json.gz",
+  "fx.json",
+  "daemon-status.json",
+  "llms.txt",
+  "llms-full.txt",
+  ".publish.lock",
+  ".publish-locks.sqlite",
+  "v2/latest.json",
+  "v2/journal.json",
+  "v2/.pending-commit.json",
+  "state/collector.sqlite",
+  "state/collection.sqlite",
+  "state.sqlite",
+  "collection.sqlite",
+  "visits.sqlite"
+];
+
+const PROTECTED_PROD_SUBDIRS = [
+  "v2",
+  "snapshots",
+  "state",
+  "community",
+  "social",
+  ".staging",
+  ".quarantine"
+];
+
+/**
+ * Authoritative fail-closed guard for `MONITOR_OUTPUT` shared by `runner.js` and `daemon.js`.
+ *
+ * - For subset runs (`MONITOR_ONLY` set): refuses missing output, `products.json` (including
+ *   symlinks, hardlinks, and case variants), AND any path inside or hard-linked into canonical
+ *   production data directories (`v2/**`, `snapshots/**`, `state/**`, `fx.json`, `community/**`,
+ *   `social/**`, etc.).
+ * - For full runs (`MONITOR_ONLY` unset): refuses file symlinks, refuses hard-linked output
+ *   aliases to `products.json` (while preserving canonical publishes when an external backup
+ *   hard link exists), allows canonical `products.json` (including directory symlinks and
+ *   same-directory case variants on case-insensitive FS), and refuses non-canonical outputs
+ *   targeting any file inside or hard-linked into canonical production data directories.
+ */
+export function assertSafeMonitorOutputPath({
+  outputPath,
+  rawOutput = "",
+  canonicalProductsPath,
+  prodDataDirs = [],
+  isSubsetCrawl = false
+} = {}) {
+  const resolvedCanonicalProducts = resolve(canonicalProductsPath);
+  const resolvedOutput = resolve(outputPath);
+  const uniqueProdDirs = [
+    ...new Set(
+      [dirname(resolvedCanonicalProducts), ...prodDataDirs]
+        .filter((d) => typeof d === "string" && d.trim().length > 0)
+        .map((d) => resolve(d))
+    )
+  ];
+  const canonicalProductsCandidates = uniqueProdDirs.map((d) => join(d, "products.json"));
+
+  const targetsAnyProductionArtifact = () =>
+    uniqueProdDirs.some(
+      (prodDir) =>
+        isPathWithinDirectory(resolvedOutput, prodDir) ||
+        PROTECTED_PROD_SUBDIRS.some((sub) =>
+          isPathWithinDirectory(resolvedOutput, join(prodDir, sub))
+        ) ||
+        PROTECTED_PROD_RELATIVE_FILES.some((rel) =>
+          isSameFileOrCanonicalPath(resolvedOutput, join(prodDir, rel))
+        ) ||
+        isHardLinkedIntoDirectory(resolvedOutput, prodDir)
+    );
+
+  if (isSubsetCrawl) {
+    const trimmedRaw = typeof rawOutput === "string" ? rawOutput.trim() : "";
+    if (
+      !trimmedRaw ||
+      canonicalProductsCandidates.some((p) => isSameFileOrCanonicalPath(resolvedOutput, p))
+    ) {
+      throw new Error(
+        "MONITOR_ONLY requires a non-production MONITOR_OUTPUT to protect the full snapshot"
+      );
+    }
+    if (targetsAnyProductionArtifact()) {
+      throw new Error(
+        `MONITOR_ONLY requires a non-production MONITOR_OUTPUT outside production data directory (${resolvedOutput})`
+      );
+    }
+    assertNotSymlinkFile(resolvedOutput, "output file");
+    return { isCanonicalProductionOutput: false };
+  }
+
+  assertNotSymlinkFile(resolvedOutput, "output file");
+
+  if (isSameDirectoryEntryPath(resolvedOutput, resolvedCanonicalProducts)) {
+    return { isCanonicalProductionOutput: true };
+  }
+
+  if (canonicalProductsCandidates.some((p) => isHardLinkAliasToPath(resolvedOutput, p))) {
+    throw new Error(
+      `Refusing to publish through hard-linked output alias ${resolvedOutput}; point MONITOR_OUTPUT/MONITOR_DATA_DIR to the canonical products.json path (${resolvedCanonicalProducts})`
+    );
+  }
+
+  if (targetsAnyProductionArtifact()) {
+    throw new Error(
+      `Refusing to write non-canonical MONITOR_OUTPUT inside production data directory (${resolvedOutput}); write to an isolated path outside production data/ or point MONITOR_OUTPUT to ${resolvedCanonicalProducts}`
+    );
+  }
+
+  return { isCanonicalProductionOutput: false };
+}
+
+/**
+ * Authoritatively checks whether two paths refer to the same physical file or target path,
+ * handling symlinks, hardlinks (via kernel `dev:ino`), case-insensitive filesystems
+ * (e.g. macOS APFS `data/PRODUCTS.JSON` vs `data/products.json`), and not-yet-created files.
+ */
+export function isSameFileOrCanonicalPath(pathA, pathB) {
+  if (typeof pathA !== "string" || !pathA.trim() || typeof pathB !== "string" || !pathB.trim()) {
+    return false;
+  }
+  const canonA = canonicalizePath(pathA);
+  const canonB = canonicalizePath(pathB);
+  if (canonA === canonB) return true;
+
+  if (sameExistingInode(pathA, pathB) || sameExistingInode(canonA, canonB)) {
+    return true;
+  }
+
+  const dirA = dirname(canonA);
+  const dirB = dirname(canonB);
+  const baseA = basename(canonA);
+  const baseB = basename(canonB);
+
+  if (baseA === baseB && sameExistingInode(dirA, dirB)) {
+    return true;
+  }
+
+  if (baseA.toLowerCase() === baseB.toLowerCase()) {
+    if (dirA === dirB || sameExistingInode(dirA, dirB)) {
+      const probeDir = findDeepestExistingPath(dirA);
+      if (isPathOnCaseInsensitiveFs(probeDir)) {
+        return true;
+      }
+    }
+  }
+
+  if (canonA.toLowerCase() === canonB.toLowerCase()) {
+    const ancestorA = findDeepestExistingPath(canonA);
+    const ancestorB = findDeepestExistingPath(canonB);
+    if (
+      (ancestorA === ancestorB || sameExistingInode(ancestorA, ancestorB)) &&
+      isPathOnCaseInsensitiveFs(ancestorA)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isPathWithinDirectory(targetPath, dirPath) {
+  if (
+    typeof targetPath !== "string" ||
+    !targetPath.trim() ||
+    typeof dirPath !== "string" ||
+    !dirPath.trim()
+  ) {
+    return false;
+  }
+  const canonTarget = canonicalizePath(targetPath);
+  const canonDir = canonicalizePath(dirPath);
+  if (isSameFileOrCanonicalPath(canonTarget, canonDir)) return true;
+  let current = dirname(canonTarget);
+  while (true) {
+    if (isSameFileOrCanonicalPath(current, canonDir)) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/**
+ * Fails closed if the final path component itself is a symlink (preserving support for
+ * legitimate parent directory symlinks such as `<release>/data -> /var/lib/resnode-radar/data`).
+ */
+export function assertNotSymlinkFile(filePath, label = "output file") {
+  if (typeof filePath !== "string" || !filePath.trim()) return;
+  const resolved = resolve(filePath);
+  let st;
+  try {
+    st = lstatSync(resolved);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw new Error(`Failed to inspect ${label} ${resolved}: ${err?.message || err}`, {
+      cause: err
+    });
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to write through symlinked ${label} ${resolved}`);
+  }
+}
+
+function hasProductionPublishRecordInSqlite(dbPath, busyTimeoutMs = 2_000) {
+  let st;
+  try {
+    st = statSync(dbPath);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return false;
+    throw new Error(`Failed to inspect SQLite state DB ${dbPath}: ${err?.message || err}`, {
+      cause: err
+    });
+  }
+  if (!st.isFile() || st.size === 0) {
+    return false;
+  }
+  const safeBusy = Math.max(50, Math.min(30_000, Math.round(Number(busyTimeoutMs) || 2_000)));
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout = ${safeBusy}; PRAGMA query_only = ON;`);
+    const tables = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'runs')")
+        .all()
+        .map((row) => row?.name)
+    );
+    if (tables.has("meta")) {
+      const metaRow = db
+        .prepare("SELECT value FROM meta WHERE key = 'last_committed_publish'")
+        .get();
+      if (metaRow !== undefined && metaRow !== null) {
+        return true;
+      }
+    }
+    if (tables.has("runs")) {
+      const runRows = db
+        .prepare(
+          "SELECT summary FROM runs WHERE summary IS NOT NULL ORDER BY started_at DESC LIMIT 50"
+        )
+        .all();
+      for (const row of runRows) {
+        if (typeof row?.summary !== "string" || !row.summary.trim()) continue;
+        try {
+          const parsed = JSON.parse(row.summary);
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof parsed.snapshotId === "string" &&
+            parsed.snapshotId.length > 0 &&
+            typeof parsed.v1Sha256 === "string" &&
+            /^[0-9a-f]{64}$/.test(parsed.v1Sha256)
+          ) {
+            return true;
+          }
+        } catch {
+          // ignore non-JSON summaries when probing for production publish records
+        }
+      }
+    }
+    return false;
+  } catch (err) {
+    throw new Error(
+      `Failed to inspect SQLite state DB ${dbPath} for subset isolation: ${err?.message || err}`,
+      { cause: err }
+    );
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+}
+
+/**
+ * Ensures a subset/non-production SQLite state DB path is strictly isolated from
+ * production data directories and active production SQLite databases.
+ */
+export function assertIsolatedSubsetStateDbPath({
+  stateDbPath,
+  prodDataDirs = [],
+  runKind = "subset",
+  sqliteBusyTimeoutMs = 2_000
+} = {}) {
+  if (typeof stateDbPath !== "string" || !stateDbPath.trim() || stateDbPath.trim() === ":memory:") {
+    return;
+  }
+  const resolvedStateDb = resolve(stateDbPath);
+  const uniqueProdDirs = [
+    ...new Set(
+      prodDataDirs
+        .filter((d) => typeof d === "string" && d.trim().length > 0)
+        .map((d) => resolve(d))
+    )
+  ];
+
+  const refuseProdDb = () => {
+    throw new Error(
+      `Refusing to write ${runKind} collection state into production data directory/SQLite DB ${resolvedStateDb}; set MONITOR_STATE_DB to an isolated non-production file`
+    );
+  };
+
+  for (const prodDir of uniqueProdDirs) {
+    if (
+      isPathWithinDirectory(resolvedStateDb, prodDir) ||
+      isHardLinkedIntoDirectory(resolvedStateDb, prodDir)
+    ) {
+      refuseProdDb();
+    }
+    const canonProdDir = canonicalizePath(prodDir);
+    const candidateDbPaths = [
+      resolveStateDbPath({ dataDir: prodDir }),
+      join(prodDir, "state/collector.sqlite"),
+      join(prodDir, "state/collection.sqlite"),
+      join(prodDir, "state.sqlite"),
+      join(prodDir, "collection.sqlite"),
+      join(canonProdDir, "state/collector.sqlite"),
+      join(canonProdDir, "state/collection.sqlite"),
+      join(canonProdDir, "state.sqlite"),
+      join(canonProdDir, "collection.sqlite"),
+      join(dirname(canonProdDir), "state/collection.sqlite"),
+      join(dirname(canonProdDir), "state/collector.sqlite")
+    ].filter(Boolean);
+
+    try {
+      const pending = readPendingCommit(prodDir);
+      if (pending?.pending?.stateDbPath) {
+        candidateDbPaths.push(pending.pending.stateDbPath);
+      }
+    } catch {
+      // ignore pending marker errors when building candidate list
+    }
+
+    for (const candidateDb of candidateDbPaths) {
+      if (isSameFileOrCanonicalPath(resolvedStateDb, candidateDb)) {
+        refuseProdDb();
+      }
+    }
+  }
+
+  if (hasProductionPublishRecordInSqlite(resolvedStateDb, sqliteBusyTimeoutMs)) {
+    refuseProdDb();
+  }
+
+  assertNotSymlinkFile(resolvedStateDb, "state database");
+}
+
+export function hasPathOrAccessError(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return false;
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    return err?.code !== "ENOENT" && err?.code !== "ENOTDIR";
+  }
+}
+
+export function resolveStateDbPath({
+  stateDbPath = null,
+  dataDir = null,
+  env = null,
+  cwd = process.cwd()
+} = {}) {
+  const explicit = typeof stateDbPath === "string" ? stateDbPath.trim() : "";
+  if (explicit) {
+    return explicit === ":memory:" ? null : resolve(cwd, explicit);
+  }
+  const fromEnv = typeof env?.MONITOR_STATE_DB === "string" ? env.MONITOR_STATE_DB.trim() : "";
+  if (fromEnv) {
+    return fromEnv === ":memory:" ? null : resolve(cwd, fromEnv);
+  }
+  return dataDir ? join(resolve(cwd, dataDir), "state/collector.sqlite") : null;
+}
+
+export function resolvePublishedSiblingPaths({
+  outputPath,
+  dataDir = null,
+  stateDbPath = null,
+  checkV2Siblings = undefined
+}) {
+  const resolvedOutput = resolve(outputPath);
+  const resolvedDataDir = dataDir ? resolve(dataDir) : null;
+  const shouldCheckV2 =
+    typeof checkV2Siblings === "boolean"
+      ? checkV2Siblings
+      : Boolean(
+          resolvedDataDir &&
+            isSameFileOrCanonicalPath(resolvedOutput, join(resolvedDataDir, "products.json"))
+        );
+
+  const siblings = [`${resolvedOutput}.gz`];
+  if (shouldCheckV2 && resolvedDataDir) {
+    siblings.push(
+      join(resolvedDataDir, "v2/latest.json"),
+      join(resolvedDataDir, "v2/journal.json"),
+      join(resolvedDataDir, "snapshots"),
+      join(resolvedDataDir, "state/collector.sqlite"),
+      join(resolvedDataDir, "state/collection.sqlite"),
+      join(resolvedDataDir, "state.sqlite"),
+      join(resolvedDataDir, "collection.sqlite")
+    );
+  }
+  const explicitStateDb = resolveStateDbPath({ stateDbPath });
+  if (explicitStateDb) {
+    siblings.push(explicitStateDb);
+  }
+  return [...new Set(siblings)];
+}
+
+/**
+ * Shared fail-closed baseline JSON reader used by startup, subset pre-write check,
+ * and `publishBatch`. Rejects non-ENOENT OS read errors unconditionally, and rejects
+ * malformed JSON or non-plain-object JSON (e.g. `[]`, `null`, primitives) whenever
+ * ANY published sibling (`.gz`, `v2/*`, `snapshots/`, or SQLite state DB) exists.
+ */
+export function readBaselineJsonFailClosed({
+  outputPath,
+  dataDir = null,
+  stateDbPath = null,
+  checkV2Siblings = undefined,
+  label = "previous monitor snapshot",
+  existingBytes = undefined
+}) {
+  let bytes = existingBytes;
+  if (bytes === undefined) {
+    try {
+      bytes = readFileSync(outputPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { exists: false, bytes: null, sha256: null, payload: null, parseError: null };
+      }
+      throw new Error(`Failed to read ${label} ${outputPath}: ${err?.message || err}`, {
+        cause: err
+      });
+    }
+  }
+  if (bytes === null) {
+    return { exists: false, bytes: null, sha256: null, payload: null, parseError: null };
+  }
+
+  const sha256 = sha256Hex(bytes);
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("baseline snapshot must be a JSON object");
+    }
+    return { exists: true, bytes, sha256, payload: parsed, parseError: null };
+  } catch (parseErr) {
+    const siblingPaths = resolvePublishedSiblingPaths({
+      outputPath,
+      dataDir,
+      stateDbPath,
+      checkV2Siblings
+    });
+    if (siblingPaths.some((p) => hasPathOrAccessError(p))) {
+      throw new Error(
+        `Corrupt baseline JSON at ${outputPath}: ${parseErr.message} (existing published state/.gz preserved; refusing to overwrite)`,
+        { cause: parseErr }
+      );
+    }
+    return { exists: true, bytes, sha256: null, payload: null, parseError: parseErr };
+  }
+}
+
 export function fsyncDir(dirPath) {
   const fd = openSync(dirPath, "r");
   try {
@@ -43,6 +816,18 @@ export function fsyncDir(dirPath) {
   } finally {
     closeSync(fd);
   }
+}
+
+export function writeAllSync(fd, buf, writeFn = writeSync) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = writeFn(fd, buf, offset, buf.length - offset);
+    if (!Number.isInteger(written) || written <= 0) {
+      throw new Error(`Short write: writeSync made zero progress (${offset}/${buf.length} bytes)`);
+    }
+    offset += written;
+  }
+  return offset;
 }
 
 export function atomicWriteAndSync(targetPath, content, mtimeDate = null) {
@@ -54,16 +839,25 @@ export function atomicWriteAndSync(targetPath, content, mtimeDate = null) {
 
   const fd = openSync(tmpPath, "wx", 0o644);
   try {
-    writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  if (mtimeDate instanceof Date && Number.isFinite(mtimeDate.getTime())) {
-    utimesSync(tmpPath, mtimeDate, mtimeDate);
+    try {
+      writeAllSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (mtimeDate instanceof Date && Number.isFinite(mtimeDate.getTime())) {
+      utimesSync(tmpPath, mtimeDate, mtimeDate);
+    }
+    renameSync(tmpPath, resolvedTarget);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore if already removed or renamed
+    }
+    throw err;
   }
 
-  renameSync(tmpPath, resolvedTarget);
   fsyncDir(dir);
   return bytes;
 }
@@ -97,24 +891,45 @@ function writeSyncedJsonAndGzip(jsonPath, data, mtimeDate = new Date()) {
   const gzBytes = createVerifiedGzip(jsonBytes, jsonPath);
 
   const gzPath = `${jsonPath}.gz`;
-  for (const [path, buf] of [
-    [jsonPath, jsonBytes],
-    [gzPath, gzBytes]
-  ]) {
-    const fd = openSync(path, "wx", 0o644);
-    try {
-      writeSync(fd, buf);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+  const created = [];
+  try {
+    for (const [path, buf] of [
+      [jsonPath, jsonBytes],
+      [gzPath, gzBytes]
+    ]) {
+      const fd = openSync(path, "wx", 0o644);
+      created.push(path);
+      try {
+        writeAllSync(fd, buf);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      utimesSync(path, mtimeDate, mtimeDate);
     }
-    utimesSync(path, mtimeDate, mtimeDate);
+  } catch (err) {
+    for (const path of created) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    throw err;
   }
 
   return { jsonBytes, gzBytes };
 }
 
-export function verifyPublishedSnapDir(snapDir, expectedSnapId, expectedSnapshotSha256 = null) {
+export function verifyPublishedSnapDir(snapDir, expectedSnapId, expectedSnapshotSha256OrOptions = null) {
+  const opts =
+    typeof expectedSnapshotSha256OrOptions === "string"
+      ? { expectedSnapshotSha256: expectedSnapshotSha256OrOptions }
+      : expectedSnapshotSha256OrOptions && typeof expectedSnapshotSha256OrOptions === "object"
+        ? expectedSnapshotSha256OrOptions
+        : {};
+  const { expectedSnapshotSha256 = null, expectedV1Sha256 = null, v1Payload = null } = opts;
+
   try {
     const snapJsonPath = join(snapDir, "snapshot.json");
     const snapGzPath = `${snapJsonPath}.gz`;
@@ -124,22 +939,607 @@ export function verifyPublishedSnapDir(snapDir, expectedSnapId, expectedSnapshot
     if (expectedSnapshotSha256 && sha256Hex(snapBytes) !== expectedSnapshotSha256) return false;
     if (!gunzipSync(readFileSync(snapGzPath)).equals(snapBytes)) return false;
 
-    const compact = JSON.parse(snapBytes.toString("utf8"));
-    if (compact.schemaVersion !== 2 || compact.snapshotId !== expectedSnapId) return false;
+    const compact = CompactSnapshotSchema.parse(JSON.parse(snapBytes.toString("utf8")));
+    if (
+      compact.schemaVersion !== 2 ||
+      compact.dictVersion !== DICT_VERSION ||
+      compact.snapshotId !== expectedSnapId
+    ) {
+      return false;
+    }
+    if (expectedV1Sha256 && compact.v1Sha256 !== expectedV1Sha256) return false;
 
-    for (const sourceId of Object.keys(compact.sources || {})) {
+    const compactProductsBySource = new Map();
+    for (const prod of compact.products || []) {
+      if (!prod?.sourceId || !prod?.id) return false;
+      if (!compactProductsBySource.has(prod.sourceId)) {
+        compactProductsBySource.set(prod.sourceId, new Set());
+      }
+      compactProductsBySource.get(prod.sourceId).add(prod.id);
+    }
+
+    const expectedProductsBySource = new Map();
+    if (v1Payload) {
+      if (
+        compact.generatedAt !== v1Payload.generatedAt ||
+        compact.publishedAt !== (v1Payload.publishedAt || v1Payload.generatedAt) ||
+        compact.products.length !== v1Payload.products.length ||
+        compact.sourceCount !== v1Payload.sourceCount
+      ) {
+        return false;
+      }
+
+      for (const prod of v1Payload.products) {
+        if (!expectedProductsBySource.has(prod.sourceId)) {
+          expectedProductsBySource.set(prod.sourceId, new Map());
+        }
+        expectedProductsBySource.get(prod.sourceId).set(prod.id, prod);
+      }
+
+      const compactSourceIds = Object.keys(compact.sources || {});
+      if (compactSourceIds.length !== expectedProductsBySource.size) return false;
+      for (const sourceId of expectedProductsBySource.keys()) {
+        if (!Object.hasOwn(compact.sources, sourceId)) return false;
+      }
+
+      assertLosslessParity(v1Payload, snapBytes);
+    }
+
+    const sourceIds = Object.keys(compact.sources || {});
+    if (
+      sourceIds.length === 0 ||
+      sourceIds.length !== compact.sourceCount ||
+      sourceIds.length !== compactProductsBySource.size
+    ) {
+      return false;
+    }
+
+    for (const sourceId of sourceIds) {
       const aJson = join(snapDir, "audit", `${sourceId}.json`);
       const aGz = `${aJson}.gz`;
       if (!existsSync(aJson) || !existsSync(aGz)) return false;
       const aBytes = readFileSync(aJson);
       if (!gunzipSync(readFileSync(aGz)).equals(aBytes)) return false;
-      const aParsed = JSON.parse(aBytes.toString("utf8"));
-      if (aParsed.snapshotId !== expectedSnapId || aParsed.sourceId !== sourceId) return false;
+      const aParsed = SourceAuditSchema.parse(JSON.parse(aBytes.toString("utf8")));
+      if (
+        aParsed.snapshotId !== expectedSnapId ||
+        aParsed.sourceId !== sourceId ||
+        aParsed.generatedAt !== compact.generatedAt
+      ) {
+        return false;
+      }
+      const auditRecords = aParsed.records || {};
+      const auditRecordIds = Object.keys(auditRecords);
+      const compactIds = compactProductsBySource.get(sourceId);
+      if (!compactIds || auditRecordIds.length !== compactIds.size) return false;
+      for (const id of compactIds) {
+        if (!Object.hasOwn(auditRecords, id) || auditRecords[id]?.id !== id) return false;
+      }
+      if (v1Payload) {
+        const expectedMap = expectedProductsBySource.get(sourceId);
+        if (!expectedMap || auditRecordIds.length !== expectedMap.size) return false;
+        for (const [id, prod] of expectedMap.entries()) {
+          if (!Object.hasOwn(auditRecords, id)) return false;
+          const rec = auditRecords[id];
+          if (
+            rec?.id !== prod.id ||
+            rec?.status !== prod.status ||
+            rec?.evidence !== prod.evidence
+          ) {
+            return false;
+          }
+        }
+      }
     }
     return true;
   } catch {
     return false;
   }
+}
+
+const PENDING_COMMIT_FILENAME = ".pending-commit.json";
+
+function pendingCommitPath(dataDir) {
+  return join(dataDir, "v2", PENDING_COMMIT_FILENAME);
+}
+
+function stagedV1Paths(dataDir, snapId) {
+  const file = `.staged-v1-${snapId}.json`;
+  const gzFile = `${file}.gz`;
+  const v2Dir = join(dataDir, "v2");
+  return {
+    file,
+    gzFile,
+    jsonPath: join(v2Dir, file),
+    gzPath: join(v2Dir, gzFile)
+  };
+}
+
+function readOptionalFileSync(filePath, encoding = null, label = "file") {
+  try {
+    return encoding ? readFileSync(filePath, encoding) : readFileSync(filePath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw new Error(
+      `Failed to read ${label} ${filePath}: ${err?.message || err}`,
+      { cause: err }
+    );
+  }
+}
+
+function removeFileIfExistsAndSync(filePath) {
+  if (!filePath) return false;
+  const resolved = resolve(filePath);
+  try {
+    unlinkSync(resolved);
+    fsyncDir(dirname(resolved));
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+function promoteStagedFileAtomic(stagedPath, targetPath, fallbackBytes, mtimeDate = null) {
+  const resolvedTarget = resolve(targetPath);
+  mkdirSync(dirname(resolvedTarget), { recursive: true });
+  if (stagedPath && existsSync(stagedPath)) {
+    const resolvedStaged = resolve(stagedPath);
+    try {
+      renameSync(resolvedStaged, resolvedTarget);
+      fsyncDir(dirname(resolvedTarget));
+      if (dirname(resolvedStaged) !== dirname(resolvedTarget)) {
+        fsyncDir(dirname(resolvedStaged));
+      }
+      return;
+    } catch (err) {
+      if (err?.code !== "EXDEV") throw err;
+      atomicWriteAndSync(resolvedTarget, fallbackBytes, mtimeDate);
+      removeFileIfExistsAndSync(resolvedStaged);
+      return;
+    }
+  }
+  atomicWriteAndSync(resolvedTarget, fallbackBytes, mtimeDate);
+}
+
+function writePendingCommit(dataDir, entry) {
+  const record = {
+    schemaVersion: 2,
+    ...entry,
+    updatedAt: new Date().toISOString()
+  };
+  atomicWriteAndSync(pendingCommitPath(dataDir), `${JSON.stringify(record, null, 2)}\n`);
+  return record;
+}
+
+function hasPendingCommitMarker(dataDir) {
+  try {
+    statSync(pendingCommitPath(dataDir));
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    return true;
+  }
+}
+
+function readPendingCommit(dataDir) {
+  const markerPath = pendingCommitPath(dataDir);
+  let raw;
+  try {
+    raw = readFileSync(markerPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { absent: true, corrupt: false, pending: null };
+    }
+    throw new Error(
+      `Failed to read pending commit marker ${markerPath}: ${err?.message || err}`,
+      { cause: err }
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { absent: false, corrupt: true, pending: null };
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.schemaVersion !== 2 ||
+    !["prepared", "state_committed"].includes(parsed.state) ||
+    typeof parsed.snapId !== "string" ||
+    !parsed.snapId ||
+    parsed.snapId.includes("..") ||
+    parsed.snapId.includes("/") ||
+    parsed.snapId.includes("\\") ||
+    typeof parsed.v1Sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(parsed.v1Sha256) ||
+    typeof parsed.generatedAt !== "string" ||
+    !parsed.generatedAt ||
+    typeof parsed.stagedV1File !== "string" ||
+    basename(parsed.stagedV1File) !== parsed.stagedV1File ||
+    !parsed.stagedV1File.startsWith(".staged-v1-") ||
+    !parsed.stagedV1File.endsWith(".json") ||
+    (parsed.stateDbPath !== undefined &&
+      parsed.stateDbPath !== null &&
+      typeof parsed.stateDbPath !== "string")
+  ) {
+    return { absent: false, corrupt: true, pending: null };
+  }
+  const v2Dir = join(dataDir, "v2");
+  const stagedV1Path = join(v2Dir, parsed.stagedV1File);
+  const stagedV1GzPath = `${stagedV1Path}.gz`;
+  return {
+    absent: false,
+    corrupt: false,
+    pending: {
+      ...parsed,
+      stagedV1Path,
+      stagedV1GzPath
+    }
+  };
+}
+
+function cleanupPendingCommit(dataDir, pending = null) {
+  let changed = false;
+  if (pending?.stagedV1Path) {
+    changed = removeFileIfExistsAndSync(pending.stagedV1Path) || changed;
+  }
+  if (pending?.stagedV1GzPath) {
+    changed = removeFileIfExistsAndSync(pending.stagedV1GzPath) || changed;
+  }
+  changed = removeFileIfExistsAndSync(pendingCommitPath(dataDir)) || changed;
+  return changed;
+}
+
+function checkSqliteCommittedPublish(dbPath, { snapshotId, v1Sha256, busyTimeoutMs = 5_000 }) {
+  if (!dbPath || !snapshotId || !v1Sha256) return false;
+  try {
+    statSync(dbPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw new Error(
+      `Failed to stat SQLite state DB at ${dbPath} for pending publish ${snapshotId}: ${err?.message || err}`,
+      { cause: err }
+    );
+  }
+  const safeBusy = Math.max(50, Math.min(30_000, Math.round(Number(busyTimeoutMs) || 5_000)));
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec(`PRAGMA busy_timeout = ${safeBusy}; PRAGMA query_only = ON;`);
+    const tables = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'runs')")
+        .all()
+        .map((row) => row?.name)
+    );
+    let malformedError = null;
+    if (tables.has("meta")) {
+      const metaRow = db
+        .prepare("SELECT value FROM meta WHERE key = 'last_committed_publish'")
+        .get();
+      if (metaRow !== undefined && metaRow !== null) {
+        if (typeof metaRow.value !== "string" || !metaRow.value.trim()) {
+          malformedError = new Error(
+            `Malformed meta.last_committed_publish in ${dbPath}: empty or non-string value`
+          );
+        } else {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(metaRow.value);
+          } catch (parseErr) {
+            malformedError = new Error(
+              `Malformed JSON in meta.last_committed_publish in ${dbPath}: ${parseErr?.message || parseErr}`,
+              { cause: parseErr }
+            );
+          }
+          if (!malformedError) {
+            if (
+              !parsed ||
+              typeof parsed !== "object" ||
+              Array.isArray(parsed) ||
+              typeof parsed.snapshotId !== "string" ||
+              !parsed.snapshotId ||
+              typeof parsed.v1Sha256 !== "string" ||
+              !/^[0-9a-f]{64}$/.test(parsed.v1Sha256)
+            ) {
+              malformedError = new Error(
+                `Malformed meta.last_committed_publish in ${dbPath}: expected JSON object with non-empty string snapshotId and 64-hex v1Sha256`
+              );
+            } else if (parsed.snapshotId === snapshotId && parsed.v1Sha256 === v1Sha256) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    if (tables.has("runs")) {
+      const runCols = new Set(
+        db.prepare("PRAGMA table_info(runs)").all().map((c) => c?.name)
+      );
+      const hasFinishedAt = runCols.has("finished_at");
+      const runRows = db
+        .prepare(
+          hasFinishedAt
+            ? "SELECT finished_at, summary FROM runs ORDER BY started_at DESC"
+            : "SELECT summary FROM runs ORDER BY started_at DESC"
+        )
+        .all();
+      for (const row of runRows) {
+        if (row?.summary === null || row?.summary === undefined) {
+          if (hasFinishedAt && (row.finished_at === null || row.finished_at === undefined)) {
+            continue;
+          }
+          malformedError =
+            malformedError ||
+            new Error(`Malformed runs.summary in ${dbPath}: missing summary value`);
+          continue;
+        }
+        if (typeof row.summary !== "string") {
+          malformedError =
+            malformedError ||
+            new Error(`Malformed runs.summary in ${dbPath}: non-string summary value`);
+          continue;
+        }
+        if (!row.summary.trim()) {
+          malformedError =
+            malformedError ||
+            new Error(`Malformed runs.summary in ${dbPath}: empty summary value`);
+          continue;
+        }
+        let parsed = null;
+        try {
+          parsed = JSON.parse(row.summary);
+        } catch (parseErr) {
+          malformedError =
+            malformedError ||
+            new Error(
+              `Malformed JSON in runs.summary in ${dbPath}: ${parseErr?.message || parseErr}`,
+              { cause: parseErr }
+            );
+          continue;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          malformedError =
+            malformedError ||
+            new Error(`Malformed runs.summary in ${dbPath}: expected JSON object`);
+          continue;
+        }
+        if (parsed.snapshotId === snapshotId && parsed.v1Sha256 === v1Sha256) {
+          return true;
+        }
+        const hasSnapshotIdProp = Object.hasOwn(parsed, "snapshotId");
+        const hasV1Sha256Prop = Object.hasOwn(parsed, "v1Sha256");
+        const validSnapshotId =
+          typeof parsed.snapshotId === "string" && parsed.snapshotId.length > 0;
+        const validV1Sha256 =
+          typeof parsed.v1Sha256 === "string" && /^[0-9a-f]{64}$/.test(parsed.v1Sha256);
+        if ((hasSnapshotIdProp || hasV1Sha256Prop) && (!validSnapshotId || !validV1Sha256)) {
+          malformedError =
+            malformedError ||
+            new Error(
+              `Malformed runs.summary in ${dbPath}: invalid publish metadata (expected non-empty string snapshotId and 64-hex v1Sha256)`
+            );
+          continue;
+        }
+      }
+    }
+    if (malformedError) {
+      throw malformedError;
+    }
+    return false;
+  } catch (err) {
+    throw new Error(
+      `Failed to verify SQLite commit record at ${dbPath} for pending publish ${snapshotId}: ${err?.message || err}`,
+      { cause: err }
+    );
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+}
+
+/**
+ * Resolves any interrupted 2-phase SQLite+publish transaction recorded in
+ * `data/v2/.pending-commit.json`. Must be called inside `.publish.lock`.
+ */
+async function reconcilePendingCommitUnlocked({
+  dataDir,
+  v1OutputPath,
+  stateDbPath = null,
+  isStateCommitted = null,
+  sqliteBusyTimeoutMs = 5_000,
+  logger = console
+}) {
+  const markerPath = pendingCommitPath(dataDir);
+  try {
+    statSync(markerPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { action: "none" };
+    }
+    throw new Error(
+      `Failed to stat pending commit marker ${markerPath}: ${err?.message || err}`,
+      { cause: err }
+    );
+  }
+
+  const markerResult = readPendingCommit(dataDir);
+  if (markerResult.absent) {
+    return { action: "none" };
+  }
+  if (markerResult.corrupt || !markerResult.pending) {
+    removeFileIfExistsAndSync(markerPath);
+    return { action: "cleaned_corrupt" };
+  }
+  const pending = markerResult.pending;
+
+  // If products.json already contains this exact committed payload, just remove leftover staging files.
+  // Fail closed on any non-ENOENT OS read error (e.g. EACCES/EIO) so an unreadable newer baseline
+  // can NEVER have its rollback-timestamp guard bypassed and be overwritten by an older batch.
+  let existingV1Payload = null;
+  const existingBytes = readOptionalFileSync(v1OutputPath, null, "v1 baseline");
+  if (existingBytes !== null) {
+    if (sha256Hex(existingBytes) === pending.v1Sha256) {
+      cleanupPendingCommit(dataDir, pending);
+      return { action: "already_promoted", snapId: pending.snapId };
+    }
+    try {
+      existingV1Payload = JSON.parse(existingBytes.toString("utf8"));
+    } catch {
+      existingV1Payload = null;
+    }
+  }
+
+  let stateCommitted = pending.state === "state_committed";
+  if (!stateCommitted && pending.state === "prepared") {
+    if (typeof isStateCommitted === "function") {
+      stateCommitted = Boolean(
+        await isStateCommitted({
+          snapshotId: pending.snapId,
+          v1Sha256: pending.v1Sha256,
+          generatedAt: pending.generatedAt
+        })
+      );
+    } else {
+      const candidateDbPaths = [
+        ...new Set(
+          [pending.stateDbPath, stateDbPath]
+            .filter((p) => typeof p === "string" && p.trim().length > 0)
+            .map((p) => resolve(p))
+        )
+      ];
+      for (const candidateDbPath of candidateDbPaths) {
+        if (
+          checkSqliteCommittedPublish(candidateDbPath, {
+            snapshotId: pending.snapId,
+            v1Sha256: pending.v1Sha256,
+            busyTimeoutMs: sqliteBusyTimeoutMs
+          })
+        ) {
+          stateCommitted = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!stateCommitted) {
+    // SQLite commit never completed -> discard staged v1 and keep prior published inventory untouched.
+    cleanupPendingCommit(dataDir, pending);
+    return { action: "aborted_uncommitted", snapId: pending.snapId };
+  }
+
+  // SQLite state ALREADY committed -> verify staged v1 payload and roll forward!
+  let stagedBytes;
+  try {
+    stagedBytes = readFileSync(pending.stagedV1Path);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      logger.warn?.(
+        `[reconcile] Committed pending publish ${pending.snapId} missing staged v1 file; skipping roll-forward`
+      );
+      cleanupPendingCommit(dataDir, pending);
+      return { action: "missing_staged_v1", snapId: pending.snapId };
+    }
+    throw new Error(
+      `Failed to read staged v1 payload ${pending.stagedV1Path} for committed pending publish ${pending.snapId}: ${err?.message || err}`,
+      { cause: err }
+    );
+  }
+
+  let stagedPayload;
+  try {
+    if (sha256Hex(stagedBytes) !== pending.v1Sha256) {
+      throw new Error("Staged v1 SHA-256 mismatch");
+    }
+    stagedPayload = JSON.parse(stagedBytes.toString("utf8"));
+    const errors = validateMonitorPayload(stagedPayload);
+    if (errors.length > 0) {
+      throw new Error(`Invalid staged v1 payload: ${errors[0]}`);
+    }
+    if (formatSnapshotId(stagedPayload.generatedAt, pending.v1Sha256) !== pending.snapId) {
+      throw new Error("Staged v1 snapshotId mismatch");
+    }
+  } catch (err) {
+    logger.warn?.(
+      `[reconcile] Staged v1 payload for ${pending.snapId} failed integrity check (${err.message}); discarding`
+    );
+    cleanupPendingCommit(dataDir, pending);
+    return { action: "invalid_staged_v1", snapId: pending.snapId };
+  }
+
+  // Guard against rolling backward if a strictly newer v1 baseline already landed on disk.
+  const stagedMs = timestampMs(stagedPayload.generatedAt);
+  const existingMs = timestampMs(existingV1Payload?.generatedAt);
+  if (Number.isFinite(stagedMs) && Number.isFinite(existingMs) && stagedMs < existingMs) {
+    cleanupPendingCommit(dataDir, pending);
+    return { action: "skipped_older", snapId: pending.snapId };
+  }
+
+  const mtimeDate = new Date(
+    Date.parse(stagedPayload.publishedAt || stagedPayload.generatedAt) || Date.now()
+  );
+  assertNotSymlinkFile(v1OutputPath, "output file");
+  assertNotSymlinkFile(`${v1OutputPath}.gz`, "gzip sidecar");
+  promoteStagedFileAtomic(pending.stagedV1Path, v1OutputPath, stagedBytes, mtimeDate);
+
+  assertNotSymlinkFile(`${v1OutputPath}.gz`, "gzip sidecar");
+  if (existsSync(pending.stagedV1GzPath) && isGzipMatchingBytes(pending.stagedV1GzPath, stagedBytes)) {
+    const stagedGzBytes = readFileSync(pending.stagedV1GzPath);
+    promoteStagedFileAtomic(pending.stagedV1GzPath, `${v1OutputPath}.gz`, stagedGzBytes, mtimeDate);
+  } else {
+    writeVerifiedGzipSidecar(v1OutputPath, stagedBytes, mtimeDate);
+    removeFileIfExistsAndSync(pending.stagedV1GzPath);
+  }
+
+  const expectedSnapDir = join(dataDir, "snapshots", pending.snapId);
+  const snapDirValid = verifyPublishedSnapDir(expectedSnapDir, pending.snapId, {
+    expectedSnapshotSha256: pending.snapshotSha256 || null,
+    expectedV1Sha256: pending.v1Sha256,
+    v1Payload: stagedPayload
+  });
+
+  if (snapDirValid) {
+    const actualSnapshotSha256 = sha256Hex(readFileSync(join(expectedSnapDir, "snapshot.json")));
+    writeLatestPointer(dataDir, {
+      snapId: pending.snapId,
+      v1Sha256: pending.v1Sha256,
+      generatedAt: stagedPayload.generatedAt,
+      publishedAt: stagedPayload.publishedAt || stagedPayload.generatedAt
+    });
+    writeJournal(dataDir, {
+      snapId: pending.snapId,
+      generatedAt: stagedPayload.generatedAt,
+      v1Sha256: pending.v1Sha256,
+      snapshotSha256: actualSnapshotSha256,
+      state: "completed"
+    });
+  } else {
+    writeJournal(dataDir, {
+      snapId: pending.snapId,
+      generatedAt: stagedPayload.generatedAt,
+      v1Sha256: pending.v1Sha256,
+      ...(pending.snapshotSha256 ? { snapshotSha256: pending.snapshotSha256 } : {}),
+      state: "v1_committed"
+    });
+  }
+
+  removeFileIfExistsAndSync(markerPath);
+  logger.log?.(`[reconcile] Rolled forward committed state -> ${pending.snapId}`);
+  return {
+    action: "rolled_forward",
+    snapId: pending.snapId,
+    v1Sha256: pending.v1Sha256,
+    payload: stagedPayload
+  };
 }
 
 function writeJournal(dataDir, entry) {
@@ -236,6 +1636,8 @@ export function publishVerifiedSnapDir({
   generatedAt,
   stagingDir,
   snapshotSha256,
+  v1Payload = null,
+  forceReplace = false,
   onQuarantined
 }) {
   const snapshotsRoot = join(dataDir, "snapshots");
@@ -249,7 +1651,14 @@ export function publishVerifiedSnapDir({
     return { reused: false, quarantined: null };
   }
 
-  if (verifyPublishedSnapDir(finalDir, snapId, snapshotSha256)) {
+  if (
+    !forceReplace &&
+    verifyPublishedSnapDir(finalDir, snapId, {
+      expectedSnapshotSha256: snapshotSha256,
+      expectedV1Sha256: v1Sha256,
+      v1Payload
+    })
+  ) {
     rmSync(stagingDir, { recursive: true, force: true });
     fsyncDir(dirname(stagingDir));
     return { reused: true, quarantined: null };
@@ -321,17 +1730,51 @@ export function collectGarbageUnlocked(
 ) {
   let journalCompleted = true;
   const journalPath = join(dataDir, "v2/journal.json");
-  if (existsSync(journalPath)) {
+  try {
+    const rawJournal = readFileSync(journalPath, "utf8");
+    const j = JSON.parse(rawJournal);
+    journalCompleted = j.state === "completed";
+  } catch (err) {
+    journalCompleted = err?.code === "ENOENT";
+  }
+  if (!journalCompleted || hasPendingCommitMarker(dataDir)) return { removedSnapshots: 0 };
+
+  const latestPath = join(dataDir, "v2/latest.json");
+  const latestText = readOptionalFileSync(latestPath, "utf8", "v2/latest.json");
+  let latestActiveSnapId = null;
+  if (latestText !== null) {
+    let parsedLatest;
     try {
-      const j = JSON.parse(readFileSync(journalPath, "utf8"));
-      journalCompleted = j.state === "completed";
-    } catch {
-      journalCompleted = false;
+      parsedLatest = LatestPointerSchema.parse(JSON.parse(latestText));
+    } catch (err) {
+      throw new Error(
+        `Cannot run garbage collection with corrupt v2/latest.json (${latestPath}): ${err?.message || err}`,
+        { cause: err }
+      );
+    }
+    if (parsedLatest.mode === "v2") {
+      const expectedSnapshotPath = `data/snapshots/${parsedLatest.snapshotId}/snapshot.json`;
+      const expectedAuditDirPath = `data/snapshots/${parsedLatest.snapshotId}/audit`;
+      if (
+        parsedLatest.snapshotPath !== expectedSnapshotPath ||
+        parsedLatest.auditDirPath !== expectedAuditDirPath
+      ) {
+        throw new Error(
+          `Cannot run garbage collection with inconsistent v2/latest.json (${latestPath}): snapshotId "${parsedLatest.snapshotId}" disagrees with snapshotPath "${parsedLatest.snapshotPath}" or auditDirPath "${parsedLatest.auditDirPath}"`
+        );
+      }
+      latestActiveSnapId = parsedLatest.snapshotId;
     }
   }
-  if (!journalCompleted) return { removedSnapshots: 0 };
 
-  const keep = new Set([activeSnapId, ...protectedSnapIds].filter(Boolean));
+  const resolvedActiveSnapId =
+    typeof activeSnapId === "string" && activeSnapId.trim()
+      ? activeSnapId.trim()
+      : latestActiveSnapId;
+
+  const keep = new Set(
+    [resolvedActiveSnapId, latestActiveSnapId, ...protectedSnapIds].filter(Boolean)
+  );
   const snapshotsRoot = join(dataDir, "snapshots");
   let removedSnapshots = 0;
 
@@ -382,7 +1825,224 @@ export function collectGarbageUnlocked(
     if (changed) fsyncDir(dir);
   }
 
+  // Clean up any orphaned staged v1 files inside data/v2 once journal is completed
+  const v2Dir = join(dataDir, "v2");
+  if (existsSync(v2Dir)) {
+    let changedV2 = false;
+    for (const entry of readdirSync(v2Dir)) {
+      if (
+        (entry.startsWith(".staged-v1-") && (entry.endsWith(".json") || entry.endsWith(".json.gz"))) ||
+        entry === PENDING_COMMIT_FILENAME
+      ) {
+        try {
+          rmSync(join(v2Dir, entry), { force: true });
+          changedV2 = true;
+        } catch {
+          // ignore concurrent disappearance
+        }
+      }
+    }
+    if (changedV2) fsyncDir(v2Dir);
+  }
+
   return { removedSnapshots };
+}
+
+function canonicalObservationKey(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalObservationKey(v)).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalObservationKey(value[k])}`).join(",")}}`;
+}
+
+/**
+ * Harvests surviving valid `observations` per `(sourceId, productId)` from BOTH
+ * `snapDir/audit/<sourceId>.json` AND `snapDir/audit/<sourceId>.json.gz`, unioning
+ * valid records from both files alongside optional caller-supplied observations so
+ * healthy siblings and `.json.gz`-only survivors never lose observation history
+ * during snapshot repair.
+ */
+function harvestObservationsFromSnapDir(snapDir, v1Payload, extraObservations = null) {
+  const expectedSourceByProductId = new Map();
+  const expectedSourceIds = new Set();
+  for (const prod of v1Payload?.products ?? []) {
+    if (prod?.id && prod?.sourceId) {
+      expectedSourceByProductId.set(prod.id, prod.sourceId);
+      expectedSourceIds.add(prod.sourceId);
+    }
+  }
+
+  const out = new Map();
+  const mergeList = (productId, items) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const existing = out.get(productId) || [];
+    const seen = new Set(existing.map((entry) => canonicalObservationKey(entry)));
+    for (const item of items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const serialized = canonicalObservationKey(item);
+      if (seen.has(serialized)) continue;
+      seen.add(serialized);
+      existing.push(item);
+    }
+    if (existing.length > 0) {
+      existing.sort((a, b) => String(b?.at || "").localeCompare(String(a?.at || "")));
+      out.set(productId, existing);
+    }
+  };
+
+  const auditDir = join(snapDir, "audit");
+  if (existsSync(auditDir)) {
+    for (const sourceId of expectedSourceIds) {
+      const jsonPath = join(auditDir, `${sourceId}.json`);
+      const gzPath = `${jsonPath}.gz`;
+      for (const readCandidate of [
+        () => (existsSync(jsonPath) ? JSON.parse(readFileSync(jsonPath, "utf8")) : null),
+        () => (existsSync(gzPath) ? JSON.parse(gunzipSync(readFileSync(gzPath)).toString("utf8")) : null)
+      ]) {
+        let parsed = null;
+        try {
+          parsed = readCandidate();
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || typeof parsed !== "object" || !parsed.records || typeof parsed.records !== "object") {
+          continue;
+        }
+        if (parsed.sourceId && parsed.sourceId !== sourceId) continue;
+        for (const [productId, rec] of Object.entries(parsed.records)) {
+          if (expectedSourceByProductId.get(productId) !== sourceId) continue;
+          mergeList(productId, rec?.observations);
+        }
+      }
+    }
+  }
+
+  if (extraObservations instanceof Map) {
+    for (const [productId, list] of extraObservations.entries()) {
+      if (!expectedSourceByProductId.has(productId)) continue;
+      mergeList(productId, list);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Zero-downtime atomic in-place repair for an active snapshot directory pointed
+ * to by `v2/latest.json`. Stages verified files first, then atomically replaces
+ * missing/corrupt audit shards and (only if needed) `snapshot.json` via temp +
+ * fsync + rename(2) without ever unlinking or quarantining the active directory.
+ */
+function repairActiveSnapDirInPlace(finalDir, stagingDir, mtimeDate, hooks = {}) {
+  const stagedAuditDir = join(stagingDir, "audit");
+  const liveAuditDir = join(finalDir, "audit");
+
+  try {
+    if (existsSync(liveAuditDir) && !lstatSync(liveAuditDir).isDirectory()) {
+      rmSync(liveAuditDir, { recursive: true, force: true });
+    }
+    mkdirSync(liveAuditDir, { recursive: true });
+
+    const stagedEntries = readdirSync(stagedAuditDir);
+    const stagedShardJsons = stagedEntries.filter((name) => name.endsWith(".json"));
+    const expectedAuditFiles = new Set();
+
+    for (const shardFile of stagedShardJsons) {
+      const gzFile = `${shardFile}.gz`;
+      expectedAuditFiles.add(shardFile);
+      expectedAuditFiles.add(gzFile);
+
+      const stagedBytes = readFileSync(join(stagedAuditDir, shardFile));
+      const stagedGzBytes = readFileSync(join(stagedAuditDir, gzFile));
+      const livePath = join(liveAuditDir, shardFile);
+      const liveGzPath = join(liveAuditDir, gzFile);
+
+      let shardMatches = false;
+      try {
+        if (existsSync(livePath) && existsSync(liveGzPath)) {
+          const liveBytes = readFileSync(livePath);
+          shardMatches =
+            liveBytes.equals(stagedBytes) && isGzipMatchingBytes(liveGzPath, stagedBytes);
+        }
+      } catch {
+        shardMatches = false;
+      }
+
+      if (!shardMatches) {
+        if (typeof hooks.beforeShardRepair === "function") {
+          hooks.beforeShardRepair({ shardFile, livePath, finalDir });
+        }
+        atomicWriteAndSync(livePath, stagedBytes, mtimeDate);
+        atomicWriteAndSync(liveGzPath, stagedGzBytes, mtimeDate);
+      }
+    }
+
+    // Remove stray non-expected audit shard files left behind in liveAuditDir
+    let removedStray = false;
+    for (const existingName of readdirSync(liveAuditDir)) {
+      if (existingName.startsWith(".") || expectedAuditFiles.has(existingName)) continue;
+      if (existingName.endsWith(".json") || existingName.endsWith(".json.gz")) {
+        try {
+          rmSync(join(liveAuditDir, existingName), { recursive: true, force: true });
+          removedStray = true;
+        } catch {
+          // ignore concurrent removal
+        }
+      }
+    }
+    if (removedStray) fsyncDir(liveAuditDir);
+
+    const stagedSnapBytes = readFileSync(join(stagingDir, "snapshot.json"));
+    const stagedSnapGzBytes = readFileSync(join(stagingDir, "snapshot.json.gz"));
+    const liveSnapPath = join(finalDir, "snapshot.json");
+    const liveSnapGzPath = `${liveSnapPath}.gz`;
+
+    let snapMatches = false;
+    try {
+      if (existsSync(liveSnapPath) && existsSync(liveSnapGzPath)) {
+        const liveSnapBytes = readFileSync(liveSnapPath);
+        snapMatches =
+          liveSnapBytes.equals(stagedSnapBytes) &&
+          isGzipMatchingBytes(liveSnapGzPath, stagedSnapBytes);
+      }
+    } catch {
+      snapMatches = false;
+    }
+
+    if (!snapMatches) {
+      if (typeof hooks.beforeSnapshotRepair === "function") {
+        hooks.beforeSnapshotRepair({ liveSnapPath, finalDir });
+      }
+      atomicWriteAndSync(liveSnapPath, stagedSnapBytes, mtimeDate);
+      atomicWriteAndSync(liveSnapGzPath, stagedSnapGzBytes, mtimeDate);
+    }
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+    try {
+      fsyncDir(dirname(stagingDir));
+    } catch {
+      // ignore if staging parent missing
+    }
+  }
+}
+
+function resolveCanonicalV1Target(dataDir, v1OutputPath, operation = "publish") {
+  assertNotSymlinkFile(v1OutputPath, "output file");
+  const canonicalDataDir = canonicalizePath(dataDir);
+  const canonicalV1Path = join(canonicalDataDir, "products.json");
+  if (isHardLinkAliasToPath(v1OutputPath, canonicalV1Path)) {
+    throw new Error(
+      `Refusing to ${operation} through hard-linked output alias ${resolve(v1OutputPath)}; point MONITOR_OUTPUT/MONITOR_DATA_DIR to the canonical products.json path (${canonicalV1Path})`
+    );
+  }
+  if (!isSameDirectoryEntryPath(v1OutputPath, canonicalV1Path)) {
+    throw new Error(
+      `Refusing to ${operation} v2 state with mismatched v1 output path ${resolve(v1OutputPath)} (expected ${canonicalV1Path})`
+    );
+  }
+  assertNotSymlinkFile(canonicalV1Path, "output file");
+  assertNotSymlinkFile(`${canonicalV1Path}.gz`, "gzip sidecar");
+  return { canonicalDataDir, canonicalV1Path };
 }
 
 /**
@@ -393,22 +2053,62 @@ export function collectGarbageUnlocked(
 export async function reconcilePublishedState({
   dataDir = "data",
   v1OutputPath = join(dataDir, "products.json"),
+  stateDbPath = null,
+  isStateCommitted = null,
+  observationsByProduct = null,
+  sqliteBusyTimeoutMs = 5_000,
   logger = console,
   hooks = {}
 } = {}) {
   const lockPath = join(dataDir, ".publish.lock");
   return withPublishLock(lockPath, async () => {
-    if (!existsSync(v1OutputPath)) {
+    const { canonicalDataDir, canonicalV1Path } = resolveCanonicalV1Target(
+      dataDir,
+      v1OutputPath,
+      "reconcile"
+    );
+    const activeDataDir = canonicalDataDir;
+    // Respect explicit v1-fallback rollback mode if set intentionally by rollback.sh.
+    // Check before any 2PC pending-commit roll-forward so rollback mode is never overwritten.
+    // Fail closed on any non-ENOENT OS read error (EACCES/EIO/etc.) so an unreadable pointer
+    // can NEVER bypass v1-fallback and promote a pending v2 batch or recreate products.json.gz.
+    const latestPath = join(activeDataDir, "v2/latest.json");
+    let isV1Fallback = false;
+    const initialLatestRaw = readOptionalFileSync(latestPath, "utf8", "v2 latest pointer");
+    if (initialLatestRaw !== null) {
+      try {
+        const rawLatest = JSON.parse(initialLatestRaw);
+        if (rawLatest?.mode === "v1-fallback") {
+          isV1Fallback = true;
+        }
+      } catch {
+        // Corrupt latest.json -> proceed to repair below
+      }
+    }
+
+    let rolledForwardPending = false;
+    if (!isV1Fallback) {
+      const pendingRecovery = await reconcilePendingCommitUnlocked({
+        dataDir: activeDataDir,
+        v1OutputPath: canonicalV1Path,
+        stateDbPath,
+        isStateCommitted: isStateCommitted ?? hooks.isStateCommitted ?? null,
+        sqliteBusyTimeoutMs,
+        logger
+      });
+      rolledForwardPending = pendingRecovery.action === "rolled_forward";
+    }
+
+    const v1Bytes = readOptionalFileSync(canonicalV1Path, null, "v1 baseline");
+    if (v1Bytes === null) {
       return { action: "no_v1_baseline" };
     }
 
-    let v1Bytes;
     let v1Payload;
     try {
-      v1Bytes = readFileSync(v1OutputPath);
       v1Payload = JSON.parse(v1Bytes.toString("utf8"));
     } catch (err) {
-      logger.warn?.(`[reconcile] Unable to parse ${v1OutputPath}: ${err.message}`);
+      logger.warn?.(`[reconcile] Unable to parse ${canonicalV1Path}: ${err.message}`);
       return { action: "invalid_v1_baseline" };
     }
 
@@ -418,102 +2118,170 @@ export async function reconcilePublishedState({
       return { action: "invalid_v1_baseline", errors: v1Errors };
     }
 
-    // Respect explicit v1-fallback rollback mode if set intentionally by rollback.sh.
     // Never recreate products.json.gz while legacy v1 writer owns products.json, and
     // purge any leftover .gz sidecar so gzip_static endpoints cannot serve stale v2 data.
-    const latestPath = join(dataDir, "v2/latest.json");
-    if (existsSync(latestPath)) {
-      try {
-        const rawLatest = JSON.parse(readFileSync(latestPath, "utf8"));
-        if (rawLatest?.mode === "v1-fallback") {
-          removeGzipSidecarIfExists(v1OutputPath);
-          return { action: "v1_fallback_preserved", baseline: v1Payload };
-        }
-      } catch {
-        // Corrupt latest.json -> proceed to repair below
-      }
+    if (isV1Fallback) {
+      removeGzipSidecarIfExists(canonicalV1Path);
+      return { action: "v1_fallback_preserved", baseline: v1Payload };
     }
 
     const mtimeDate = new Date(
       Date.parse(v1Payload.publishedAt || v1Payload.generatedAt) || Date.now()
     );
     let repairedV1Gzip = false;
-    if (!isGzipMatchingBytes(`${v1OutputPath}.gz`, v1Bytes)) {
-      writeVerifiedGzipSidecar(v1OutputPath, v1Bytes, mtimeDate);
+    if (!isGzipMatchingBytes(`${canonicalV1Path}.gz`, v1Bytes)) {
+      assertNotSymlinkFile(`${canonicalV1Path}.gz`, "gzip sidecar");
+      writeVerifiedGzipSidecar(canonicalV1Path, v1Bytes, mtimeDate);
       repairedV1Gzip = true;
     }
 
     const actualV1Sha256 = sha256Hex(v1Bytes);
     const expectedSnapId = formatSnapshotId(v1Payload.generatedAt, actualV1Sha256);
-    const expectedSnapDir = join(dataDir, "snapshots", expectedSnapId);
+    const expectedSnapDir = join(activeDataDir, "snapshots", expectedSnapId);
+    const expectedPublishedAt = v1Payload.publishedAt || v1Payload.generatedAt;
+    const expectedSnapshotPath = `data/snapshots/${expectedSnapId}/snapshot.json`;
+    const expectedAuditDirPath = `data/snapshots/${expectedSnapId}/audit`;
 
     let latestValid = false;
-    if (existsSync(latestPath)) {
+    let latestPointsToExpectedSnapDir = false;
+    const latestText = readOptionalFileSync(latestPath, "utf8", "v2 latest pointer");
+    if (latestText !== null) {
       try {
-        const parsedLatest = LatestPointerSchema.parse(JSON.parse(readFileSync(latestPath, "utf8")));
+        const parsedLatest = LatestPointerSchema.parse(JSON.parse(latestText));
+        latestPointsToExpectedSnapDir =
+          parsedLatest.mode === "v2" &&
+          (parsedLatest.snapshotId === expectedSnapId ||
+            parsedLatest.snapshotPath === expectedSnapshotPath);
         latestValid =
           parsedLatest.mode === "v2" &&
+          parsedLatest.dictVersion === DICT_VERSION &&
           parsedLatest.snapshotId === expectedSnapId &&
-          parsedLatest.v1Sha256 === actualV1Sha256;
+          parsedLatest.v1Sha256 === actualV1Sha256 &&
+          parsedLatest.generatedAt === v1Payload.generatedAt &&
+          parsedLatest.publishedAt === expectedPublishedAt &&
+          parsedLatest.snapshotPath === expectedSnapshotPath &&
+          parsedLatest.auditDirPath === expectedAuditDirPath;
       } catch {
         latestValid = false;
+        latestPointsToExpectedSnapDir = false;
       }
     }
 
-    const dirValid = verifyPublishedSnapDir(expectedSnapDir, expectedSnapId);
-    let journalValid = false;
-    const journalPath = join(dataDir, "v2/journal.json");
-    if (existsSync(journalPath)) {
+    const journalPath = join(activeDataDir, "v2/journal.json");
+    let journalRecord = null;
+    const journalText = readOptionalFileSync(journalPath, "utf8", "publish journal");
+    if (journalText !== null) {
       try {
-        const j = JSON.parse(readFileSync(journalPath, "utf8"));
-        journalValid = j?.state === "completed" && j?.snapId === expectedSnapId;
+        journalRecord = PublishJournalSchema.parse(JSON.parse(journalText));
       } catch {
-        journalValid = false;
+        journalRecord = null;
       }
     }
 
-    if (latestValid && dirValid) {
+    const expectedSnapshotSha256 =
+      journalRecord &&
+      journalRecord.snapId === expectedSnapId &&
+      journalRecord.v1Sha256 === actualV1Sha256 &&
+      typeof journalRecord.snapshotSha256 === "string"
+        ? journalRecord.snapshotSha256
+        : null;
+
+    const dirValid = verifyPublishedSnapDir(expectedSnapDir, expectedSnapId, {
+      expectedSnapshotSha256,
+      expectedV1Sha256: actualV1Sha256,
+      v1Payload
+    });
+    let actualSnapshotSha256 = null;
+    if (dirValid) {
+      try {
+        actualSnapshotSha256 = sha256Hex(readFileSync(join(expectedSnapDir, "snapshot.json")));
+      } catch {
+        actualSnapshotSha256 = null;
+      }
+    }
+    const journalValid = Boolean(
+      journalRecord &&
+        journalRecord.state === "completed" &&
+        journalRecord.snapId === expectedSnapId &&
+        journalRecord.v1Sha256 === actualV1Sha256 &&
+        typeof journalRecord.snapshotSha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(journalRecord.snapshotSha256) &&
+        journalRecord.snapshotSha256 === actualSnapshotSha256
+    );
+
+    if (latestValid && dirValid && actualSnapshotSha256) {
       if (!journalValid) {
-        writeJournal(dataDir, {
+        writeJournal(activeDataDir, {
           snapId: expectedSnapId,
           generatedAt: v1Payload.generatedAt,
           v1Sha256: actualV1Sha256,
+          snapshotSha256: actualSnapshotSha256,
           state: "completed"
         });
       }
-      collectGarbageUnlocked(dataDir, { activeSnapId: expectedSnapId });
+      collectGarbageUnlocked(activeDataDir, { activeSnapId: expectedSnapId });
       return {
-        action: journalValid && !repairedV1Gzip ? "clean" : "repaired",
+        action: journalValid && !repairedV1Gzip && !rolledForwardPending ? "clean" : "repaired",
         snapshotId: expectedSnapId,
-        baseline: v1Payload
+        baseline: v1Payload,
+        ...(rolledForwardPending ? { rolledForward: true } : {})
       };
     }
 
-    // Repair needed: reuse verified dir if already intact, else stage + publish (with quarantine if corrupt)
-    if (!dirValid) {
+    // Repair needed: preserve surviving sibling observations first; when latest.json actively
+    // serves expectedSnapDir, repair atomically in place with zero downtime instead of quarantining.
+    let committedSnapshotSha256 = actualSnapshotSha256;
+    if (!dirValid || !committedSnapshotSha256) {
+      const preservedObservations = harvestObservationsFromSnapDir(
+        expectedSnapDir,
+        v1Payload,
+        observationsByProduct
+      );
       const staged = buildStagingDirectory(v1Payload, {
-        dataDir,
+        dataDir: activeDataDir,
         v1Sha256: actualV1Sha256,
         snapId: expectedSnapId,
+        observationsByProduct: preservedObservations,
         logger
       });
-      writeJournal(dataDir, {
+      committedSnapshotSha256 = staged.snapshotSha256;
+      writeJournal(activeDataDir, {
         snapId: expectedSnapId,
         generatedAt: v1Payload.generatedAt,
         v1Sha256: actualV1Sha256,
         snapshotSha256: staged.snapshotSha256,
         state: "staged"
       });
-      publishVerifiedSnapDir({
-        dataDir,
-        snapId: expectedSnapId,
-        v1Sha256: actualV1Sha256,
-        generatedAt: v1Payload.generatedAt,
-        stagingDir: staged.stagingDir,
-        snapshotSha256: staged.snapshotSha256,
-        onQuarantined: hooks.onQuarantined
+      const canRepairActiveInPlace =
+        latestPointsToExpectedSnapDir &&
+        existsSync(expectedSnapDir) &&
+        lstatSync(expectedSnapDir).isDirectory();
+      if (canRepairActiveInPlace) {
+        repairActiveSnapDirInPlace(expectedSnapDir, staged.stagingDir, mtimeDate, hooks);
+      } else {
+        publishVerifiedSnapDir({
+          dataDir: activeDataDir,
+          snapId: expectedSnapId,
+          v1Sha256: actualV1Sha256,
+          generatedAt: v1Payload.generatedAt,
+          stagingDir: staged.stagingDir,
+          snapshotSha256: staged.snapshotSha256,
+          v1Payload,
+          forceReplace: true,
+          onQuarantined: hooks.onQuarantined
+        });
+      }
+      const verifiedAfterRebuild = verifyPublishedSnapDir(expectedSnapDir, expectedSnapId, {
+        expectedSnapshotSha256: staged.snapshotSha256,
+        expectedV1Sha256: actualV1Sha256,
+        v1Payload
       });
-      writeJournal(dataDir, {
+      if (!verifiedAfterRebuild) {
+        throw new Error(
+          `Reconcile post-rebuild verification failed for snapshot ${expectedSnapId}`
+        );
+      }
+      writeJournal(activeDataDir, {
         snapId: expectedSnapId,
         generatedAt: v1Payload.generatedAt,
         v1Sha256: actualV1Sha256,
@@ -526,28 +2294,35 @@ export async function reconcilePublishedState({
       hooks.beforeLatestCommit();
     }
 
-    writeLatestPointer(dataDir, {
+    writeLatestPointer(activeDataDir, {
       snapId: expectedSnapId,
       v1Sha256: actualV1Sha256,
       generatedAt: v1Payload.generatedAt,
-      publishedAt: v1Payload.publishedAt || v1Payload.generatedAt
+      publishedAt: expectedPublishedAt
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId: expectedSnapId,
       generatedAt: v1Payload.generatedAt,
       v1Sha256: actualV1Sha256,
+      snapshotSha256: committedSnapshotSha256,
       state: "completed"
     });
-    collectGarbageUnlocked(dataDir, { activeSnapId: expectedSnapId });
+    collectGarbageUnlocked(activeDataDir, { activeSnapId: expectedSnapId });
     logger.log?.(`[reconcile] Repaired v2 state -> ${expectedSnapId}`);
 
-    return { action: "repaired", snapshotId: expectedSnapId, baseline: v1Payload };
+    return {
+      action: "repaired",
+      snapshotId: expectedSnapId,
+      baseline: v1Payload,
+      ...(rolledForwardPending ? { rolledForward: true } : {})
+    };
   });
 }
 
 /**
- * Full 4-phase transactional publish of a newly collected batch:
- * Phase A (`staged`) -> Phase B (`snapshot_published`) -> Phase C (`v1_committed`) -> Phase D (`completed`)
+ * Full transactional publish of a newly collected batch:
+ * Phase A (`staged`) -> Phase B (`snapshot_published`) -> 2PC staged v1 + SQLite commit ->
+ * Phase C (`v1_committed`) -> Phase D (`completed`).
  */
 export async function publishBatch({
   fullPayload,
@@ -555,43 +2330,154 @@ export async function publishBatch({
   v1OutputPath = join(dataDir, "products.json"),
   expectedSourceIds,
   observationsByProduct = new Map(),
+  baselineGeneratedAt = undefined,
+  baselineV1Sha256 = undefined,
   retainHours = 24,
   maxSnapshots = 96,
   logger = console,
+  commitState = null,
+  stateDbPath = null,
+  sqliteBusyTimeoutMs = 5_000,
   hooks = {}
 } = {}) {
   const lockPath = join(dataDir, ".publish.lock");
   return withPublishLock(lockPath, async () => {
-    const errors = validateMonitorPayload(fullPayload, { expectedSourceIds });
-    if (errors.length > 0) {
-      throw new Error(`Monitor data validation failed: ${errors.slice(0, 5).join("; ")}`);
+    const { canonicalDataDir, canonicalV1Path } = resolveCanonicalV1Target(
+      dataDir,
+      v1OutputPath,
+      "publish"
+    );
+    const activeDataDir = canonicalDataDir;
+    // Fail closed if v2/latest.json exists but cannot be read (e.g. EACCES/EIO), and
+    // respect explicit v1-fallback rollback mode BEFORE touching pending commits or mutating files.
+    const latestPath = join(activeDataDir, "v2/latest.json");
+    const initialLatestText = readOptionalFileSync(latestPath, "utf8", "v2 latest pointer");
+    let isV1Fallback = false;
+    if (initialLatestText !== null) {
+      try {
+        const parsedInitialLatest = JSON.parse(initialLatestText);
+        if (parsedInitialLatest?.mode === "v1-fallback") {
+          isV1Fallback = true;
+        }
+      } catch {
+        // Corrupt latest.json -> proceed to normal reconciliation & publish repair
+      }
+    }
+    if (isV1Fallback) {
+      throw new Error(
+        "Cannot publish v2 batch while v2/latest.json is in v1-fallback rollback mode (run --seed-v2-from-v1 to re-enable v2)"
+      );
     }
 
-    const v1Bytes = Buffer.from(`${JSON.stringify(fullPayload, null, 2)}\n`, "utf8");
-    const v1Sha256 = sha256Hex(v1Bytes);
-    const snapId = formatSnapshotId(fullPayload.generatedAt, v1Sha256);
+    // Reconcile any interrupted 2PC state-committed publish before inspecting committed baseline.
+    await reconcilePendingCommitUnlocked({
+      dataDir: activeDataDir,
+      v1OutputPath: canonicalV1Path,
+      stateDbPath,
+      isStateCommitted: hooks.isStateCommitted ?? null,
+      sqliteBusyTimeoutMs,
+      logger
+    });
+
+    let effectivePayload = fullPayload;
+    let effectiveObservations = observationsByProduct;
+    const incomingMs = timestampMs(effectivePayload?.generatedAt);
 
     let prevSnapId = null;
-    const latestPath = join(dataDir, "v2/latest.json");
-    if (existsSync(latestPath)) {
+    let committedLatestGeneratedAt = null;
+    const latestText = readOptionalFileSync(latestPath, "utf8", "v2 latest pointer");
+    if (latestText !== null) {
       try {
-        prevSnapId = JSON.parse(readFileSync(latestPath, "utf8"))?.snapshotId || null;
+        const parsedLatest = JSON.parse(latestText);
+        prevSnapId = parsedLatest?.snapshotId || null;
+        if (parsedLatest?.mode === "v2" && typeof parsedLatest?.generatedAt === "string") {
+          committedLatestGeneratedAt = parsedLatest.generatedAt;
+        }
       } catch {
         prevSnapId = null;
       }
     }
 
+    const committedV1Read = readBaselineJsonFailClosed({
+      outputPath: canonicalV1Path,
+      dataDir: activeDataDir,
+      stateDbPath,
+      checkV2Siblings: true,
+      label: "committed v1 baseline"
+    });
+    const committedV1Payload = committedV1Read.payload;
+    const committedV1Sha256 = committedV1Read.payload ? committedV1Read.sha256 : null;
+
+    const committedV1Ms = timestampMs(committedV1Payload?.generatedAt);
+    if (Number.isFinite(incomingMs) && Number.isFinite(committedV1Ms) && incomingMs < committedV1Ms) {
+      throw new Error(
+        `Cannot publish stale batch (${effectivePayload.generatedAt}): snapshot cannot precede committed inventory (${committedV1Payload.generatedAt})`
+      );
+    }
+
+    const committedLatestMs = timestampMs(committedLatestGeneratedAt);
+    if (
+      Number.isFinite(incomingMs) &&
+      Number.isFinite(committedLatestMs) &&
+      incomingMs < committedLatestMs
+    ) {
+      throw new Error(
+        `Cannot publish stale batch (${effectivePayload.generatedAt}): snapshot cannot precede committed latest pointer (${committedLatestGeneratedAt})`
+      );
+    }
+
+    let eventsRecomputed = false;
+    const hasBaselineExpectation =
+      baselineV1Sha256 !== undefined || baselineGeneratedAt !== undefined;
+    const baselineChanged =
+      hasBaselineExpectation &&
+      committedV1Payload &&
+      committedV1Payload.schemaVersion === 1 &&
+      Array.isArray(committedV1Payload.products) &&
+      ((baselineV1Sha256 !== undefined && baselineV1Sha256 !== committedV1Sha256) ||
+        (baselineGeneratedAt !== undefined && baselineGeneratedAt !== committedV1Payload.generatedAt));
+
+    if (baselineChanged) {
+      if (typeof hooks.rebuildOnBaselineChange === "function") {
+        const rebuilt = await hooks.rebuildOnBaselineChange(committedV1Payload);
+        if (rebuilt?.payload) effectivePayload = rebuilt.payload;
+        if (rebuilt?.observationsByProduct) effectiveObservations = rebuilt.observationsByProduct;
+      } else {
+        const recomputed = trackEvents(committedV1Payload, {
+          generatedAt: effectivePayload.generatedAt,
+          products: effectivePayload.products
+        });
+        effectivePayload = {
+          ...effectivePayload,
+          ...recomputed
+        };
+      }
+      eventsRecomputed = true;
+      logger.warn?.(
+        `[publisher] Committed baseline changed during crawl; recomputed events against ${committedV1Payload.generatedAt}`
+      );
+    }
+
+    const errors = validateMonitorPayload(effectivePayload, { expectedSourceIds });
+    if (errors.length > 0) {
+      throw new Error(`Monitor data validation failed: ${errors.slice(0, 5).join("; ")}`);
+    }
+
+    const v1Bytes = Buffer.from(`${JSON.stringify(effectivePayload, null, 2)}\n`, "utf8");
+    const v1Sha256 = sha256Hex(v1Bytes);
+    const snapId = formatSnapshotId(effectivePayload.generatedAt, v1Sha256);
+
     // Phase A: Stage & verify
-    const staged = buildStagingDirectory(fullPayload, {
-      dataDir,
+    const staged = buildStagingDirectory(effectivePayload, {
+      dataDir: activeDataDir,
       v1Sha256,
       snapId,
-      observationsByProduct,
+      observationsByProduct: effectiveObservations,
       logger
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId,
-      generatedAt: fullPayload.generatedAt,
+      generatedAt: effectivePayload.generatedAt,
       v1Sha256,
       snapshotSha256: staged.snapshotSha256,
       state: "staged"
@@ -601,17 +2487,18 @@ export async function publishBatch({
 
     // Phase B: Publish immutable snapshot directory
     publishVerifiedSnapDir({
-      dataDir,
+      dataDir: activeDataDir,
       snapId,
       v1Sha256,
-      generatedAt: fullPayload.generatedAt,
+      generatedAt: effectivePayload.generatedAt,
       stagingDir: staged.stagingDir,
       snapshotSha256: staged.snapshotSha256,
+      v1Payload: effectivePayload,
       onQuarantined: hooks.onQuarantined
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId,
-      generatedAt: fullPayload.generatedAt,
+      generatedAt: effectivePayload.generatedAt,
       v1Sha256,
       snapshotSha256: staged.snapshotSha256,
       state: "snapshot_published"
@@ -619,19 +2506,111 @@ export async function publishBatch({
 
     if (typeof hooks.afterSnapPublished === "function") hooks.afterSnapPublished({ snapId });
 
-    // Phase C: Commit authoritative v1 baseline + synced .gz sidecar (pre-compressed & verified first)
+    // Pre-compress & verify v1 gzip BEFORE committing SQLite state so compression errors cannot diverge state.
     const mtimeDate = new Date(
-      Date.parse(fullPayload.publishedAt || fullPayload.generatedAt) || Date.now()
+      Date.parse(effectivePayload.publishedAt || effectivePayload.generatedAt) || Date.now()
     );
-    const v1GzBytes = createVerifiedGzip(v1Bytes, v1OutputPath);
-    atomicWriteAndSync(v1OutputPath, v1Bytes, mtimeDate);
+    const v1GzBytes = createVerifiedGzip(v1Bytes, canonicalV1Path);
+
+    // 2-Phase Write-Ahead Commit around SQLite state commit:
+    // 1. Stage durable v1 payload + .gz and write `.pending-commit.json` (`prepared`) BEFORE commitStateHook.
+    // 2. Commit SQLite state (which also records snapshotId + v1Sha256 inside the same SQLite transaction).
+    // 3. Immediately update `.pending-commit.json` to `state_committed` BEFORE touching live products.json/latest.json.
+    // If commitStateHook throws without committing SQLite, clean up staged v1 + pending marker and abort cleanly.
+    // If the process crashes immediately after SQLite commits (even before `state_committed` is written),
+    // `reconcilePublishedState` detects the committed snapshotId/v1Sha256 and rolls forward atomically!
+    const commitStateHook =
+      typeof commitState === "function"
+        ? commitState
+        : typeof hooks.commitState === "function"
+          ? hooks.commitState
+          : null;
+    let stagedV1 = null;
+    if (commitStateHook) {
+      const resolvedStateDbPath = stateDbPath ? resolve(stateDbPath) : null;
+      stagedV1 = stagedV1Paths(activeDataDir, snapId);
+      atomicWriteAndSync(stagedV1.jsonPath, v1Bytes, mtimeDate);
+      atomicWriteAndSync(stagedV1.gzPath, v1GzBytes, mtimeDate);
+      const pendingMeta = {
+        snapId,
+        v1Sha256,
+        snapshotSha256: staged.snapshotSha256,
+        generatedAt: effectivePayload.generatedAt,
+        publishedAt: effectivePayload.publishedAt || effectivePayload.generatedAt,
+        stagedV1File: stagedV1.file,
+        stagedV1GzFile: stagedV1.gzFile,
+        stagedV1Path: stagedV1.jsonPath,
+        stateDbPath: resolvedStateDbPath
+      };
+      writePendingCommit(activeDataDir, { ...pendingMeta, state: "prepared" });
+
+      try {
+        await commitStateHook({
+          snapshotId: snapId,
+          v1Sha256,
+          snapshotSha256: staged.snapshotSha256,
+          payload: effectivePayload
+        });
+      } catch (commitErr) {
+        let actuallyCommitted = false;
+        let commitStatusUnknown = false;
+        if (resolvedStateDbPath) {
+          try {
+            actuallyCommitted = checkSqliteCommittedPublish(resolvedStateDbPath, {
+              snapshotId: snapId,
+              v1Sha256,
+              busyTimeoutMs: sqliteBusyTimeoutMs
+            });
+          } catch (verifyErr) {
+            commitStatusUnknown = true;
+            logger.warn?.(
+              `[publisher] Unable to verify SQLite commit status after commitState error (${verifyErr.message}); preserving .pending-commit.json for recovery`
+            );
+          }
+        }
+        if (actuallyCommitted) {
+          writePendingCommit(activeDataDir, { ...pendingMeta, state: "state_committed" });
+        } else if (!commitStatusUnknown) {
+          cleanupPendingCommit(activeDataDir, {
+            stagedV1Path: stagedV1.jsonPath,
+            stagedV1GzPath: stagedV1.gzPath
+          });
+        }
+        throw commitErr;
+      }
+
+      writePendingCommit(activeDataDir, { ...pendingMeta, state: "state_committed" });
+      if (typeof hooks.afterStateCommitted === "function") {
+        hooks.afterStateCommitted({ snapId, v1Sha256, stagedV1Path: stagedV1.jsonPath });
+      }
+    }
+
+    // Phase C: Commit authoritative v1 baseline + synced .gz sidecar strictly to canonical dataDir/products.json
+    assertNotSymlinkFile(v1OutputPath, "output file");
+    if (isHardLinkAliasToPath(v1OutputPath, canonicalV1Path)) {
+      throw new Error(
+        `Refusing to publish through hard-linked output alias ${resolve(v1OutputPath)}; point MONITOR_OUTPUT/MONITOR_DATA_DIR to the canonical products.json path (${canonicalV1Path})`
+      );
+    }
+    assertNotSymlinkFile(canonicalV1Path, "output file");
+    assertNotSymlinkFile(`${canonicalV1Path}.gz`, "gzip sidecar");
+    if (stagedV1) {
+      promoteStagedFileAtomic(stagedV1.jsonPath, canonicalV1Path, v1Bytes, mtimeDate);
+    } else {
+      atomicWriteAndSync(canonicalV1Path, v1Bytes, mtimeDate);
+    }
     if (typeof hooks.afterV1PlainCommitted === "function") {
       hooks.afterV1PlainCommitted({ snapId });
     }
-    atomicWriteAndSync(`${v1OutputPath}.gz`, v1GzBytes, mtimeDate);
-    writeJournal(dataDir, {
+    assertNotSymlinkFile(`${canonicalV1Path}.gz`, "gzip sidecar");
+    if (stagedV1) {
+      promoteStagedFileAtomic(stagedV1.gzPath, `${canonicalV1Path}.gz`, v1GzBytes, mtimeDate);
+    } else {
+      atomicWriteAndSync(`${canonicalV1Path}.gz`, v1GzBytes, mtimeDate);
+    }
+    writeJournal(activeDataDir, {
       snapId,
-      generatedAt: fullPayload.generatedAt,
+      generatedAt: effectivePayload.generatedAt,
       v1Sha256,
       snapshotSha256: staged.snapshotSha256,
       state: "v1_committed"
@@ -640,21 +2619,27 @@ export async function publishBatch({
     if (typeof hooks.afterV1Committed === "function") hooks.afterV1Committed({ snapId });
 
     // Phase D: Commit v2 latest pointer & complete journal
-    const pointer = writeLatestPointer(dataDir, {
+    const pointer = writeLatestPointer(activeDataDir, {
       snapId,
       v1Sha256,
-      generatedAt: fullPayload.generatedAt,
-      publishedAt: fullPayload.publishedAt || fullPayload.generatedAt
+      generatedAt: effectivePayload.generatedAt,
+      publishedAt: effectivePayload.publishedAt || effectivePayload.generatedAt
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId,
-      generatedAt: fullPayload.generatedAt,
+      generatedAt: effectivePayload.generatedAt,
       v1Sha256,
       snapshotSha256: staged.snapshotSha256,
       state: "completed"
     });
+    if (stagedV1) {
+      cleanupPendingCommit(activeDataDir, {
+        stagedV1Path: stagedV1.jsonPath,
+        stagedV1GzPath: stagedV1.gzPath
+      });
+    }
 
-    collectGarbageUnlocked(dataDir, {
+    collectGarbageUnlocked(activeDataDir, {
       activeSnapId: snapId,
       protectedSnapIds: prevSnapId ? [prevSnapId] : [],
       retainHours,
@@ -665,7 +2650,9 @@ export async function publishBatch({
       snapshotId: snapId,
       v1Sha256,
       snapshotGzipBytes: staged.snapshotGzipBytes,
-      pointer
+      pointer,
+      eventsRecomputed,
+      payload: effectivePayload
     };
   });
 }
@@ -681,10 +2668,16 @@ export async function seedV2FromV1({
 } = {}) {
   const lockPath = join(dataDir, ".publish.lock");
   return withPublishLock(lockPath, async () => {
-    if (!existsSync(v1OutputPath)) {
-      throw new Error(`Cannot seed v2: v1 baseline file not found at ${v1OutputPath}`);
+    const { canonicalDataDir, canonicalV1Path } = resolveCanonicalV1Target(
+      dataDir,
+      v1OutputPath,
+      "seed"
+    );
+    const activeDataDir = canonicalDataDir;
+    const v1Bytes = readOptionalFileSync(canonicalV1Path, null, "v1 baseline");
+    if (v1Bytes === null) {
+      throw new Error(`Cannot seed v2: v1 baseline file not found at ${canonicalV1Path}`);
     }
-    const v1Bytes = readFileSync(v1OutputPath);
     const v1Payload = JSON.parse(v1Bytes.toString("utf8"));
     const errors = validateMonitorPayload(v1Payload);
     if (errors.length > 0) {
@@ -694,19 +2687,20 @@ export async function seedV2FromV1({
     const mtimeDate = new Date(
       Date.parse(v1Payload.publishedAt || v1Payload.generatedAt) || Date.now()
     );
-    if (!isGzipMatchingBytes(`${v1OutputPath}.gz`, v1Bytes)) {
-      writeVerifiedGzipSidecar(v1OutputPath, v1Bytes, mtimeDate);
+    if (!isGzipMatchingBytes(`${canonicalV1Path}.gz`, v1Bytes)) {
+      assertNotSymlinkFile(`${canonicalV1Path}.gz`, "gzip sidecar");
+      writeVerifiedGzipSidecar(canonicalV1Path, v1Bytes, mtimeDate);
     }
 
     const v1Sha256 = sha256Hex(v1Bytes);
     const snapId = formatSnapshotId(v1Payload.generatedAt, v1Sha256);
     const staged = buildStagingDirectory(v1Payload, {
-      dataDir,
+      dataDir: activeDataDir,
       v1Sha256,
       snapId,
       logger
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId,
       generatedAt: v1Payload.generatedAt,
       v1Sha256,
@@ -714,39 +2708,42 @@ export async function seedV2FromV1({
       state: "staged"
     });
     publishVerifiedSnapDir({
-      dataDir,
+      dataDir: activeDataDir,
       snapId,
       v1Sha256,
       generatedAt: v1Payload.generatedAt,
       stagingDir: staged.stagingDir,
-      snapshotSha256: staged.snapshotSha256
+      snapshotSha256: staged.snapshotSha256,
+      v1Payload
     });
-    const pointer = writeLatestPointer(dataDir, {
+    const pointer = writeLatestPointer(activeDataDir, {
       snapId,
       v1Sha256,
       generatedAt: v1Payload.generatedAt,
       publishedAt: v1Payload.publishedAt || v1Payload.generatedAt
     });
-    writeJournal(dataDir, {
+    writeJournal(activeDataDir, {
       snapId,
       generatedAt: v1Payload.generatedAt,
       v1Sha256,
       snapshotSha256: staged.snapshotSha256,
       state: "completed"
     });
-    logger.log?.(`[seed-v2] Seeded ${snapId} from ${v1OutputPath} (generatedAt=${v1Payload.generatedAt})`);
+    logger.log?.(`[seed-v2] Seeded ${snapId} from ${canonicalV1Path} (generatedAt=${v1Payload.generatedAt})`);
     return { snapshotId: snapId, v1Sha256, pointer };
   });
 }
 
 function removeGzipSidecarIfExists(targetPath) {
   const gzPath = resolve(`${targetPath}.gz`);
-  if (existsSync(gzPath)) {
+  try {
     unlinkSync(gzPath);
     fsyncDir(dirname(gzPath));
     return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
   }
-  return false;
 }
 
 /**
@@ -763,14 +2760,22 @@ export async function writeV1FallbackPointer({
 } = {}) {
   const lockPath = join(dataDir, ".publish.lock");
   return withPublishLock(lockPath, async () => {
-    const removedGz = removeGzipSidecarIfExists(v1OutputPath);
+    const { canonicalDataDir, canonicalV1Path } = resolveCanonicalV1Target(
+      dataDir,
+      v1OutputPath,
+      "rollback"
+    );
+    const removedGz = removeGzipSidecarIfExists(canonicalV1Path);
     const pointer = LatestPointerSchema.parse({
       schemaVersion: 2,
       mode: "v1-fallback",
       updatedAt: new Date().toISOString(),
       fallbackPath: "data/products.json"
     });
-    atomicWriteAndSync(join(dataDir, "v2/latest.json"), `${JSON.stringify(pointer, null, 2)}\n`);
+    atomicWriteAndSync(
+      join(canonicalDataDir, "v2/latest.json"),
+      `${JSON.stringify(pointer, null, 2)}\n`
+    );
     logger.log?.(
       `[rollback] Wrote mode=v1-fallback to data/v2/latest.json${removedGz ? " (removed stale v1 .gz)" : ""}`
     );
@@ -779,9 +2784,11 @@ export async function writeV1FallbackPointer({
 }
 
 export function clearFallbackPointerPath(dataDir = "data") {
-  const p = join(dataDir, "v2/latest.json");
-  if (existsSync(p)) {
+  const p = resolve(join(dataDir, "v2/latest.json"));
+  try {
     unlinkSync(p);
-    fsyncDir(dirname(resolve(p)));
+    fsyncDir(dirname(p));
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
   }
 }

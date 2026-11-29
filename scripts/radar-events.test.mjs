@@ -153,6 +153,18 @@ test("same ids can distinguish named variants sharing a page, without guessing f
   assert.deepEqual(diffRuns(previous, current, secondAt).map((event) => [event.type, event.productId]), [["restock", "source:pid:42"]]);
 });
 
+test("conflicting concrete product-specific order URLs under the same row id never emit false restock or price events", () => {
+  for (const [oldUrl, newUrl] of [
+    ["https://vendor.example/cart.php?a=add&pid=100", "https://vendor.example/cart.php?a=add&pid=101"],
+    ["https://vendor.example/order/variant-a", "https://vendor.example/order/variant-b"],
+    ["https://vendor.example/#/buy/variant-a", "https://vendor.example/#/buy/variant-b"]
+  ]) {
+    const before = plan({ id: "source:row:1", orderUrl: oldUrl, status: "unavailable", price: "$12 / month", priceValue: 12 });
+    const after = later({ id: "source:row:1", orderUrl: newUrl, status: "available", price: "$9 / month", priceValue: 9 });
+    assert.deepEqual(diffRuns([before], [after], secondAt), []);
+  }
+});
+
 test("prices require the same known currency, same billing cycle and fixed amounts", () => {
   for (const extra of [
     { price: "€9 / month", currency: "EUR" }, { price: "$108 / year", priceValue: 108 },

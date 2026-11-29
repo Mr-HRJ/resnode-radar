@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -28,14 +28,29 @@ import { createOriginPacer } from "./pacing/origin-pacer.js";
 import { fetchHttp2 } from "./transport/http2-client.js";
 import { fetchProxy } from "./transport/proxy-client.js";
 import { collectWithResidentialFallback } from "./transport/residential-fallback.js";
+import {
+  MAX_FETCH_REDIRECTS,
+  MAX_FETCH_RESPONSE_BYTES,
+  fetchSafeHttp,
+  isLoopbackHost,
+  isNativeNodeFetch,
+  readResponseTextWithCap,
+  validateSafeFetchDestination,
+  validateSafeFetchUrl
+} from "./transport/safe-fetch.js";
 import { transportErrorDetails } from "./transport/transport-errors.js";
-import { trackEvents } from "./events/radar-events.js";
-import { readFxSnapshot } from "./fx/fx-rates.js";
+import { timestampMs, trackEvents } from "./events/radar-events.js";
+import { readFxSnapshot, resolveFxFilePath } from "./fx/fx-rates.js";
 import { validateMonitorPayload } from "./validate.js";
 import { CollectionState } from "./state/collection-db.js";
-import { refreshAnnouncements } from "./feeds/announcements.js";
+import { planAnnouncementUpdates } from "./feeds/announcements.js";
 import {
+  assertIsolatedSubsetStateDbPath,
+  assertNotSymlinkFile,
+  assertSafeMonitorOutputPath,
+  canonicalizePath,
   publishBatch,
+  readBaselineJsonFailClosed,
   reconcilePublishedState,
   seedV2FromV1,
   writeV1FallbackPointer
@@ -231,7 +246,10 @@ export async function runCollection({
   cwd = process.cwd(),
   env = process.env,
   argv = [],
-  logger = console
+  logger = console,
+  fetchImpl,
+  lookupImpl,
+  allowUnresolvedForMockFetch = false
 } = {}) {
   if (argv.includes("--check-v1-fallback-support")) {
     return { supported: true };
@@ -241,6 +259,7 @@ export async function runCollection({
     const v1OutputPath = env.MONITOR_OUTPUT
       ? resolve(cwd, env.MONITOR_OUTPUT)
       : join(dataDir, "products.json");
+    assertNotSymlinkFile(v1OutputPath, "output file");
     return seedV2FromV1({ dataDir, v1OutputPath, logger });
   }
   if (argv.includes("--v1-fallback")) {
@@ -248,14 +267,24 @@ export async function runCollection({
     const v1OutputPath = env.MONITOR_OUTPUT
       ? resolve(cwd, env.MONITOR_OUTPUT)
       : join(dataDir, "products.json");
+    assertNotSymlinkFile(v1OutputPath, "output file");
     return writeV1FallbackPointer({ dataDir, v1OutputPath, logger });
   }
 
-  const configuredDataDir = resolve(cwd, env.MONITOR_DATA_DIR || "data");
+  const rawDataDir = typeof env.MONITOR_DATA_DIR === "string" ? env.MONITOR_DATA_DIR.trim() : "";
+  const rawOutput = typeof env.MONITOR_OUTPUT === "string" ? env.MONITOR_OUTPUT.trim() : "";
+  const rawStateDb = typeof env.MONITOR_STATE_DB === "string" ? env.MONITOR_STATE_DB.trim() : "";
+  const configuredDataDir = resolve(cwd, rawDataDir || "data");
+  const cwdDefaultDataDir = resolve(cwd, "data");
   const defaultProdOutput = join(configuredDataDir, "products.json");
-  const outputPath = env.MONITOR_OUTPUT ? resolve(cwd, env.MONITOR_OUTPUT) : defaultProdOutput;
-  const isDefaultProdOutput = outputPath === defaultProdOutput;
-  const dataDir = isDefaultProdOutput ? configuredDataDir : dirname(outputPath);
+  const outputPath = rawOutput ? resolve(cwd, rawOutput) : defaultProdOutput;
+  const resolvedStateDbPath =
+    rawStateDb && rawStateDb !== ":memory:" ? resolve(cwd, rawStateDb) : null;
+  const prodDataDirs = rawDataDir
+    ? existsSync(cwdDefaultDataDir)
+      ? [configuredDataDir, cwdDefaultDataDir]
+      : [configuredDataDir]
+    : [configuredDataDir];
 
   const onlySourceIds = new Set(
     String(env.MONITOR_ONLY ?? "")
@@ -263,33 +292,92 @@ export async function runCollection({
       .map((id) => id.trim())
       .filter(Boolean)
   );
+  // Fail closed on file symlinks, hard-linked aliases to products.json, or subset/non-canonical
+  // MONITOR_OUTPUT targeting any path inside or hard-linked into canonical production data dirs.
+  const { isCanonicalProductionOutput: isDefaultProdOutput } = assertSafeMonitorOutputPath({
+    outputPath,
+    rawOutput,
+    canonicalProductsPath: defaultProdOutput,
+    prodDataDirs,
+    isSubsetCrawl: onlySourceIds.size > 0
+  });
+  const dataDir = isDefaultProdOutput ? configuredDataDir : dirname(outputPath);
+
   if (onlySourceIds.size > 0) {
-    if (!env.MONITOR_OUTPUT || isDefaultProdOutput) {
-      throw new Error("MONITOR_ONLY requires a non-production MONITOR_OUTPUT to protect the full snapshot");
-    }
-    if (env.MONITOR_STATE_DB && env.MONITOR_ALLOW_SUBSET_STATE !== "1") {
+    if (rawStateDb && env.MONITOR_ALLOW_SUBSET_STATE !== "1") {
       throw new Error(
         "Subset collection requires a separate state database and MONITOR_ALLOW_SUBSET_STATE=1"
       );
+    }
+    if (env.MONITOR_ALLOW_SUBSET_STATE === "1") {
+      if (!rawStateDb) {
+        throw new Error(
+          "MONITOR_ALLOW_SUBSET_STATE=1 requires MONITOR_STATE_DB to be set to an isolated non-production file or :memory:"
+        );
+      }
+      if (resolvedStateDbPath) {
+        assertIsolatedSubsetStateDbPath({
+          stateDbPath: resolvedStateDbPath,
+          prodDataDirs,
+          runKind: "subset"
+        });
+      }
+    }
+  } else if (!isDefaultProdOutput && resolvedStateDbPath) {
+    assertIsolatedSubsetStateDbPath({
+      stateDbPath: resolvedStateDbPath,
+      prodDataDirs,
+      runKind: "non-production"
+    });
+  }
+
+  // Pin parent directory identity for subset/non-production writes so a mid-fetch parent symlink switch
+  // cannot redirect the final output into production data/.
+  const logicalOutputDir = dirname(outputPath);
+  const isNonProdWrite = onlySourceIds.size > 0 || !isDefaultProdOutput;
+  const pinnedOutputParentDir = isNonProdWrite ? canonicalizePath(logicalOutputDir) : null;
+  let pinnedOutputParentStat = null;
+  if (isNonProdWrite) {
+    try {
+      pinnedOutputParentStat = statSync(logicalOutputDir);
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw new Error(
+          `Failed to inspect output parent directory ${logicalOutputDir}: ${err?.message || err}`,
+          { cause: err }
+        );
+      }
     }
   }
 
   // Step 0: On full production runs, reconcile any interrupted prior publish BEFORE freezing baseline
   if (!onlySourceIds.size && isDefaultProdOutput) {
-    await reconcilePublishedState({ dataDir, v1OutputPath: outputPath, logger });
+    await reconcilePublishedState({
+      dataDir,
+      v1OutputPath: outputPath,
+      stateDbPath: resolvedStateDbPath,
+      logger
+    });
   }
 
-  // Freeze last successfully published v1 baseline BEFORE touching SQLite working state
-  let previousPayload = null;
-  try {
-    previousPayload = JSON.parse(readFileSync(outputPath, "utf8"));
-  } catch (error) {
-    if (error.code !== "ENOENT") {
-      logger.warn(`Previous monitor snapshot unavailable: ${error.message}`);
-    }
+  // Freeze last successfully published v1 baseline BEFORE touching SQLite working state.
+  // Fail closed on any non-ENOENT OS read error (EACCES/EIO/EISDIR/etc.) and on corrupt/non-object
+  // JSON whenever any published sibling (.gz, v2/*, snapshots/, or state DB) exists.
+  const baselineRead = readBaselineJsonFailClosed({
+    outputPath,
+    dataDir,
+    stateDbPath: resolvedStateDbPath,
+    label: "previous monitor snapshot"
+  });
+  const previousPayload = baselineRead.payload;
+  const baselineV1Sha256 = baselineRead.payload ? baselineRead.sha256 : null;
+  const baselineGeneratedAt =
+    typeof previousPayload?.generatedAt === "string" ? previousPayload.generatedAt : null;
+  if (baselineRead.parseError) {
+    logger.warn(`Previous monitor snapshot unavailable: ${baselineRead.parseError.message}`);
   }
 
-  const exchangeRates = readFxSnapshot(join(cwd, "data/fx.json"), logger);
+  const exchangeRates = readFxSnapshot(resolveFxFilePath({ env, cwd }), logger);
   const sourcesPath = resolveConfigFile(cwd, "monitor/sources.json", defaultSourcesPath);
   const allSources = JSON.parse(readFileSync(sourcesPath, "utf8"));
   verifySourcesCoverage(allSources);
@@ -302,7 +390,13 @@ export async function runCollection({
   }
 
   const generatedAt = new Date().toISOString();
-  const collectionState = env.MONITOR_STATE_DB ? new CollectionState(env.MONITOR_STATE_DB) : null;
+  const effectiveStateDbPath =
+    isNonProdWrite && resolvedStateDbPath
+      ? canonicalizePath(resolvedStateDbPath)
+      : resolvedStateDbPath;
+  const collectionState = rawStateDb
+    ? new CollectionState(rawStateDb === ":memory:" ? ":memory:" : effectiveStateDbPath)
+    : null;
   const userAgent = "Mozilla/5.0 ResNodeRadar/2.0 (+https://github.com/Mr-HRJ/resnode-radar)";
   const monitorConcurrency = Math.max(1, Number(env.MONITOR_CONCURRENCY ?? 12));
   const fetchRetries = Number(env.MONITOR_FETCH_RETRIES ?? 2);
@@ -373,7 +467,17 @@ export async function runCollection({
   async function fetchHtml(source, targetUrl = source.url, restrictAaitr = false) {
     source.signal?.throwIfAborted();
     const restrictCatalog = source.adapter === "public_catalog";
-    const validateUrl = (value, base) => {
+    const parsedInitialTarget = (() => {
+      try {
+        return new URL(targetUrl);
+      } catch {
+        return null;
+      }
+    })();
+    const allowLoopback = Boolean(
+      parsedInitialTarget && isLoopbackHost(parsedInitialTarget.hostname)
+    );
+    const validateUrl = (value, base, initialForRedirect = null) => {
       if (restrictAaitr) return aaitrUrl(value, base);
       if (restrictCatalog) {
         const url = cleanPublicUrl(value, base);
@@ -382,7 +486,12 @@ export async function runCollection({
         }
         return catalogRequestUrl(url, source);
       }
-      return value;
+      return validateSafeFetchUrl(value, {
+        baseUrl: base,
+        initialUrl: initialForRedirect,
+        source,
+        allowLoopback
+      });
     };
     const initialUrl = validateUrl(targetUrl);
     if (source.catalogFormat === "neburst" && initialUrl !== NEBURST_PUBLIC_CATALOG_URL) {
@@ -444,44 +553,88 @@ export async function runCollection({
           if (source.transport === "http2" && publicRequest) {
             throw new Error("HTTP/2 catalog transport supports public GET pages only");
           }
+          const activeFetch = fetchImpl ?? globalThis.fetch;
+          const usesRealNetwork =
+            source.transport === "http2" ||
+            Boolean(source.proxyUrl) ||
+            isNativeNodeFetch(activeFetch);
+          const allowUnresolved = Boolean(
+            allowUnresolvedForMockFetch === true &&
+              !usesRealNetwork &&
+              typeof fetchImpl === "function" &&
+              fetchImpl !== globalThis.fetch &&
+              !isNativeNodeFetch(fetchImpl)
+          );
+          if (lookupImpl || usesRealNetwork) {
+            await validateSafeFetchDestination(currentUrl, {
+              initialUrl: redirects > 0 ? initialUrl : undefined,
+              source,
+              allowLoopback,
+              allowUnresolvedForMockFetch: allowUnresolved,
+              ...(lookupImpl ? { lookupImpl } : {})
+            });
+          } else {
+            validateSafeFetchUrl(currentUrl, {
+              initialUrl: redirects > 0 ? initialUrl : undefined,
+              source,
+              allowLoopback
+            });
+          }
+          const useSafeSocketHttp =
+            source.transport !== "http2" && !source.proxyUrl && usesRealNetwork;
           response = await (source.transport === "http2"
             ? fetchHttp2
             : source.proxyUrl
               ? fetchProxy
-              : fetch)(currentUrl, {
+              : useSafeSocketHttp
+                ? fetchSafeHttp
+                : activeFetch)(currentUrl, {
             ...(source.proxyUrl ? { proxyUrl: source.proxyUrl } : {}),
+            ...(source.transport === "http2" || useSafeSocketHttp
+              ? {
+                  allowLoopback,
+                  ...(useSafeSocketHttp
+                    ? {
+                        initialUrl: redirects > 0 ? initialUrl : undefined,
+                        source,
+                        maxBytes: MAX_FETCH_RESPONSE_BYTES
+                      }
+                    : {}),
+                  ...(lookupImpl ? { lookupImpl } : {})
+                }
+              : {}),
             ...(publicRequest ? { method: publicRequest.method, body: publicRequest.body } : {}),
             headers: {
               "user-agent": userAgent,
               accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               ...publicRequest?.headers
             },
-            redirect: restrictAaitr || restrictCatalog ? "manual" : "follow",
+            redirect: "manual",
             signal: source.signal
               ? AbortSignal.any([controller.signal, source.signal])
               : controller.signal
           });
           const location = response.headers.get("location");
-          if (
-            !(restrictAaitr || restrictCatalog) ||
-            ![301, 302, 303, 307, 308].includes(response.status) ||
-            !location
-          ) {
+          if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
             break;
           }
-          await response.body?.cancel();
+          await response.body?.cancel?.().catch(() => {});
           if (publicRequest) {
             throw new Error(`${source.provider} public catalog redirected unexpectedly`);
           }
-          if (redirects === 20) throw new Error("AaITR HTTP redirect limit exceeded");
-          currentUrl = validateUrl(location, currentUrl);
+          if (redirects >= MAX_FETCH_REDIRECTS) {
+            throw new Error(
+              `${restrictAaitr ? "AaITR " : ""}HTTP redirect limit exceeded (max ${MAX_FETCH_REDIRECTS} hops)`
+            );
+          }
+          currentUrl = validateUrl(location, currentUrl, initialUrl);
           await waitForRequestSlot(currentUrl, source.requestIntervalMs, source.signal);
         }
-        const html = await response.text();
+        const html = await readResponseTextWithCap(response);
         const result = {
           ok: response.ok,
           statusCode: response.status,
-          finalUrl: response.url,
+          finalUrl: response.url || currentUrl,
           headers: Object.fromEntries(response.headers.entries()),
           html
         };
@@ -497,7 +650,12 @@ export async function runCollection({
       } catch (error) {
         source.signal?.throwIfAborted();
         lastError = error;
+        const nonRetryable =
+          /AaITR URL|outside configured official hosts|outside approved provider host|Blocked fetch to private|Blocked DNS resolution|Disallowed URL protocol|embedded credentials|redirect limit exceeded|exceeds size limit/i.test(
+            String(error?.message || "")
+          );
         if (
+          nonRetryable ||
           attempt === fetchRetries ||
           transportErrorDetails(error, initialUrl).code === "ENOTFOUND"
         ) {
@@ -1039,7 +1197,6 @@ export async function runCollection({
         "--disable-gpu",
         "--disable-dev-shm-usage",
         "--no-first-run",
-        "--no-sandbox",
         `--virtual-time-budget=${virtualTimeBudgetMs}`,
         "--dump-dom",
         targetUrl
@@ -1267,6 +1424,21 @@ export async function runCollection({
               return records.map((record) => ({ ...record, raw: { ...record.raw, attempts } }));
             }
           } catch (error) {
+            const stderrText = String(error?.stderr || error?.message || "");
+            if (/sandbox|setuid|namespace|zygote|Operation not permitted|EPERM/i.test(stderrText)) {
+              attempts.push({
+                strategy: "headless_chrome",
+                url: targetUrl,
+                finalUrl: targetUrl,
+                httpStatus: null,
+                ok: false,
+                via: "headless_chrome",
+                bytes: 0,
+                outcome: "skipped",
+                note: `Sandboxed Chrome probe unavailable on host (refusing --no-sandbox): ${cleanText(stderrText).slice(0, 180)}`
+              });
+              break;
+            }
             attempts.push(summarizeErrorAttempt("headless_chrome", targetUrl, error));
           }
         }
@@ -1324,7 +1496,10 @@ export async function runCollection({
           isAntiBotResult,
           baseRecord,
           blockedRecord,
-          errorRecord
+          errorRecord,
+          ...(fetchImpl ? { fetchImpl } : {}),
+          ...(lookupImpl ? { lookupImpl } : {}),
+          ...(allowUnresolvedForMockFetch === true ? { allowUnresolvedForMockFetch: true } : {})
         });
       }
 
@@ -1431,6 +1606,9 @@ export async function runCollection({
     return [...lanes.values()].sort((a, b) => b.length - a.length);
   }
 
+  let announcementPlan = null;
+  let seedPlan = null;
+
   async function timedMonitorSource(source) {
     const startedMs = Date.now();
     const budget = Number(source.timeBudgetMs ?? sourceTimeBudgetMs);
@@ -1439,7 +1617,8 @@ export async function runCollection({
     }
     if (collectionState && !collectionState.due(source.id, new Date().toISOString())) {
       const health = collectionState.sourceState(source.id);
-      const records = [
+      const attemptedAt = new Date().toISOString();
+      const rawCooldownRecords = [
         {
           ...errorRecord(source, new Error(`上次核验受限，冷却至 ${health.nextAttemptAt} 后重试`)),
           id: `${source.id}:diagnostic`,
@@ -1450,20 +1629,26 @@ export async function runCollection({
         }
       ];
       return {
-        records: collectionState.saveSource(source, records, new Date().toISOString(), generatedAt, {
-          skipped: true
-        }),
+        records: validateSourceRecords(
+          source,
+          rawCooldownRecords,
+          enrichProductSignals,
+          errorRecord,
+          { expectedFetchedAt: generatedAt }
+        ),
+        attemptedAt,
+        skipped: true,
         durationMs: 0
       };
     }
     if (collectionState) {
       source = {
         ...source,
-        skuPriority: collectionState.priorityPids(source.id),
+        skuPriority: collectionState.priorityPids(source.id, announcementPlan, seedPlan),
         catalogUrls: [
           ...new Set([
             ...(source.catalogUrls ?? []),
-            ...collectionState.pendingJobs(source.id).map((j) => j.url)
+            ...collectionState.pendingJobs(source.id, announcementPlan).map((j) => j.url)
           ])
         ].slice(0, 32)
       };
@@ -1502,16 +1687,28 @@ export async function runCollection({
       env.MONITOR_FALLBACK_PROXY,
       { dmitEnabled: Boolean(env.MONITOR_DMIT_CURL_LIB) }
     );
+    const validatedBeforePersist = validateSourceRecords(
+      source,
+      records,
+      enrichProductSignals,
+      errorRecord,
+      { expectedFetchedAt: generatedAt }
+    );
     return {
-      records: collectionState
-        ? collectionState.saveSource(source, records, new Date().toISOString(), generatedAt)
-        : records,
+      records: validatedBeforePersist,
+      attemptedAt: new Date().toISOString(),
+      skipped: false,
       durationMs: Date.now() - startedMs
     };
   }
 
   try {
-    collectionState?.seed(previousPayload);
+    // Keep baseline products in memory as a read-only planning fallback when SQLite is
+    // unseeded so rejected stale crawls perform ZERO SQLite writes before freshness passes.
+    seedPlan =
+      collectionState && previousPayload?.products?.length
+        ? collectionState.planSeed(previousPayload)
+        : null;
     const runStartedMs = Date.now();
 
     if (env.MONITOR_ANNOUNCEMENTS === "1") {
@@ -1523,102 +1720,343 @@ export async function runCollection({
         "monitor/announcements.json",
         defaultAnnouncementsPath
       );
-      await refreshAnnouncements(
+      announcementPlan = await planAnnouncementUpdates(
         collectionState,
         JSON.parse(readFileSync(annConfigPath, "utf8")),
-        sources
+        sources,
+        generatedAt,
+        { seedPlan }
       );
     }
 
     const timings = [];
-    const resultsBySource = [];
+    const crawledBySource = [];
     await mapWithConcurrency(buildSourceLanes(sources), monitorConcurrency, async (lane) => {
       for (const { source, index } of lane) {
-        const { records, durationMs } = await timedMonitorSource(source);
-        resultsBySource[index] = validateSourceRecords(
-          source,
-          records,
-          enrichProductSignals,
-          errorRecord
-        );
-        timings.push({ id: source.id, durationMs });
+        const result = await timedMonitorSource(source);
+        crawledBySource[index] = result;
+        timings.push({ id: source.id, durationMs: result.durationMs });
       }
     });
 
-    const products = resultsBySource.flat();
-    products.sort(
-      (a, b) =>
-        statusRank(a.status) - statusRank(b.status) ||
-        (a.priceValue ?? 999_999) - (b.priceValue ?? 999_999)
-    );
-
-    const summary = products.reduce(
-      (acc, product) => {
-        acc.total += 1;
-        acc[product.status] = (acc[product.status] ?? 0) + 1;
-        return acc;
-      },
-      { total: 0, available: 0, unavailable: 0, unknown: 0, blocked: 0, error: 0 }
-    );
-
-    const generatedAtMs = Date.parse(generatedAt);
-    const maxProductTimestampMs = products.reduce((maxMs, p) => {
-      for (const candidate of [
-        p?.observedAt,
-        p?.verification?.observedAt,
-        p?.verification?.attemptedAt,
-        p?.verification?.verifiedAt
-      ]) {
-        const ms = candidate ? Date.parse(candidate) : NaN;
-        if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
-      }
-      return maxMs;
-    }, generatedAtMs);
-    const publishedAt = new Date(Math.max(Date.now(), maxProductTimestampMs)).toISOString();
-
-    const payload = {
-      schemaVersion: 1,
-      generatedAt,
-      publishedAt,
-      ...(collectionState ? { sourceHealth: collectionState.sourceHealth() } : {}),
-      ...(collectionState && env.MONITOR_ANNOUNCEMENTS === "1"
-        ? { announcements: collectionState.announcementPayload(publishedAt) }
-        : {}),
-      sourceCount: sources.length,
-      summary,
-      ...trackEvents(previousPayload, { generatedAt, products }),
-      ...(exchangeRates ? { exchangeRates } : {}),
-      products
-    };
-
     const expectedSourceIds = sources.map((source) => source.id);
-    const validationErrors = validateMonitorPayload(payload, { expectedSourceIds });
-    if (validationErrors.length) {
-      throw new Error(
-        `Monitor data validation failed: ${validationErrors.slice(0, 5).join("; ")}`
+
+    // Build payload + read-only SQLite plans with cross-source duplicate-ID isolation
+    // BEFORE committing anything to SQLite so colliding sources or rejected older crawls
+    // can NEVER poison or diverge SQLite state from published inventory.
+    function buildBatchForBaseline(baselinePayload) {
+      const resultsBySource = [];
+      const plansBySource = [];
+
+      for (let i = 0; i < sources.length; i += 1) {
+        const source = sources[i];
+        const crawled = crawledBySource[i];
+        if (collectionState) {
+          let plan = collectionState.planSource(
+            source,
+            crawled.records,
+            crawled.attemptedAt,
+            generatedAt,
+            { skipped: crawled.skipped, announcementPlan, seedPlan }
+          );
+          let validated = validateSourceRecords(
+            source,
+            plan.records,
+            enrichProductSignals,
+            errorRecord,
+            { expectedFetchedAt: generatedAt }
+          );
+          if (validated.length === 1 && validated[0].id === `${source.id}:schema-diagnostic`) {
+            plan = collectionState.planSource(
+              source,
+              validated,
+              crawled.attemptedAt,
+              generatedAt,
+              { skipped: crawled.skipped, includeHistory: false, announcementPlan, seedPlan }
+            );
+          }
+          resultsBySource[i] = validated;
+          plansBySource[i] = plan;
+        } else {
+          resultsBySource[i] = crawled.records;
+          plansBySource[i] = null;
+        }
+      }
+
+      // Guard against cross-source duplicate product IDs BEFORE global merge and BEFORE SQLite commit
+      const seenGlobalIds = new Set();
+      for (let i = 0; i < sources.length; i += 1) {
+        const source = sources[i];
+        const crawled = crawledBySource[i];
+        const sourceRecords = resultsBySource[i] || [];
+        const colliding = sourceRecords.find((record) => seenGlobalIds.has(record.id));
+        if (colliding) {
+          const diag = enrichProductSignals({
+            ...errorRecord(
+              source,
+              new Error(`Cross-source duplicate product id ${colliding.id}`)
+            ),
+            id: `${source.id}:duplicate-id-diagnostic`,
+            diagnostic: true
+          });
+          resultsBySource[i] = [diag];
+          if (collectionState) {
+            plansBySource[i] = collectionState.planSource(
+              source,
+              [diag],
+              crawled.attemptedAt,
+              generatedAt,
+              { skipped: false, includeHistory: false, announcementPlan, seedPlan }
+            );
+          }
+          seenGlobalIds.add(diag.id);
+        } else {
+          for (const record of sourceRecords) seenGlobalIds.add(record.id);
+        }
+      }
+
+      const products = resultsBySource.flat();
+      products.sort(
+        (a, b) =>
+          statusRank(a.status) - statusRank(b.status) ||
+          (a.priceValue ?? 999_999) - (b.priceValue ?? 999_999)
       );
+
+      const summary = products.reduce(
+        (acc, product) => {
+          acc.total += 1;
+          acc[product.status] = (acc[product.status] ?? 0) + 1;
+          return acc;
+        },
+        { total: 0, available: 0, unavailable: 0, unknown: 0, blocked: 0, error: 0 }
+      );
+
+      const generatedAtMs = Date.parse(generatedAt);
+      const maxProductTimestampMs = products.reduce((maxMs, p) => {
+        for (const candidate of [
+          p?.observedAt,
+          p?.verification?.observedAt,
+          p?.verification?.attemptedAt,
+          p?.verification?.verifiedAt
+        ]) {
+          const ms = candidate ? Date.parse(candidate) : NaN;
+          if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
+        }
+        return maxMs;
+      }, generatedAtMs);
+      const publishedAt = new Date(Math.max(Date.now(), maxProductTimestampMs)).toISOString();
+
+      const batchPayload = {
+        schemaVersion: 1,
+        generatedAt,
+        publishedAt,
+        ...(collectionState
+          ? { sourceHealth: collectionState.previewSourceHealth(plansBySource, expectedSourceIds) }
+          : {}),
+        ...(collectionState && env.MONITOR_ANNOUNCEMENTS === "1"
+          ? {
+              announcements: collectionState.previewAnnouncementPayload(
+                plansBySource,
+                publishedAt,
+                expectedSourceIds,
+                announcementPlan
+              )
+            }
+          : {}),
+        sourceCount: sources.length,
+        summary,
+        ...trackEvents(baselinePayload, { generatedAt, products }),
+        ...(exchangeRates ? { exchangeRates } : {}),
+        products
+      };
+
+      const validationErrors = validateMonitorPayload(batchPayload, { expectedSourceIds });
+      if (validationErrors.length) {
+        throw new Error(
+          `Monitor data validation failed: ${validationErrors.slice(0, 5).join("; ")}`
+        );
+      }
+
+      const observationsByProduct = collectionState
+        ? collectionState.previewRecentObservationsByProduct(plansBySource, 10, seedPlan)
+        : new Map();
+
+      return {
+        payload: batchPayload,
+        plans: plansBySource,
+        observationsByProduct,
+        summary,
+        products
+      };
     }
 
+    let currentBatch = buildBatchForBaseline(previousPayload);
+    let payload = currentBatch.payload;
+
     if (!onlySourceIds.size && isDefaultProdOutput) {
-      const observationsByProduct = collectionState
-        ? collectionState.recentObservationsByProduct(10)
-        : new Map();
-      await publishBatch({
-        fullPayload: payload,
+      const { isCanonicalProductionOutput } = assertSafeMonitorOutputPath({
+        outputPath,
+        rawOutput,
+        canonicalProductsPath: defaultProdOutput,
+        prodDataDirs,
+        isSubsetCrawl: false
+      });
+      if (!isCanonicalProductionOutput) {
+        throw new Error(
+          `Canonical output target ${outputPath} drifted from ${defaultProdOutput} during crawl`
+        );
+      }
+      assertNotSymlinkFile(join(canonicalizePath(dataDir), "products.json"), "output file");
+      const publishResult = await publishBatch({
+        fullPayload: currentBatch.payload,
         dataDir,
         v1OutputPath: outputPath,
         expectedSourceIds,
-        observationsByProduct,
-        logger
+        observationsByProduct: currentBatch.observationsByProduct,
+        baselineGeneratedAt,
+        baselineV1Sha256,
+        stateDbPath: resolvedStateDbPath,
+        logger,
+        hooks: {
+          rebuildOnBaselineChange(committedV1Payload) {
+            seedPlan =
+              collectionState && committedV1Payload?.products?.length
+                ? collectionState.planSeed(committedV1Payload)
+                : null;
+            currentBatch = buildBatchForBaseline(committedV1Payload);
+            return {
+              payload: currentBatch.payload,
+              observationsByProduct: currentBatch.observationsByProduct
+            };
+          },
+          commitState({ snapshotId, v1Sha256, snapshotSha256, payload: committedPayload }) {
+            collectionState?.commitBatch(currentBatch.plans, {
+              startedAt: generatedAt,
+              summary: committedPayload.summary,
+              announcementPlan,
+              seedPayload: seedPlan?.payload ?? null,
+              publishMeta: {
+                snapshotId,
+                v1Sha256,
+                snapshotSha256,
+                generatedAt: committedPayload.generatedAt
+              }
+            });
+          }
+        }
       });
+      if (publishResult?.payload) {
+        payload = publishResult.payload;
+      }
     } else {
-      mkdirSync(dirname(outputPath), { recursive: true });
-      const tempProductsPath = `${outputPath}.${process.pid}.tmp`;
+      const parentKind = onlySourceIds.size > 0 ? "Subset output" : "Output";
+      const assertPinnedNonProdTarget = ({ expectParentCreated = false } = {}) => {
+        assertNotSymlinkFile(outputPath, "output file");
+        const currentParentDir = canonicalizePath(logicalOutputDir);
+        if (currentParentDir !== pinnedOutputParentDir) {
+          throw new Error(
+            `${parentKind} parent directory changed during crawl: expected ${pinnedOutputParentDir}, got ${currentParentDir}`
+          );
+        }
+        if (pinnedOutputParentStat !== null || expectParentCreated) {
+          let currentParentStat;
+          let pinnedDirStat;
+          try {
+            currentParentStat = statSync(logicalOutputDir);
+            pinnedDirStat = statSync(pinnedOutputParentDir);
+          } catch (err) {
+            throw new Error(
+              `${parentKind} parent directory changed during crawl (${logicalOutputDir}: ${err?.message || err})`,
+              { cause: err }
+            );
+          }
+          if (
+            currentParentStat.dev !== pinnedDirStat.dev ||
+            currentParentStat.ino !== pinnedDirStat.ino ||
+            (pinnedOutputParentStat !== null &&
+              (currentParentStat.dev !== pinnedOutputParentStat.dev ||
+                currentParentStat.ino !== pinnedOutputParentStat.ino))
+          ) {
+            throw new Error(
+              `${parentKind} parent directory changed during crawl (inode mismatch for ${logicalOutputDir})`
+            );
+          }
+        }
+        const pinnedTargetPath = join(pinnedOutputParentDir, basename(outputPath));
+        assertNotSymlinkFile(pinnedTargetPath, "output file");
+        const logicalCheck = assertSafeMonitorOutputPath({
+          outputPath,
+          rawOutput,
+          canonicalProductsPath: defaultProdOutput,
+          prodDataDirs,
+          isSubsetCrawl: onlySourceIds.size > 0
+        });
+        const pinnedCheck = assertSafeMonitorOutputPath({
+          outputPath: pinnedTargetPath,
+          rawOutput,
+          canonicalProductsPath: defaultProdOutput,
+          prodDataDirs,
+          isSubsetCrawl: onlySourceIds.size > 0
+        });
+        if (logicalCheck.isCanonicalProductionOutput || pinnedCheck.isCanonicalProductionOutput) {
+          throw new Error(
+            `${parentKind} target ${pinnedTargetPath} resolved to canonical production output during crawl`
+          );
+        }
+        return pinnedTargetPath;
+      };
+
+      const pinnedTargetPath = assertPinnedNonProdTarget();
+
+      // Check committed output integrity & freshness BEFORE writing non-prod output or SQLite state
+      const existingBaseline = readBaselineJsonFailClosed({
+        outputPath: pinnedTargetPath,
+        dataDir: pinnedOutputParentDir,
+        stateDbPath: resolvedStateDbPath,
+        label: "existing output"
+      });
+      const existing = existingBaseline.payload;
+      const existingMs = timestampMs(existing?.generatedAt);
+      const incomingMs = timestampMs(generatedAt);
+      if (Number.isFinite(incomingMs) && Number.isFinite(existingMs) && incomingMs < existingMs) {
+        throw new Error(
+          `Cannot publish stale batch (${generatedAt}): snapshot cannot precede committed inventory (${existing.generatedAt})`
+        );
+      }
+
+      mkdirSync(pinnedOutputParentDir, { recursive: true });
+      if (pinnedOutputParentStat === null) {
+        pinnedOutputParentStat = statSync(pinnedOutputParentDir);
+      }
+      assertPinnedNonProdTarget({ expectParentCreated: true });
+
+      const tempProductsPath = join(
+        pinnedOutputParentDir,
+        `${basename(outputPath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
+      );
       writeFileSync(tempProductsPath, `${JSON.stringify(payload, null, 2)}\n`);
-      renameSync(tempProductsPath, outputPath);
+      try {
+        assertPinnedNonProdTarget({ expectParentCreated: true });
+        collectionState?.commitBatch(currentBatch.plans, {
+          startedAt: generatedAt,
+          summary: currentBatch.summary,
+          announcementPlan,
+          seedPayload: seedPlan?.payload ?? null
+        });
+        assertPinnedNonProdTarget({ expectParentCreated: true });
+        renameSync(tempProductsPath, pinnedTargetPath);
+      } catch (err) {
+        try {
+          unlinkSync(tempProductsPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
     }
 
-    collectionState?.finishRun(generatedAt, summary);
+    const products = payload.products;
+    const summary = payload.summary;
     logger.log(
       `Wrote ${outputPath} with ${products.length} records from ${sources.length} sources in ${((Date.now() - runStartedMs) / 1000).toFixed(1)}s (concurrency ${monitorConcurrency})`
     );

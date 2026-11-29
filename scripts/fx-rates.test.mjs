@@ -113,3 +113,19 @@ test("unavailable FX without a valid cache creates no invented snapshot", async 
   assert.equal(invalid.snapshot, null);
   assert.equal(readFileSync(filePath, "utf8"), '{"broken":');
 });
+
+test("obsolete ECB reference dates (>7 days old) report stale:true and updated:false without bumping fetchedAt", async (t) => {
+  const filePath = join(tempDirectory(t), "fx.json");
+  const prior = cached();
+  const priorRaw = JSON.stringify(prior);
+  writeFileSync(filePath, priorRaw);
+  const res = await updateRates({
+    filePath,
+    now: "2026-11-28T12:00:00.000Z",
+    logger: quiet,
+    fetchImpl: async () => new Response(xml("2026-11-15"))
+  });
+  assert.equal(res.updated, false);
+  assert.equal(res.stale, true);
+  assert.equal(readFileSync(filePath, "utf8"), priorRaw);
+});

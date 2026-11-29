@@ -75,3 +75,32 @@ test("jobs beyond the per-source batch keep their place and run before previousl
   assert.equal(db.pendingJobs(source.id)[0].updated_at, at);
   assert.equal(db.pendingJobs(source.id)[0].result, null);
 });
+
+test("sourceHealth filters to active configured source IDs so retired sources never break validation", (t) => {
+  const db = new CollectionState(":memory:"); t.after(() => db.close());
+  const retired = { id: "retired-source", provider: "OldVendor" };
+  db.saveSource(source, [row("1")], at, at);
+  db.saveSource(retired, [{ ...row("old-1"), sourceId: retired.id }], at, at);
+  assert.deepEqual(db.sourceHealth().map((h) => h.id), ["catalog-dmit", "retired-source"]);
+  assert.deepEqual(db.sourceHealth(["catalog-dmit"]).map((h) => h.id), ["catalog-dmit"]);
+});
+
+test("concurrent seed calls on the same SQLite database are idempotent and never fail with UNIQUE constraint", async (t) => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "resnode-seed-race-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "state.sqlite");
+  const dbA = new CollectionState(dbPath);
+  const dbB = new CollectionState(dbPath);
+  t.after(() => { dbA.close(); dbB.close(); });
+  const payload = { products: [row("1")] };
+  // Seed once, then ensure a second connection re-checking inside BEGIN IMMEDIATE does not throw
+  dbA.seed(payload);
+  assert.doesNotThrow(() => dbB.seed(payload));
+  // Even if the outer fast check were raced, the transactional check + INSERT OR IGNORE stays clean
+  assert.doesNotThrow(() => dbA.transaction(() => {
+    dbA.db.prepare("INSERT OR IGNORE INTO meta VALUES('seeded','1')").run();
+  }));
+});

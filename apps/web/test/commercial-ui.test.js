@@ -402,7 +402,7 @@ describe("Track 2 Commercial UI: /go Affiliate Links, Promo Chips, Disclosure Fo
     expect(fetchedUrls.filter((u) => u.includes("community/config.json")).length).toBe(1);
     const modal = document.querySelector("[data-community-modal]");
     expect(modal?.hidden).toBe(false);
-    expect(modal?.textContent).toContain("加入 VPS雷达 补货通知与跨境运维社群");
+    expect(modal?.textContent).toContain("加入 VPS雷达 补货通知与技术交流群");
     expect(modal?.textContent).toContain("@custom_radar_chan");
     expect(modal?.textContent).toContain("custom_wx_id");
     expect(modal?.querySelector("[data-community-card='qq']")).toBeNull();
@@ -432,6 +432,46 @@ describe("Track 2 Commercial UI: /go Affiliate Links, Promo Chips, Disclosure Fo
     app.store.setCommunityModalOpen(true);
     await flushUi();
     expect(fetchedUrls.filter((u) => u.includes("community/config.json")).length).toBe(1);
+  });
+
+  it("prioritizes explicit wechatGroupQrUrls, preserves original group numbers after filtering invalid items, and exposes aria-pressed", async () => {
+    setupHostDom("https://vpsld.com/");
+    const now = Date.parse("2026-11-27T12:00:00.000Z");
+    const payload = makeCommercialPayload(now);
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes("data/community/config.json")) {
+        return Response.json({
+          wechatGroupQrUrls: ["", "javascript:alert(1)", "/data/community/group-3.png", "/data/community/group-4.png"]
+        });
+      }
+      return Response.json(payload);
+    });
+
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: fetchMock,
+      initialNowMs: now,
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    app.store.setCommunityModalOpen(true);
+    await flushUi();
+
+    const modal = document.querySelector("[data-community-modal]");
+    expect(modal?.textContent).toContain("微信技术交流群（3～4 群）");
+    const tabs = [...modal.querySelectorAll("[data-wechat-group-tab]")];
+    expect(tabs.map((el) => el.textContent.trim())).toEqual(["群3", "群4"]);
+    expect(tabs[0].getAttribute("aria-pressed")).toBe("true");
+    expect(tabs[1].getAttribute("aria-pressed")).toBe("false");
+    expect(modal.querySelector("[data-wechat-qr]")?.getAttribute("src")).toBe("/data/community/group-3.png");
+
+    tabs[1].click();
+    await nextTick();
+    expect(tabs[0].getAttribute("aria-pressed")).toBe("false");
+    expect(tabs[1].getAttribute("aria-pressed")).toBe("true");
+    expect(modal.querySelector("[data-wechat-qr]")?.getAttribute("src")).toBe("/data/community/group-4.png");
   });
 
   it("validates PartnerModal form client-side, blocks honeypot spam, submits POST ./api/v1/submissions, and offers email fallback on 429/offline", async () => {
@@ -525,7 +565,7 @@ describe("Track 2 Commercial UI: /go Affiliate Links, Promo Chips, Disclosure Fo
       promoInfo: "ACME90 9折码"
     });
     expect(modal.querySelector("[data-partner-success]")?.textContent).toContain(
-      "已收到您的合作/收录申请，站长 TG 已收到实时提醒，将在 24h 内对接！"
+      "申请已登记入库，站长将尽快核验并联系"
     );
 
     // 4. Reset form and test 429 / offline fallback offering 1-click email copy

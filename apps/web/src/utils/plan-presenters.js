@@ -1,4 +1,37 @@
-import { plain, providerInitial } from "@resnode-radar/contracts";
+import { buildGoUrl, plain, providerInitial } from "@resnode-radar/contracts";
+
+/**
+ * Computes the base-aware `/go` route prefix from `<meta name="radar-base">` and the current URL.
+ * - Root deployments (`base === "/"`) emit `/go` (e.g. `/go/bwh?...`), preserving root VPS/Worker routing.
+ * - Subpath deployments (e.g. `/mirror/`) emit `/mirror/go` so outbound redirect links never escape the mounted app root.
+ */
+export function resolveGoBasePath({
+  doc = globalThis.document,
+  locationHref = globalThis.window?.location?.href || "https://vpsld.com/"
+} = {}) {
+  try {
+    const pageUrl = new URL(locationHref, "https://vpsld.com/");
+    const metaBase =
+      doc?.querySelector?.('meta[name="radar-base"]')?.getAttribute?.("content")?.trim() || "./";
+    let siteRoot = new URL(metaBase, pageUrl);
+    if (siteRoot.origin !== pageUrl.origin || siteRoot.username || siteRoot.password) {
+      siteRoot = new URL("./", pageUrl);
+    }
+    const rootPath = siteRoot.pathname.endsWith("/")
+      ? siteRoot.pathname
+      : `${siteRoot.pathname}/`;
+    if (rootPath === "/") return "/go";
+    return new URL("go", `${siteRoot.origin}${rootPath}`).pathname.replace(/\/+$/, "");
+  } catch {
+    return "/go";
+  }
+}
+
+export function resolveGoHref(providerOrId, opts = {}) {
+  const { doc, locationHref, ...rest } = opts || {};
+  const basePath = resolveGoBasePath({ doc, locationHref });
+  return buildGoUrl(providerOrId, { ...rest, basePath });
+}
 
 export function shortProviderLabel(name) {
   const s = plain(name);

@@ -155,3 +155,21 @@ test("ShanDun parser throws when the API is not the expected public JSON", () =>
   assert.throws(() => parseShandunCatalog(shandun, page(JSON.stringify({ status: 401, msg: "unauthorized" }), shandun.url), { baseRecord }), /schema changed/);
   assert.throws(() => parseShandunCatalog(shandun, page(JSON.stringify({ status: 200, data: { list: [{ id: 1, name: "x", product_group_id_first: 1 }] } }), shandun.url), { baseRecord }), /stock fields/);
 });
+
+test("ShanDun returns status unknown when stock_control is enabled and qty is null or missing", () => {
+  const missingQtyJson = JSON.stringify({
+    status: 200,
+    data: {
+      list: [
+        item({ id: 21, name: "US Null Qty", price: "4.99", stock_control: 1, qty: null, description: "" }),
+        item({ id: 22, name: "US Empty Qty", price: "4.99", stock_control: 1, qty: "", description: "" })
+      ]
+    }
+  });
+  const rows = parseShandunCatalog(shandun, page(missingQtyJson, shandun.url), { baseRecord });
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(row.status, "unknown");
+    assert.equal(row.stockCount, null);
+  }
+});

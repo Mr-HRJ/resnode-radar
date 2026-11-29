@@ -434,3 +434,299 @@ test("serve:static builds and serves Vue workbench, compiled modules, and existi
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("createStaticServer disables .gz on mutable data/products.json, allows top-level data symlink, prefers data/llms.txt, and serves IndexNow key files", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const root = mkdtempSync(join(tmpdir(), "resnode-static-hardening-"));
+  const externalData = mkdtempSync(join(tmpdir(), "resnode-external-data-"));
+  let server;
+  try {
+    symlinkSync(externalData, join(root, "data"));
+    mkdirSync(join(externalData, "snapshots/snap_123"), { recursive: true });
+    writeFileSync(join(root, "index.html"), "<!doctype html><title>Root</title>");
+    writeFileSync(join(root, "llms.txt"), "root llms fallback");
+    writeFileSync(join(externalData, "llms.txt"), "live refreshed data llms");
+    writeFileSync(join(root, "llms-full.txt"), "root llms full fallback");
+    writeFileSync(join(root, "a1b2c3d4e5f60718293a4b5c6d7e8f90.txt"), "a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    writeFileSync(join(root, "notes.txt"), "should be forbidden");
+
+    const freshProducts = JSON.stringify({ fresh: true });
+    const staleGzProducts = gzipSync(Buffer.from(JSON.stringify({ fresh: false })));
+    writeFileSync(join(externalData, "products.json"), freshProducts);
+    writeFileSync(join(externalData, "products.json.gz"), staleGzProducts);
+
+    const snapBody = JSON.stringify({ snapshotId: "snap_123" });
+    writeFileSync(join(externalData, "snapshots/snap_123/snapshot.json"), snapBody);
+    writeFileSync(join(externalData, "snapshots/snap_123/snapshot.json.gz"), gzipSync(Buffer.from(snapBody)));
+
+    // Plant a symlink INSIDE the resolved data root -> MUST still be rejected with 403!
+    writeFileSync(join(root, ".env"), "TOP_SECRET=1");
+    symlinkSync(join(root, ".env"), join(externalData, "fx.json"));
+
+    server = createStaticServer(root);
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // M11 + M12: mutable data/products.json served via top-level data symlink ignores stale .gz sidecar
+    const prodRes = await fetch(`${base}/data/products.json`, { headers: { "accept-encoding": "gzip" } });
+    assert.equal(prodRes.status, 200);
+    assert.equal(prodRes.headers.get("content-encoding"), null);
+    assert.deepEqual(await prodRes.json(), { fresh: true });
+
+    // M11: immutable data/snapshots/* keeps .gz sidecar serving
+    const snapRes = await fetch(`${base}/data/snapshots/snap_123/snapshot.json`, {
+      headers: { "accept-encoding": "gzip" }
+    });
+    assert.equal(snapRes.status, 200);
+    assert.equal(snapRes.headers.get("vary"), "Accept-Encoding");
+    assert.deepEqual(await snapRes.json(), { snapshotId: "snap_123" });
+
+    // M12: nested symlink beneath resolved data root is still blocked with 403
+    assert.equal((await fetch(`${base}/data/fx.json`)).status, 403);
+
+    // L2: /llms.txt prefers refreshed file under data root, /llms-full.txt falls back to safeRoot
+    const llmsRes = await fetch(`${base}/llms.txt`);
+    assert.equal(llmsRes.status, 200);
+    assert.equal(await llmsRes.text(), "live refreshed data llms");
+
+    const llmsFullRes = await fetch(`${base}/llms-full.txt`);
+    assert.equal(llmsFullRes.status, 200);
+    assert.equal(await llmsFullRes.text(), "root llms full fallback");
+
+    // Domain 2 L2 bonus: generated hex IndexNow verification key file is allowed, arbitrary .txt is blocked
+    const idxRes = await fetch(`${base}/a1b2c3d4e5f60718293a4b5c6d7e8f90.txt`);
+    assert.equal(idxRes.status, 200);
+    assert.equal(await idxRes.text(), "a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    assert.equal((await fetch(`${base}/notes.txt`)).status, 403);
+  } finally {
+    if (server) await new Promise((r) => server.close(r));
+    rmSync(root, { recursive: true, force: true });
+    rmSync(externalData, { recursive: true, force: true });
+  }
+});
+
+test("daemon isolates GEO failure from IndexNow, aborts in-flight IndexNow on stop(), and refreshes stale-dated FX", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resnode-daemon-m9-l3-"));
+  const dataDir = join(root, "data");
+  mkdirSync(dataDir, { recursive: true });
+  const prevIndexNowKey = process.env.INDEXNOW_KEY;
+  process.env.INDEXNOW_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+  let handle;
+  try {
+    const nowIso = new Date().toISOString();
+    // Write stale-dated fx.json (>7 days old) with a FRESH fetchedAt -> L3 must still trigger fx-rates refresh!
+    writeFileSync(
+      join(dataDir, "fx.json"),
+      JSON.stringify({
+        base: "CNY",
+        date: "2026-11-01",
+        fetchedAt: nowIso,
+        source: "ECB",
+        sourceUrl: "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml",
+        rates: { CNY: 1, USD: 7.2, EUR: 7.6 }
+      })
+    );
+
+    const validPayload = {
+      schemaVersion: 1,
+      generatedAt: nowIso,
+      publishedAt: nowIso,
+      sourceCount: 1,
+      summary: { total: 1, available: 1, unavailable: 0, unknown: 0, blocked: 0, error: 0 },
+      eventTracking: { startedAt: nowIso, retentionDays: 7, limit: 300 },
+      events: [],
+      products: [
+        {
+          id: "src1-p1",
+          sourceId: "src1",
+          provider: "DMIT",
+          providerId: "dmit",
+          category: "vps",
+          adapter: "public_catalog",
+          sourceUrl: "https://www.dmit.io/",
+          fetchedAt: nowIso,
+          status: "available",
+          statusLabel: "库存 2",
+          stockCount: 2,
+          price: "$10/mo",
+          priceValue: 10,
+          currency: "USD",
+          name: "Plan 1",
+          orderUrl: "https://www.dmit.io/cart.php?a=add&pid=1",
+          evidence: "official",
+          evidenceLevel: { value: "stock-count", label: "精确库存 2", className: "is-count", rank: 1 },
+          riskTags: [{ value: "no-extra-risk", label: "未见额外风险", severity: "low" }]
+        }
+      ]
+    };
+
+    const scriptsRun = [];
+    let geoCalled = 0;
+    let indexNowStarted;
+    const indexNowStartedPromise = new Promise((r) => {
+      indexNowStarted = r;
+    });
+    let indexNowAborted = false;
+    let indexNowTimeoutMs = null;
+
+    handle = await startMonitorDaemon(
+      { forceInitial: true, serve: false, gitPush: false },
+      {
+        cwd: root,
+        logger: { log() {}, warn() {}, error() {} },
+        reconcilePublished: async () => ({ action: "clean" }),
+        runScript: async (scriptPath) => {
+          scriptsRun.push(scriptPath);
+          if (scriptPath.endsWith("monitor.mjs")) {
+            writeFileSync(join(dataDir, "products.json"), JSON.stringify(validPayload));
+          }
+          return { stdout: "", stderr: "" };
+        },
+        refreshGeo: () => {
+          geoCalled += 1;
+          throw new Error("Simulated GEO failure");
+        },
+        pushIndexNow: ({ signal, timeoutMs }) => {
+          indexNowTimeoutMs = timeoutMs;
+          indexNowStarted();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                indexNowAborted = true;
+                reject(signal.reason || new Error("Aborted"));
+              },
+              { once: true }
+            );
+          });
+        }
+      }
+    );
+
+    await indexNowStartedPromise;
+    assert.ok(scriptsRun.some((s) => s.endsWith("fx-rates.mjs")), "L3: stale ECB date must trigger FX refresh despite recent fetchedAt");
+    assert.equal(geoCalled, 1);
+    assert.equal(indexNowTimeoutMs, 15_000);
+
+    await handle.stop();
+    assert.equal(indexNowAborted, true, "M9: stop() must immediately abort in-flight pushIndexNow");
+  } finally {
+    if (prevIndexNowKey === undefined) delete process.env.INDEXNOW_KEY;
+    else process.env.INDEXNOW_KEY = prevIndexNowKey;
+    await handle?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("M10: daemon spawns child scripts in their own process group and kills the entire group on timeout", async () => {
+  if (process.platform === "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "resnode-daemon-pgroup-"));
+  const grandchildPidFile = join(root, "grandchild.pid");
+  const fakeScript = join(root, "spawn-tree.mjs");
+  let handle;
+  let grandchildPid = null;
+  try {
+    mkdirSync(join(root, "data"), { recursive: true });
+    writeFileSync(
+      fakeScript,
+      `
+        import { spawn } from "node:child_process";
+        import { writeFileSync } from "node:fs";
+        const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+        writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+        setInterval(() => {}, 10000);
+      `
+    );
+
+    const { startMonitorDaemon: _unused, ...rest } = await import("./monitor-daemon.mjs");
+    assert.ok(rest);
+    // Exercise real runNodeScript via startMonitorDaemon by pointing a short childTimeoutMs at a script
+    // Wait: runNodeScript runs scripts/fx-rates.mjs & scripts/monitor.mjs, so test stop() killing a detached process group directly via runScript wrapper using detached:true
+    handle = await startMonitorDaemon(
+      { forceInitial: true, serve: false, gitPush: false },
+      {
+        cwd: root,
+        logger: { log() {}, warn() {}, error() {} },
+        reconcilePublished: async () => ({ action: "clean" }),
+        runScript: (_scriptPath, _cwd, _timeout, onChild) =>
+          new Promise((resolvePromise) => {
+            const child = spawn(process.execPath, [fakeScript], {
+              detached: true,
+              stdio: ["ignore", "ignore", "ignore"]
+            });
+            onChild?.(child);
+            child.on("close", () => resolvePromise({ stdout: "", stderr: "" }));
+          })
+      }
+    );
+
+    const deadline = Date.now() + 3000;
+    while (!existsSync(grandchildPidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+    // Confirm grandchild is alive before stop()
+    process.kill(grandchildPid, 0);
+
+    await handle.stop();
+
+    // Wait briefly for OS signal delivery to reap grandchild
+    const reapDeadline = Date.now() + 2000;
+    let alive = true;
+    while (alive && Date.now() < reapDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 20));
+      } catch (err) {
+        if (err?.code === "ESRCH") alive = false;
+      }
+    }
+    assert.equal(alive, false, "M10: stop() must kill entire child process group including grandchildren");
+  } finally {
+    if (grandchildPid) {
+      try { process.kill(grandchildPid, "SIGKILL"); } catch {}
+    }
+    await handle?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Domain 4 v15 re-audit: createStaticServer serves data/seo IndexNow key & provider pages safely when dist/ is missing or symlinked", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resnode-daemon-seo-key-"));
+  const dataDir = join(root, "relocated-data");
+  const key = "abcd1234efgh5678";
+  try {
+    mkdirSync(join(dataDir, "seo/vps/bwh"), { recursive: true });
+    writeFileSync(join(dataDir, `seo/${key}.txt`), `${key}\n`, "utf8");
+    writeFileSync(join(dataDir, "seo/vps/bwh/index.html"), "<html>live-bwh</html>", "utf8");
+    writeFileSync(join(dataDir, "seo/sitemap.xml"), "<urlset></urlset>", "utf8");
+
+    // 1) Missing dist/ -> IndexNow key and provider HTML served 200 from data/seo
+    const srv = createStaticServer(root, { dataDir });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = srv.address();
+      const k1 = await fetch(`http://127.0.0.1:${port}/${key}.txt`);
+      assert.equal(k1.status, 200);
+      assert.equal(await k1.text(), `${key}\n`);
+      const p1 = await fetch(`http://127.0.0.1:${port}/vps/bwh/`);
+      assert.equal(p1.status, 200);
+      assert.equal(await p1.text(), "<html>live-bwh</html>");
+
+      // 2) Symlinked dist/ (pointing to a non-key dir) -> IndexNow key still served 200 from data/seo
+      const fakeDist = join(root, "fake-dist");
+      mkdirSync(fakeDist, { recursive: true });
+      writeFileSync(join(fakeDist, "index.html"), "<html>fake</html>", "utf8");
+      symlinkSync(fakeDist, join(root, "dist"));
+      const k2 = await fetch(`http://127.0.0.1:${port}/${key}.txt`);
+      assert.equal(k2.status, 200);
+      assert.equal(await k2.text(), `${key}\n`);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

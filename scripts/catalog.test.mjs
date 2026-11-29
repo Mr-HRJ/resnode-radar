@@ -113,8 +113,10 @@ test("catalog excludes only explicit aggregate and add-on names, including table
     assert.equal(rows[0].name, name);
   }
 });
-test("catalog handles decimal comma and dedicated-server exclusions", () => {
+test("catalog handles decimal comma, European thousands grouping, and dedicated-server exclusions", () => {
   const [p] = parse(card().replace('$12.00', '€2,20')); assert.equal(p.priceValue, 2.2);
+  const [euroThousands] = parse(card().replace('$12.00', '€1.234,56')); assert.equal(euroThousands.priceValue, 1234.56);
+  const [euroMillions] = parse(card().replace('$12.00', '€1.234.567,89')); assert.equal(euroMillions.priceValue, 1234567.89);
   assert.equal(parse(card().replace('Tokyo KVM', 'Dedicated Server E5')).length, 0);
 });
 test("discovery stays on official hosts, excludes checkout and language mirrors, strips referrals", () => {

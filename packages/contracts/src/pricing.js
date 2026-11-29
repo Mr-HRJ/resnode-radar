@@ -35,11 +35,53 @@ function dayBillingPeriod(days) {
     : null;
 }
 
+function monthBillingPeriod(n) {
+  if (!Number.isInteger(n) || n <= 0 || n > 120) return null;
+  if (n === 1) return [1, "月"];
+  if (n === 3) return [3, "季"];
+  if (n === 6) return [6, "半年"];
+  if (n === 12) return [12, "年"];
+  if (n === 24) return [24, "两年"];
+  if (n === 36) return [36, "三年"];
+  return [n, `${n}个月`];
+}
+
+function yearBillingPeriod(n) {
+  if (!Number.isInteger(n) || n <= 0 || n > 10) return null;
+  if (n === 1) return [12, "年"];
+  if (n === 2) return [24, "两年"];
+  if (n === 3) return [36, "三年"];
+  return [n * 12, `${n}年`];
+}
+
 function billingPeriod(value, billingDays) {
   const rawDays = dayBillingPeriod(billingDays);
   const found = rawDays ? [rawDays] : [];
-  let remaining = value.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:days?\b|Tage?\b|天)/gi, (match, days) => {
+  // Strip contract commitment clauses (e.g. "12 months contract period, from monthly")
+  // so minimum contract duration is not confused with the billing cycle.
+  let remaining = String(value || "").replace(
+    /(?:^|[^\w.,+−-])\d+\s*(?:months?\b|mos?\b|years?\b|yrs?\b|days?\b)\s+(?:min(?:imum)?\s+)?(?:contract(?:\s+(?:period|term))?|commitment)/gi,
+    " "
+  );
+  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:days?\b|Tage?\b|天)/gi, (match, days) => {
     const period = dayBillingPeriod(Number(days));
+    if (period) found.push(period);
+    return "";
+  });
+  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:weeks?\b|wks?\b|周|週)/gi, (match, weeks) => {
+    const n = Number(weeks);
+    if (Number.isInteger(n) && n > 0 && n <= 520) {
+      found.push([null, n === 1 ? "周" : `${n}周`]);
+    }
+    return "";
+  });
+  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:months?\b|mos?\b|个月|個月)/gi, (match, months) => {
+    const period = monthBillingPeriod(Number(months));
+    if (period) found.push(period);
+    return "";
+  });
+  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:years?\b|yrs?\b|年)/gi, (match, years) => {
+    const period = yearBillingPeriod(Number(years));
     if (period) found.push(period);
     return "";
   });
