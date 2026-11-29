@@ -1062,7 +1062,14 @@ describe("Codex Audit 3/4 Domain 3 Frontend Remediation", () => {
       statsEndpoint: "",
       fetchImpl: async (u) => {
         const s = String(u);
-        if (s.includes("data/community/config.json")) return new Response("Not Found", { status: 404 });
+        if (s.includes("data/community/config.json")) {
+          return Response.json({
+            wechatGroupQrUrls: [
+              "./community/wechat-group-1.png",
+              "./community/wechat-group-2.png"
+            ]
+          });
+        }
         if (s.includes("community/wechat-qr-meta.json")) {
           return Response.json({
             schemaVersion: 1,

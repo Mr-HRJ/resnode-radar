@@ -63,7 +63,7 @@ curl -fsS "https://api.telegram.org/bot${TG_BOT_TOKEN}/getWebhookInfo"
 
 ## 二、2 分钟上传微信交流群二维码（静态持久化目录）
 
-前端社群弹窗默认展示 **Telegram 频道/讨论大群 + 微信技术交流群（1～9 群）** 双栏卡片。群二维码存放于 `apps/web/public/community/wechat-group-1.png` ～ `wechat-group-9.png`（配合同目录 `wechat-qr-meta.json` 校验 sha256 与 7 天有效期），也可在生产 VPS 持久化目录 `/var/lib/resnode-radar/data/community/config.json` 热覆写：
+前端社群弹窗默认展示 **Telegram 频道/讨论大群 + 微信技术交流群（当前主群单码直进）** 双栏卡片，避免开站初期直接铺开多群按钮分散成员。备用群二维码存放于 `apps/web/public/community/wechat-group-1.png` ～ `wechat-group-9.png`（配合同目录 `wechat-qr-meta.json` 校验 sha256 与 7 天有效期），当 1 群满员时只需在生产 VPS 持久化目录 `/var/lib/resnode-radar/data/community/config.json` 热切至下一群（无需重新构建）：
 
 1. 在生产 VPS 创建社区资源目录：
    ```bash

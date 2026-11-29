@@ -21,20 +21,10 @@ export const DEFAULT_COMMUNITY_CONFIG = Object.freeze({
     Object.freeze({ title: "💬 官方交流总群", url: "https://t.me/+kjSSz1n-L4U0NDc1", tag: "交流群" })
   ]),
   wechatId: "bnoai2000",
-  wechatGroupCount: 9,
-  wechatNote: "已建好「VPS雷达交流 1～9 群」，直接扫码进群；如遇满 200 人或二维码满 7 天，可切换下一群或添加站长微信 bnoai2000（备注「雷达」）拉群",
+  wechatGroupCount: 1,
+  wechatNote: "直接扫码加入「VPS雷达交流群」；如遇群满 200 人或二维码满 7 天，可添加站长微信 bnoai2000（备注「雷达」）拉群",
   wechatQrUrl: "./community/wechat-group-1.png",
-  wechatGroupQrUrls: Object.freeze([
-    "./community/wechat-group-1.png",
-    "./community/wechat-group-2.png",
-    "./community/wechat-group-3.png",
-    "./community/wechat-group-4.png",
-    "./community/wechat-group-5.png",
-    "./community/wechat-group-6.png",
-    "./community/wechat-group-7.png",
-    "./community/wechat-group-8.png",
-    "./community/wechat-group-9.png"
-  ]),
+  wechatGroupQrUrls: Object.freeze(["./community/wechat-group-1.png"]),
   qqGroupNumber: "",
   qqGroupUrl: "",
   qqQrUrl: "",

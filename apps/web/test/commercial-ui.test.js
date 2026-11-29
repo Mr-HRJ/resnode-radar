@@ -405,6 +405,12 @@ describe("Track 2 Commercial UI: /go Affiliate Links, Promo Chips, Disclosure Fo
     expect(modal?.textContent).toContain("加入 VPS雷达 补货通知与技术交流群");
     expect(modal?.textContent).toContain("@custom_radar_chan");
     expect(modal?.textContent).toContain("custom_wx_id");
+    // Default single-group mode hides multi-group switcher buttons and avoids "1～9 群" clutter
+    expect(modal?.querySelectorAll("[data-wechat-group-tab]").length).toBe(0);
+    const wechatCard = modal?.querySelector("[data-community-card='wechat']");
+    expect(wechatCard?.querySelector(".community-card-title")?.textContent?.trim()).toBe("微信技术交流群");
+    expect(wechatCard?.textContent).toContain("微信扫码直进");
+    expect(wechatCard?.textContent).not.toContain("1～9 群");
     expect(modal?.querySelector("[data-community-card='qq']")).toBeNull();
     expect(modal?.textContent).toContain("/stock 商家名");
     expect(modal?.textContent).toContain("/home US");

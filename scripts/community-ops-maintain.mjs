@@ -270,7 +270,7 @@ export function auditEffectiveCommunityQrs({
 
   if (activeSlots.length === 0) {
     errors.push("Effective community config defines zero WeChat QR entries");
-    return { ok: false, expectedQrCount: effectiveCfg.wechatGroupCount || 9, wechatQrs, warnings, errors };
+    return { ok: false, expectedQrCount: effectiveCfg.wechatGroupCount || 1, wechatQrs, warnings, errors };
   }
 
   const manifestCache = new Map();

@@ -6133,6 +6133,19 @@
   flex-wrap: wrap;
 }
 
+.modal-flex-head.is-inline-close {
+  flex-wrap: nowrap;
+}
+
+.modal-flex-head.is-inline-close > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.modal-flex-head.is-inline-close > .el-button {
+  flex-shrink: 0;
+}
+
 .modal-main-title {
   margin: 0;
   font-size: var(--text-lg);

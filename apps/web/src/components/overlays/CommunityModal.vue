@@ -279,7 +279,7 @@ const wechatGroupRangeLabel = computed(() => {
     .map((g) => g.groupNumber)
     .filter((n) => Number.isInteger(n));
   if (nums.length === 0) {
-    return `${cfg.value?.wechatGroupCount || 9} 群`;
+    return `${cfg.value?.wechatGroupCount || 1} 群`;
   }
   if (nums.length === 1) {
     return `群${nums[0]}`;
@@ -290,6 +290,16 @@ const wechatGroupRangeLabel = computed(() => {
   }
   return `群${nums.join("、")}`;
 });
+
+const hasMultipleWechatGroups = computed(() => wechatGroupList.value.length > 1);
+
+const wechatCardBadgeLabel = computed(() =>
+  hasMultipleWechatGroups.value ? `${wechatGroupList.value.length} 群扫码直进` : "微信扫码直进"
+);
+
+const wechatCardTitle = computed(() =>
+  hasMultipleWechatGroups.value ? `微信技术交流群（${wechatGroupRangeLabel.value}）` : "微信技术交流群"
+);
 
 const activeWechatGroup = computed(() => {
   const groups = wechatGroupList.value;
@@ -503,7 +513,7 @@ function handleTrapTabKeydown(event) {
       @open-auto-focus="handleOpenAutoFocus"
     >
       <template #header="{ titleId }">
-        <div class="modal-flex-head">
+        <div class="modal-flex-head is-inline-close">
           <div>
             <h2 :id="titleId" class="modal-main-title">
               加入 VPS雷达 补货通知与技术交流群
@@ -632,10 +642,10 @@ function handleTrapTabKeydown(event) {
         <!-- Card 2: WeChat -->
         <article class="community-card" data-community-card="wechat">
           <div class="community-card-head">
-            <span class="pill pill-home">{{ cfg.wechatGroupCount || 9 }} 群扫码直进</span>
+            <span class="pill pill-home">{{ wechatCardBadgeLabel }}</span>
             <span class="mono community-handle">{{ cfg.wechatId }}</span>
           </div>
-          <h3 class="community-card-title">微信技术交流群（{{ wechatGroupRangeLabel }}）</h3>
+          <h3 class="community-card-title">{{ wechatCardTitle }}</h3>
           <p class="community-card-desc">{{ cfg.wechatNote }}</p>
 
           <div

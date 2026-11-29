@@ -780,7 +780,7 @@ test("public daily digest, /hot, /promo, and new_chat_members welcome format cle
       pushTgDigest: false
     });
     assert.equal(opsReport.ok, true);
-    assert.equal(opsReport.wechatQrCount, 9);
+    assert.equal(opsReport.wechatQrCount, 1);
     assert.ok(opsReport.activeAffiliates >= 36);
     assert.ok(opsReport.xPostZhWeight <= 280);
     assert.ok(opsReport.xPostEnWeight <= 280);
