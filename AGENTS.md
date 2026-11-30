@@ -1,0 +1,31 @@
+# ResNode Radar (`vpsld.com`) — Agent Operating Map
+
+> Root map for **Gemini CLI** & **Codex CLI** in T3 Code. Keep under 65 lines.
+> Domain traps auto-load from workspace `AGENTS.md` files (`packages/contracts/`, `apps/collector/`, `apps/server/`, `apps/web/`).
+
+## 1. Progressive Disclosure (Read Before Acting)
+- **Product views, 7 store tags, 8 deal tags & honest pricing:** `docs/product-experience.md`
+- **Collector cadence (20m), stale window (30m), 7d ECB FX fuse & sources:** `docs/monitoring-spec.md`
+- **Production cutover & static allowlist:** `docs/vps-deployment.md`, `docs/cloudflare-deployment.md`
+- **Browser runtime verification checklist:** `.claude/skills/verify/SKILL.md`
+- **Multi-file / cross-workspace changes (>3 files):** draft `PLANS.md` first before editing source.
+
+## 2. T3 Dual-Model Cross-Play Protocol (Gemini × Codex)
+1. **Spec & Plan:** Gemini clarifies intent and writes a concise `PLANS.md` → delegates 1 round of cold-start read-only critique to **Codex** (`delegate_task`, `role: "review"`, hard data/concurrency/boundary flaws only—no style nitpicks).
+2. **Implementation Split by Strength:**
+   - **Frontend / UI / Interactions (`apps/web/`):** Gemini implements + verifies live in T3 `preview_*` (`390px` / `768px` / `1440px`, light & `html.dark`) → Codex reviews XSS, focus traps & state bugs.
+   - **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Codex implements with strict edge-case tests → Gemini audits cross-workspace consistency & live browser rendering.
+3. **Max 3 Repair Attempts:** If verification fails 3 times or hits identical errors twice, stop and escalate instead of looping blindly.
+
+## 3. Canonical Verification Commands (Node >= 24, Pure ESM)
+- **Fast Gate (~8s, run before every commit):** `npm run check`
+- **Full Suite (Node unit + Vitest + Playwright E2E):** `npm test`
+- **Snapshot v1 ↔ v2 Lossless Equivalence:** `npm run monitor:validate`
+- **Local Static + Pulse Preview:** `node scripts/serve-static.mjs --port "${PORT:-4173}"`
+
+## 4. Non-Negotiable Invariants
+1. **Strictly Zero TypeScript:** `0` `.ts`/`.tsx`/`.mts`/`.cts` or `tsconfig*.json` anywhere (`npm run check` fails immediately). Pure JS/MJS + Vue 3 SFCs + Zod contracts only.
+2. **Never Symlink `data/` or `dist/`:** `local-data-middleware.js` and `serve-static.mjs` reject symlinks with HTTP `403`. Seed fresh worktrees via `npm run monitor:seed-v2`.
+3. **Strict Data Honesty:** Never fabricate stock, prices, restock events, or ratings. `blocked`/`unknown` is never `unavailable`. Stop CNY conversion when ECB FX is `> 7` days old.
+4. **Test Integrity (Anti-Reward-Hacking):** Every bug fix adds a test proven `FAIL` on unpatched code. Never delete or weaken existing assertions in `*.test.{js,mjs}` or `browser-e2e.mjs`.
+5. **Secrets & External Write Gate:** Never read/print/commit `.local/*`, `docs/server-connection.md`, tokens, or solve CAPTCHAs. Never deploy to VPS (`62.83.135.52`), Cloudflare, X, WeChat, or Telegram unless explicitly authorized in the current turn.
