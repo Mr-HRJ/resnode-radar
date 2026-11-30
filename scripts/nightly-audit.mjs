@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -32,6 +32,32 @@ const ENV_ALLOWLIST = [
   "SHELL"
 ];
 
+const FLOCK_EXEC_NB_PY = [
+  "import fcntl, os, sys",
+  "lock_path, *cmd = sys.argv[1:]",
+  "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)",
+  "try:",
+  "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+  "except BlockingIOError:",
+  "    sys.exit(75)",
+  "if fd != 3:",
+  "    os.dup2(fd, 3)",
+  "    os.close(fd)",
+  "os.set_inheritable(3, True)",
+  "os.execvp(cmd[0], cmd)"
+].join("\n");
+
+function auditChildStdio(stdoutMode = "inherit") {
+  let fd3 = "ignore";
+  try {
+    fstatSync(3);
+    fd3 = 3;
+  } catch {
+    fd3 = "ignore";
+  }
+  return ["ignore", stdoutMode, "inherit", fd3];
+}
+
 function buildHermeticEnv(extra = {}) {
   const env = { CI: "1" };
   for (const key of ENV_ALLOWLIST) {
@@ -42,17 +68,17 @@ function buildHermeticEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-// Acquire OS kernel flock(2) via `/usr/bin/lockf -k -t 0` for the entire process lifetime.
-// `-k` keeps the lockfile permanently (zero rmSync / zero reaper race), and the Darwin kernel
-// releases the lock automatically on normal exit or crash.
-if (process.env.NIGHTLY_AUDIT_UNDER_LOCKF !== "1") {
+// Acquire kernel flock(2) via python3 os.execv with an inheritable file descriptor:
+// There is NO separate wrapper process—this Node worker itself (and any live child writer it spawns)
+// holds the open file description directly until the entire job tree finishes.
+if (process.env.NIGHTLY_AUDIT_FD_LOCKED !== "1") {
   mkdirSync(stateDir, { recursive: true });
   const res = spawnSync(
-    "/usr/bin/lockf",
-    ["-k", "-t", "0", kernelLockFile, process.execPath, selfPath, ...process.argv.slice(2)],
+    "/usr/bin/python3",
+    ["-c", FLOCK_EXEC_NB_PY, kernelLockFile, process.execPath, selfPath, ...process.argv.slice(2)],
     {
       cwd: repoRoot,
-      env: buildHermeticEnv({ NIGHTLY_AUDIT_UNDER_LOCKF: "1" }),
+      env: buildHermeticEnv({ NIGHTLY_AUDIT_FD_LOCKED: "1" }),
       stdio: "inherit"
     }
   );
@@ -80,20 +106,53 @@ function isCommitPresent(sha) {
   );
 }
 
-function isAncestor(ancestorSha, descendantSha) {
-  if (!ancestorSha || !descendantSha) return false;
-  return (
-    spawnSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
-      cwd: repoRoot,
-      env: buildHermeticEnv()
-    }).status === 0
+// Strictly verifies both commits exist and distinguishes exit 0 (true), 1 (false), and >=2 / 128 (throws).
+function checkIsAncestorStrict(ancestorSha, descendantSha) {
+  if (!isCommitPresent(ancestorSha)) {
+    throw new Error(`Commit object '${ancestorSha}' does not exist in repository.`);
+  }
+  if (!isCommitPresent(descendantSha)) {
+    throw new Error(`Commit object '${descendantSha}' does not exist in repository.`);
+  }
+  const res = spawnSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+    cwd: repoRoot,
+    env: buildHermeticEnv(),
+    encoding: "utf8"
+  });
+  if (res.status === 0) return true;
+  if (res.status === 1) return false;
+  throw new Error(
+    `git merge-base --is-ancestor failed with status ${res.status}: ${(res.stderr || "").trim()}`
   );
 }
 
-// Strictly distinguish ENOENT (returns {}) from corrupted/invalid JSON (throws immediately to protect sibling refs).
+function findRequiredMergeBase(shaA, shaB) {
+  if (!isCommitPresent(shaA) || !isCommitPresent(shaB)) {
+    throw new Error(`Cannot compute merge-base for missing commit object (${shaA}, ${shaB}).`);
+  }
+  const res = spawnSync("git", ["merge-base", shaA, shaB], {
+    cwd: repoRoot,
+    env: buildHermeticEnv(),
+    encoding: "utf8"
+  });
+  const mb = res.status === 0 ? res.stdout.trim() : "";
+  if (res.status !== 0 || !isCommitPresent(mb)) {
+    throw new Error(
+      `Commits ${shaA} and ${shaB} share no common ancestor (merge-base status ${res.status}); use --init-baseline --force only if intentionally switching unrelated histories.`
+    );
+  }
+  return mb;
+}
+
+// Read watermark file directly; return {} ONLY on ENOENT so ENOTDIR/EACCES/EISDIR or corrupt JSON halts immediately.
 function readWatermarksStrict() {
-  if (!existsSync(watermarkFile)) return {};
-  const raw = readFileSync(watermarkFile, "utf8");
+  let raw;
+  try {
+    raw = readFileSync(watermarkFile, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw err;
+  }
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -134,17 +193,27 @@ function updateWatermarkLocked(
         `Watermark CAS mismatch for '${refKey}': expected '${expectedPrev}', found '${existingSha}'.`
       );
     }
+    if (!isCommitPresent(existingSha)) {
+      throw new Error(
+        `Existing watermark commit '${existingSha}' for '${refKey}' is missing from git object database; reset explicitly via --init-baseline --force.`
+      );
+    }
     if (existingSha !== nextSha) {
-      // NEVER allow pure ancestor rollback via --mark-reviewed (even if --allow-diverged is set)
-      if (isAncestor(nextSha, existingSha)) {
+      if (checkIsAncestorStrict(nextSha, existingSha)) {
         throw new Error(
           `Refusing to regress watermark for '${refKey}' backwards from ${existingSha} to ancestor ${nextSha} (use --init-baseline --force only for intentional history rewind).`
         );
       }
-      if (!isAncestor(existingSha, nextSha) && !allowDiverged) {
-        throw new Error(
-          `Target ${nextSha} is diverged from ${existingSha} for '${refKey}' (pass --allow-diverged only after reviewing merge-base..target).`
-        );
+      if (!checkIsAncestorStrict(existingSha, nextSha)) {
+        if (!allowDiverged) {
+          throw new Error(
+            `Target ${nextSha} is diverged from ${existingSha} for '${refKey}' (pass --allow-diverged only after reviewing merge-base..target).`
+          );
+        }
+        const mb = findRequiredMergeBase(existingSha, nextSha);
+        if (mb === nextSha) {
+          throw new Error(`Target ${nextSha} resolved as merge-base ancestor of ${existingSha}; refusing rollback.`);
+        }
       }
     }
   }
@@ -239,26 +308,16 @@ try {
 
   if (prevSha === pinnedSha) {
     mode = "short-circuit-unchanged";
-  } else if (isAncestor(prevSha, pinnedSha)) {
+  } else if (checkIsAncestorStrict(prevSha, pinnedSha)) {
     const allTouchedPaths = diffPathsBothSidesNul(`${prevSha}..${pinnedSha}`);
     codeChangedFiles = allTouchedPaths.filter((f) => !f.startsWith("data/"));
     mode = codeChangedFiles.length === 0 ? "short-circuit-data-only" : "full-delta";
-  } else if (isAncestor(pinnedSha, prevSha)) {
+  } else if (checkIsAncestorStrict(pinnedSha, prevSha)) {
     throw new Error(
       `Target '${targetRef}' (${pinnedSha}) moved backwards to an ancestor of watermark ${prevSha}; refusing automatic rollback. Reset explicitly via --init-baseline ${targetRef} ${pinnedSha} --force if intentional.`
     );
   } else {
-    const mb = spawnSync("git", ["merge-base", prevSha, pinnedSha], {
-      cwd: repoRoot,
-      env: buildHermeticEnv(),
-      encoding: "utf8"
-    });
-    const mergeBaseSha = mb.status === 0 ? mb.stdout.trim() : "";
-    if (!mergeBaseSha || mergeBaseSha === pinnedSha) {
-      throw new Error(
-        `History for '${targetRef}' (${pinnedSha}) has no valid fork merge-base with watermark ${prevSha}; reset baseline explicitly via --init-baseline --force.`
-      );
-    }
+    const mergeBaseSha = findRequiredMergeBase(prevSha, pinnedSha);
     diverged = true;
     reviewBaseSha = mergeBaseSha;
     const allTouchedPaths = diffPathsBothSidesNul(`${reviewBaseSha}..${pinnedSha}`);
@@ -270,7 +329,7 @@ try {
   execFileSync("git", ["worktree", "add", "--detach", tempWorktree, pinnedSha], {
     cwd: repoRoot,
     env: buildHermeticEnv(),
-    stdio: "inherit"
+    stdio: auditChildStdio("inherit")
   });
 
   const cleanEnv = buildHermeticEnv({
@@ -279,11 +338,10 @@ try {
     MONITOR_OUTPUT: join(tempWorktree, "data", "products.json")
   });
 
-  // ALWAYS execute the audited canonical initializer from repoRoot (never historical setup scripts from older commits).
   execFileSync(process.execPath, [join(repoRoot, "scripts", "t3-worktree-setup.mjs")], {
     cwd: tempWorktree,
     env: cleanEnv,
-    stdio: "inherit"
+    stdio: auditChildStdio("inherit")
   });
 
   const v2LatestPath = join(tempWorktree, "data", "v2", "latest.json");
@@ -296,18 +354,18 @@ try {
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
       env: cleanEnv,
-      stdio: "inherit"
+      stdio: auditChildStdio("inherit")
     });
     if (mode === "short-circuit-data-only" && pinnedSha !== prevSha) {
       updateWatermarkLocked(targetRef, pinnedSha, { expectedPrev: prevSha });
     }
   } else {
-    execFileSync("npm", ["run", "check"], { cwd: tempWorktree, env: cleanEnv, stdio: "inherit" });
-    execFileSync("npm", ["test"], { cwd: tempWorktree, env: cleanEnv, stdio: "inherit" });
+    execFileSync("npm", ["run", "check"], { cwd: tempWorktree, env: cleanEnv, stdio: auditChildStdio("inherit") });
+    execFileSync("npm", ["test"], { cwd: tempWorktree, env: cleanEnv, stdio: auditChildStdio("inherit") });
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
       env: cleanEnv,
-      stdio: "inherit"
+      stdio: auditChildStdio("inherit")
     });
   }
 
@@ -329,9 +387,14 @@ try {
   if (tempWorktree) {
     spawnSync("git", ["worktree", "remove", "--force", tempWorktree], {
       cwd: repoRoot,
-      env: buildHermeticEnv()
+      env: buildHermeticEnv(),
+      stdio: auditChildStdio("ignore")
     });
     rmSync(tempWorktree, { recursive: true, force: true });
-    spawnSync("git", ["worktree", "prune"], { cwd: repoRoot, env: buildHermeticEnv() });
+    spawnSync("git", ["worktree", "prune"], {
+      cwd: repoRoot,
+      env: buildHermeticEnv(),
+      stdio: auditChildStdio("ignore")
+    });
   }
 }

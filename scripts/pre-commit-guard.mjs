@@ -1,13 +1,22 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 const DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides"];
+
+const FLOCK_SH_CP_PY = [
+  "import fcntl, os, sys",
+  "lock_path, *cmd = sys.argv[1:]",
+  "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)",
+  "fcntl.flock(fd, fcntl.LOCK_SH)",
+  "os.set_inheritable(fd, True)",
+  "os.execvp(cmd[0], cmd)"
+].join("\n");
 
 class GuardBlockedError extends Error {}
 
@@ -22,6 +31,11 @@ function git(args, options = {}) {
     maxBuffer: 128 * 1024 * 1024,
     ...options
   });
+}
+
+function resolveGitCommonDir() {
+  const raw = git(["rev-parse", "--git-common-dir"]).trim();
+  return resolve(repoRoot, raw);
 }
 
 function sha256File(filePath) {
@@ -39,19 +53,102 @@ function readStamp(modulesDir) {
   }
 }
 
-function extractDepSpec(pkgJsonText) {
-  const parsed = JSON.parse(pkgJsonText);
-  const spec = {};
-  for (const field of DEP_FIELDS) {
-    if (parsed[field]) spec[field] = parsed[field];
+// Order-independent canonical JSON serialization so key reordering does not trigger false lockfile mismatch.
+function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
   }
-  return JSON.stringify(spec);
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function pickManifestFields(pkg) {
+  const out = { name: pkg.name || "", version: pkg.version || "" };
+  for (const field of DEP_FIELDS) {
+    if (pkg[field] && Object.keys(pkg[field]).length > 0) {
+      out[field] = pkg[field];
+    }
+  }
+  return out;
+}
+
+// Captures root deps, full workspaces membership, AND each workspace member's name/version/deps.
+function extractFullWorkspaceSpec(readRelTextFn) {
+  const rootRaw = readRelTextFn("package.json");
+  if (rootRaw === null) return null;
+  const rootPkg = JSON.parse(rootRaw);
+  const workspaces = Array.isArray(rootPkg.workspaces) ? [...rootPkg.workspaces].sort() : [];
+  const members = {};
+  for (const wsRel of workspaces) {
+    const wsRaw = readRelTextFn(`${wsRel}/package.json`);
+    if (wsRaw === null) {
+      members[wsRel] = "__MISSING_WORKSPACE_MANIFEST__";
+    } else {
+      members[wsRel] = pickManifestFields(JSON.parse(wsRaw));
+    }
+  }
+  return canonicalJson({
+    root: pickManifestFields(rootPkg),
+    workspaces,
+    members
+  });
+}
+
+function verifyStagedWorkspacesMatchLockfile(stageRoot) {
+  const rootPkg = JSON.parse(readFileSync(join(stageRoot, "package.json"), "utf8"));
+  const lockPath = join(stageRoot, "package-lock.json");
+  if (!existsSync(lockPath)) {
+    fail("Missing package-lock.json in staged commit tree.");
+  }
+  const lockJson = JSON.parse(readFileSync(lockPath, "utf8"));
+  const lockPackages = lockJson.packages || {};
+  const declaredSet = new Set(Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : []);
+
+  for (const wsRel of declaredSet) {
+    const wsManifestPath = join(stageRoot, wsRel, "package.json");
+    if (!existsSync(wsManifestPath)) {
+      fail(`Workspace '${wsRel}' declared in package.json is missing '${wsRel}/package.json' in staged tree.`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(lockPackages, wsRel)) {
+      fail(`Workspace '${wsRel}' declared in package.json is missing from package-lock.json packages.`);
+    }
+  }
+
+  for (const pkgKey of Object.keys(lockPackages)) {
+    if (!pkgKey || pkgKey.includes("node_modules")) continue;
+    if (!declaredSet.has(pkgKey)) {
+      fail(
+        `package-lock.json still contains workspace entry '${pkgKey}' which is no longer declared in package.json workspaces.`
+      );
+    }
+  }
+}
+
+function linkDeclaredWorkspaces(modulesDir, stageRoot) {
+  rmSync(join(modulesDir, "@resnode-radar"), { recursive: true, force: true });
+  const rootPkg = JSON.parse(readFileSync(join(stageRoot, "package.json"), "utf8"));
+  const workspaces = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : [];
+  for (const wsRel of workspaces) {
+    const wsDir = join(stageRoot, wsRel);
+    const wsPkg = JSON.parse(readFileSync(join(wsDir, "package.json"), "utf8"));
+    const pkgName = typeof wsPkg.name === "string" ? wsPkg.name : "";
+    if (!pkgName) continue;
+    const linkPath = join(modulesDir, ...pkgName.split("/"));
+    mkdirSync(dirname(linkPath), { recursive: true });
+    rmSync(linkPath, { recursive: true, force: true });
+    symlinkSync(relative(dirname(linkPath), wsDir), linkPath, "dir");
+    if (realpathSync(linkPath) !== realpathSync(wsDir)) {
+      fail(`Workspace symlink '${linkPath}' failed to resolve to staged workspace '${wsDir}'.`);
+    }
+  }
 }
 
 let tempStageDir = null;
 
 try {
-  // 1. Parse all staged entries with NUL delimiter (handles spaces, renames, AND pure deletions)
   const rawNameStatus = git(["diff", "--cached", "--name-status", "-z"]);
   if (rawNameStatus) {
     const tokens = rawNameStatus.split("\0").filter(Boolean);
@@ -69,7 +166,6 @@ try {
       }
     }
 
-    // 2. Block sensitive, secret, or runtime state paths
     const forbiddenPathRe =
       /^(\.local\/|docs\/server-connection\.md$|.*\.pem$|.*\.key$|\.env($|\.(?!example$|sample$|template$))|data\/.*\.sqlite|data\/.*\.lock$)/;
     for (const entry of entries) {
@@ -78,7 +174,6 @@ try {
       }
     }
 
-    // 3. Full-buffer staged diff scan
     const fullDiff = git(["diff", "--cached", "-U0", "--no-ext-diff"]);
     const secretContentRe =
       /^\+(?!\+\+).*(?:BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY|\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|AKIA[0-9A-Z]{16}|sk-(?:proj|live|svcacct)-[A-Za-z0-9_-]{24,}|sk-ant-(?:[A-Za-z0-9]+-)*[A-Za-z0-9_-]{24,}|sbp_[a-f0-9]{40})\b)/m;
@@ -86,7 +181,6 @@ try {
       fail("Private key or high-confidence API/cloud credential detected in staged diff.");
     }
 
-    // 4. Anti-Reward-Hacking Test Guard (exact npm test glob rules; forbids dot-hidden filenames like .foo.test.mjs)
     const isNodeUnitTestPath = (p) =>
       Boolean(
         p &&
@@ -140,7 +234,7 @@ try {
       }
     }
 
-    // 5. Materialize exact staged index tree (git write-tree) AND verify lockfile-stamped dependencies
+    // Materialize exact staged index tree AND an independent APFS CoW dependency snapshot
     tempStageDir = mkdtempSync(join(tmpdir(), "resnode-staged-tree-"));
     const treeSha = git(["write-tree"]).trim();
     const archive = spawnSync("git", ["archive", "--format=tar", treeSha], {
@@ -158,58 +252,61 @@ try {
       fail("Failed to unpack staged index tree for isolated verification.");
     }
 
-    // Check if any staged package.json altered dependency specs without staging package-lock.json
+    verifyStagedWorkspacesMatchLockfile(tempStageDir);
+
     const lockfileStaged = entries.some((e) => e.path === "package-lock.json");
     if (!lockfileStaged) {
-      const stagedManifests = entries
-        .filter((e) => e.code !== "D" && (e.path === "package.json" || /^(?:packages|apps)\/[^/]+\/package\.json$/.test(e.path)))
-        .map((e) => e.path);
-      for (const manifestPath of stagedManifests) {
-        const headProbe = spawnSync("git", ["show", `HEAD:${manifestPath}`], { cwd: repoRoot, encoding: "utf8" });
-        if (headProbe.status === 0) {
-          const stagedSpec = extractDepSpec(readFileSync(join(tempStageDir, manifestPath), "utf8"));
-          const headSpec = extractDepSpec(headProbe.stdout);
-          if (stagedSpec !== headSpec) {
-            fail(`Staged '${manifestPath}' modifies dependency declarations without staging an updated package-lock.json.`);
-          }
-        }
+      const stagedSpec = extractFullWorkspaceSpec((rel) => {
+        const p = join(tempStageDir, rel);
+        return existsSync(p) ? readFileSync(p, "utf8") : null;
+      });
+      const headSpec = extractFullWorkspaceSpec((rel) => {
+        const res = spawnSync("git", ["show", `HEAD:${rel}`], { cwd: repoRoot, encoding: "utf8" });
+        return res.status === 0 ? res.stdout : null;
+      });
+      if (headSpec !== null && stagedSpec !== headSpec) {
+        fail("Staged workspace/dependency declarations changed without staging an updated package-lock.json.");
       }
     }
 
     const stagedLockPath = join(tempStageDir, "package-lock.json");
-    const stagedLockHash = existsSync(stagedLockPath) ? sha256File(stagedLockPath) : "";
+    const stagedLockHash = sha256File(stagedLockPath);
     const repoModules = join(repoRoot, "node_modules");
+    const stageModules = join(tempStageDir, "node_modules");
+    const depsLock = join(resolveGitCommonDir(), "t3-deps.flock");
 
+    let snapshotReady = false;
     if (
-      stagedLockHash &&
+      process.platform === "darwin" &&
       existsSync(repoModules) &&
       !lstatSync(repoModules).isSymbolicLink() &&
       readStamp(repoModules) === stagedLockHash
     ) {
-      const stageModules = join(tempStageDir, "node_modules");
-      mkdirSync(stageModules, { recursive: true });
-      for (const item of readdirSync(repoModules)) {
-        if (item === "@resnode-radar") continue;
-        symlinkSync(join(repoModules, item), join(stageModules, item));
+      const cpRes = spawnSync(
+        "/usr/bin/python3",
+        ["-c", FLOCK_SH_CP_PY, depsLock, "/bin/cp", "-Rc", repoModules, stageModules],
+        { cwd: repoRoot, stdio: ["ignore", "ignore", "pipe"] }
+      );
+      if (cpRes.status === 0 && readStamp(stageModules) === stagedLockHash) {
+        linkDeclaredWorkspaces(stageModules, tempStageDir);
+        snapshotReady = true;
+      } else {
+        rmSync(stageModules, { recursive: true, force: true });
       }
-      const scopeDir = join(stageModules, "@resnode-radar");
-      mkdirSync(scopeDir, { recursive: true });
-      symlinkSync("../../packages/contracts", join(scopeDir, "contracts"), "dir");
-      symlinkSync("../../apps/collector", join(scopeDir, "collector"), "dir");
-      symlinkSync("../../apps/server", join(scopeDir, "server"), "dir");
-      symlinkSync("../../apps/web", join(scopeDir, "web"), "dir");
-    } else {
-      console.log("[git-guard] Staged lockfile differs from stamped workspace node_modules; running isolated npm ci...");
+    }
+
+    if (!snapshotReady) {
+      console.log("[git-guard] Running isolated npm ci for staged lockfile...");
       execFileSync("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], {
         cwd: tempStageDir,
         stdio: "inherit"
       });
+      linkDeclaredWorkspaces(stageModules, tempStageDir);
     }
 
     console.log("[git-guard] Verifying materialized staged index tree (npm run check)...");
     execFileSync("npm", ["run", "check"], { cwd: tempStageDir, stdio: "inherit" });
 
-    // 6. Run staged Node unit & Vitest files against tempStageDir
     const stagedNodeTests = entries
       .filter((e) => e.code !== "D" && isNodeUnitTestPath(e.path))
       .map((e) => e.path);

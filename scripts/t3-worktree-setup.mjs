@@ -4,6 +4,7 @@ import {
   accessSync,
   constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -14,7 +15,7 @@ import {
   writeFileSync
 } from "node:fs";
 import net from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const selfPath = fileURLToPath(import.meta.url);
@@ -22,6 +23,42 @@ const scriptRoot = realpathSync(resolve(fileURLToPath(new URL("../", import.meta
 const cwd = process.env.T3_TARGET_WORKTREE ? realpathSync(resolve(process.env.T3_TARGET_WORKTREE)) : scriptRoot;
 const mapsOnly = process.argv.includes("--maps-only");
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
+
+const FLOCK_EXEC_PY = [
+  "import fcntl, os, sys",
+  "lock_path, mode, *cmd = sys.argv[1:]",
+  "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)",
+  "flags = fcntl.LOCK_SH if mode == 'sh' else fcntl.LOCK_EX",
+  "if mode.endswith('_nb'): flags |= fcntl.LOCK_NB",
+  "try:",
+  "    fcntl.flock(fd, flags)",
+  "except BlockingIOError:",
+  "    sys.exit(75)",
+  "if fd != 4:",
+  "    os.dup2(fd, 4)",
+  "    os.close(fd)",
+  "os.set_inheritable(4, True)",
+  "try:",
+  "    os.set_inheritable(3, True)",
+  "except OSError:",
+  "    pass",
+  "os.execvp(cmd[0], cmd)"
+].join("\n");
+
+function isFdOpen(fdNum) {
+  try {
+    fstatSync(fdNum);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function lockedChildStdio(stdoutMode = "ignore") {
+  const fd3 = isFdOpen(3) ? 3 : "ignore";
+  const fd4 = isFdOpen(4) ? 4 : "ignore";
+  return ["ignore", stdoutMode, "inherit", fd3, fd4];
+}
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -95,7 +132,6 @@ function syncMissingAgentMaps(primaryRoot) {
     const src = join(primaryRoot, rel);
     const dst = join(cwd, rel);
     if (!existsSync(src) || !existsSync(dirname(dst))) continue;
-    // Preserve branch-existing regular files; replace broken/unsafe symlinks or populate missing maps.
     const dstLst = lstatOrNull(dst);
     if (dstLst && !dstLst.isSymbolicLink()) continue;
     writeAtomicRegularFile(dst, readFileSync(src), 0o644);
@@ -109,41 +145,44 @@ function rebindWorkspaceLinks(modulesDir, targetRoot) {
     throw new Error(`Refusing to rebind workspace links inside symlinked node_modules: ${modulesDir}`);
   }
   const scopeDir = join(modulesDir, "@resnode-radar");
-  if (lstatOrNull(scopeDir)?.isSymbolicLink()) {
-    rmSync(scopeDir, { force: true });
-  }
-  mkdirSync(scopeDir, { recursive: true });
+  rmSync(scopeDir, { recursive: true, force: true });
 
-  const links = [
-    ["contracts", "../../packages/contracts", join(targetRoot, "packages/contracts")],
-    ["collector", "../../apps/collector", join(targetRoot, "apps/collector")],
-    ["server", "../../apps/server", join(targetRoot, "apps/server")],
-    ["web", "../../apps/web", join(targetRoot, "apps/web")]
-  ];
-  for (const [name, relTarget, expectedReal] of links) {
-    const linkPath = join(scopeDir, name);
+  const rootPkgPath = join(targetRoot, "package.json");
+  if (!existsSync(rootPkgPath)) return;
+  const rootPkg = JSON.parse(readFileSync(rootPkgPath, "utf8"));
+  const workspaces = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : [];
+
+  for (const wsRel of workspaces) {
+    const wsDir = join(targetRoot, wsRel);
+    const wsPkgPath = join(wsDir, "package.json");
+    if (!existsSync(wsPkgPath)) continue;
+    const wsPkg = JSON.parse(readFileSync(wsPkgPath, "utf8"));
+    const pkgName = typeof wsPkg.name === "string" ? wsPkg.name : "";
+    if (!pkgName) continue;
+    const linkPath = join(modulesDir, ...pkgName.split("/"));
+    mkdirSync(dirname(linkPath), { recursive: true });
     rmSync(linkPath, { recursive: true, force: true });
-    if (existsSync(expectedReal)) {
-      symlinkSync(relTarget, linkPath, "dir");
-      const resolved = realpathSync(linkPath);
-      const want = realpathSync(expectedReal);
-      if (resolved !== want) {
-        throw new Error(`Workspace link ${linkPath} resolved to ${resolved}, expected ${want}`);
-      }
+    const relTarget = relative(dirname(linkPath), wsDir);
+    symlinkSync(relTarget, linkPath, "dir");
+    const resolved = realpathSync(linkPath);
+    const want = realpathSync(wsDir);
+    if (resolved !== want) {
+      throw new Error(`Workspace link ${linkPath} resolved to ${resolved}, expected ${want}`);
     }
   }
 }
 
+// Execute worker in-place via python3 os.execv with inheritable flock FD (zero separate wrapper process).
 function runWithDepsMutex(fnArgs) {
-  const depsLock = join(resolveGitCommonDir(), "t3-deps.lock");
+  const depsLock = join(resolveGitCommonDir(), "t3-deps.flock");
   const res = spawnSync(
-    "/usr/bin/lockf",
-    ["-k", depsLock, process.execPath, selfPath, ...fnArgs],
+    "/usr/bin/python3",
+    ["-c", FLOCK_EXEC_PY, depsLock, "ex", process.execPath, selfPath, ...fnArgs],
     {
       cwd,
       env: { ...process.env, T3_TARGET_WORKTREE: cwd, T3_DEPS_LOCK_HELD: "1" },
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "inherit"]
+      stdio: ["ignore", "pipe", "inherit", isFdOpen(3) ? 3 : "ignore"]
     }
   );
   if (res.status !== 0) {
@@ -174,8 +213,6 @@ function ensureNodeModulesLocked(primaryRoot) {
   const primaryLock = join(primaryRoot, "package-lock.json");
   const primaryModules = join(primaryRoot, "node_modules");
 
-  // Under shared t3-deps.lock, primaryModules cannot be concurrently reinstalled during cp -Rc.
-  // Preserve and verify the copied .t3-lock-sha256 rather than overwriting it blindly.
   if (
     primaryRoot !== cwd &&
     process.platform === "darwin" &&
@@ -189,7 +226,7 @@ function ensureNodeModulesLocked(primaryRoot) {
     const stageModules = join(cwd, `.node_modules.stage.${process.pid}`);
     rmSync(stageModules, { recursive: true, force: true });
     try {
-      execFileSync("cp", ["-Rc", primaryModules, stageModules], { stdio: ["ignore", "ignore", "inherit"] });
+      execFileSync("cp", ["-Rc", primaryModules, stageModules], { stdio: lockedChildStdio("ignore") });
       if (readStamp(stageModules) !== expectedHash || readStamp(primaryModules) !== expectedHash) {
         throw new Error("Copied node_modules stamp mismatch; discarding stage.");
       }
@@ -204,7 +241,7 @@ function ensureNodeModulesLocked(primaryRoot) {
 
   execFileSync("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], {
     cwd,
-    stdio: ["ignore", "ignore", "inherit"]
+    stdio: lockedChildStdio("ignore")
   });
   rebindWorkspaceLinks(localModules, cwd);
   if (expectedHash) {
