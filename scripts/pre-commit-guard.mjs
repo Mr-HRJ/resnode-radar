@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -13,7 +14,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
@@ -22,10 +23,6 @@ const LOCK_STAMP_FILE = ".t3-lock-sha256";
 const LOCK_COMPARABLE_DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const VALID_NPM_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
-// `/bin/cp` inherits LOCK_SH FD directly (`os.set_inheritable(fd, True)` + `close_fds=False`) and copies into an
-// isolated candidate path (`stage_modules.cow.<pid>.<rand>`), atomically renaming onto `stage_modules` ONLY after
-// completion & stamp verification — so even if Python is killed mid-copy, `/bin/cp` retains LOCK_SH until exit and
-// NEVER shares `stage_modules` with fallback `npm ci`!
 const ATOMIC_SH_SNAPSHOT_PY = [
   "import fcntl, os, shutil, subprocess, sys, uuid",
   "lock_path, repo_modules, stage_modules, expected_hash, stamp_name = sys.argv[1:]",
@@ -57,28 +54,33 @@ const ATOMIC_SH_SNAPSHOT_PY = [
   "sys.exit(0)"
 ].join("\n");
 
-function loadNpmMapWorkspaces() {
-  const candidates = [
-    resolve(dirname(process.execPath), "../lib/node_modules/npm/node_modules/@npmcli/map-workspaces"),
-    "/Users/haorenjie/.hermes/node/lib/node_modules/npm/node_modules/@npmcli/map-workspaces"
+function loadBundledNpmHelpers() {
+  const bases = [
+    resolve(dirname(process.execPath), "../lib/node_modules/npm/node_modules"),
+    "/Users/haorenjie/.hermes/node/lib/node_modules/npm/node_modules"
   ];
   try {
     const npmBin = execFileSync("which", ["npm"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (npmBin) {
-      candidates.splice(1, 0, resolve(dirname(realpathSync(npmBin)), "../node_modules/@npmcli/map-workspaces"));
+      bases.splice(1, 0, resolve(dirname(realpathSync(npmBin)), "../node_modules"));
     }
   } catch {
     // Ignore
   }
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return require(candidate);
+  for (const base of bases) {
+    const mwPath = join(base, "@npmcli/map-workspaces");
+    const globPath = join(base, "glob");
+    if (existsSync(mwPath) && existsSync(globPath)) {
+      return {
+        mapWorkspaces: require(mwPath),
+        hasMagic: require(globPath).hasMagic
+      };
     }
   }
-  throw new Error("Unable to locate bundled @npmcli/map-workspaces from Node/npm installation.");
+  throw new Error("Unable to locate bundled @npmcli/map-workspaces and glob from Node/npm installation.");
 }
 
-const mapWorkspaces = loadNpmMapWorkspaces();
+const { mapWorkspaces, hasMagic } = loadBundledNpmHelpers();
 
 class GuardBlockedError extends Error {}
 
@@ -123,15 +125,14 @@ function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
+// Preserves exact `workspaces` array order (never pre-sorting!) while sorting dependency object keys.
 function pickLockComparableFields(manifestObj, { includeWorkspaces = false } = {}) {
   const out = {
     name: typeof manifestObj?.name === "string" ? manifestObj.name : "",
     version: typeof manifestObj?.version === "string" ? manifestObj.version : ""
   };
   if (includeWorkspaces && manifestObj?.workspaces !== undefined) {
-    out.workspaces = Array.isArray(manifestObj.workspaces)
-      ? [...manifestObj.workspaces].sort()
-      : manifestObj.workspaces;
+    out.workspaces = manifestObj.workspaces;
   }
   for (const field of LOCK_COMPARABLE_DEP_FIELDS) {
     const val = manifestObj?.[field];
@@ -142,16 +143,53 @@ function pickLockComparableFields(manifestObj, { includeWorkspaces = false } = {
   return out;
 }
 
+function hasGlobMagic(pattern) {
+  return hasMagic(pattern, { magicalBraces: true });
+}
+
+function extractWorkspacePatternsList(workspacesField) {
+  if (Array.isArray(workspacesField)) return workspacesField;
+  if (Array.isArray(workspacesField?.packages)) return workspacesField.packages;
+  return null;
+}
+
+function addLinkTarget(map, key, target) {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(target);
+}
+
+function collectFileDependencyTargets(lockPackages) {
+  const targetDirs = new Set();
+  const linkEntries = new Map(); // `node_modules/<pkg>` or `<owner>/node_modules/<pkg>` -> Set<targetDir>
+  for (const [ownerKey, ownerObj] of Object.entries(lockPackages || {})) {
+    if (!ownerObj || typeof ownerObj !== "object" || ownerObj.link === true) continue;
+    for (const depField of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+      const deps = ownerObj[depField];
+      if (!deps || typeof deps !== "object") continue;
+      for (const [depName, spec] of Object.entries(deps)) {
+        if (typeof spec === "string" && (spec.startsWith("file:") || spec.startsWith("link:"))) {
+          const relSpec = spec.replace(/^(?:file|link):/, "");
+          const normTarget = posix.normalize(ownerKey ? posix.join(ownerKey, relSpec) : relSpec).replace(/\/+$/, "");
+          targetDirs.add(normTarget);
+          const linkPrefix = ownerKey ? `${ownerKey}/node_modules/${depName}` : `node_modules/${depName}`;
+          addLinkTarget(linkEntries, linkPrefix, normTarget);
+          addLinkTarget(linkEntries, `node_modules/${depName}`, normTarget);
+        }
+      }
+    }
+  }
+  return { targetDirs, linkEntries };
+}
+
 async function resolveVerifiedWorkspaces(stageRoot) {
   const rootPkg = JSON.parse(readFileSync(join(stageRoot, "package.json"), "utf8"));
-  if (!rootPkg.workspaces) return [];
+  if (rootPkg.workspaces === undefined) return [];
 
-  // Also ensure any non-glob literal workspace entry actually exists on disk
-  const rawList = Array.isArray(rootPkg.workspaces)
-    ? rootPkg.workspaces
-    : Array.isArray(rootPkg.workspaces?.packages)
-      ? rootPkg.workspaces.packages
-      : null;
+  const rawList = extractWorkspacePatternsList(rootPkg.workspaces);
   if (!rawList) {
     fail("package.json 'workspaces' must be an array or { packages: [...] }.");
   }
@@ -160,14 +198,19 @@ async function resolveVerifiedWorkspaces(stageRoot) {
     if (typeof pat !== "string" || !pat.trim()) {
       fail(`Invalid workspace entry '${String(pat)}' in package.json.`);
     }
-    const norm = pat.trim().replace(/^\.\//, "").replace(/\/+$/, "");
-    if (norm.startsWith("/") || norm.split("/").includes("..")) {
+    const trimmed = pat.trim();
+    const excl = trimmed.match(/^!+/);
+    const stripped = (excl ? trimmed.slice(excl[0].length) : trimmed).replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!stripped || stripped.startsWith("/") || stripped.split("/").includes("..")) {
       fail(`Unsafe workspace pattern '${pat}' in package.json.`);
     }
-    if (!/[*?[\]{}!]/.test(norm)) {
-      const mLst = lstatOrNull(join(stageRoot, norm, "package.json"));
+    const isNegated = Boolean(excl && excl[0].length % 2 === 1);
+    // Use npm's own glob.hasMagic() so extglobs like `apps/@(server|web)` are expanded by mapWorkspaces,
+    // and skip existence check on `!` exclusion patterns!
+    if (!isNegated && !hasGlobMagic(stripped)) {
+      const mLst = lstatOrNull(join(stageRoot, stripped, "package.json"));
       if (!mLst || mLst.isSymbolicLink() || !mLst.isFile()) {
-        fail(`Workspace '${pat}' declared in package.json is missing '${norm}/package.json' in staged tree.`);
+        fail(`Workspace '${pat}' declared in package.json is missing '${stripped}/package.json' in staged tree.`);
       }
     }
   }
@@ -236,7 +279,8 @@ async function verifyStagedManifestsAndLockfile(stageRoot, entries) {
 
   const workspaceItems = await resolveVerifiedWorkspaces(stageRoot);
   const declaredSet = new Set(workspaceItems.map((w) => w.relPath));
-  const expectedLinkKeys = new Set();
+  const expectedWsLinks = new Set();
+  const { targetDirs: fileDepDirs, linkEntries: fileDepLinks } = collectFileDependencyTargets(lockPackages);
 
   for (const { pkgName, relPath: wsRel } of workspaceItems) {
     const wsPkg = JSON.parse(readFileSync(join(stageRoot, wsRel, "package.json"), "utf8"));
@@ -258,7 +302,7 @@ async function verifyStagedManifestsAndLockfile(stageRoot, entries) {
     }
 
     const linkKey = `node_modules/${pkgName}`;
-    expectedLinkKeys.add(linkKey);
+    expectedWsLinks.add(linkKey);
     const lockLink = lockPackages[linkKey];
     if (!lockLink || lockLink.link !== true || lockLink.resolved !== wsRel) {
       fail(`package-lock.json is missing workspace link '${linkKey} -> ${wsRel}'.`);
@@ -268,30 +312,37 @@ async function verifyStagedManifestsAndLockfile(stageRoot, entries) {
   for (const [pkgKey, pkgVal] of Object.entries(lockPackages)) {
     if (!pkgKey) continue;
     if (!pkgKey.includes("node_modules")) {
-      if (!declaredSet.has(pkgKey)) {
+      if (!declaredSet.has(pkgKey) && !fileDepDirs.has(pkgKey)) {
         fail(
           `package-lock.json still contains workspace entry '${pkgKey}' which is no longer matched by package.json workspaces.`
         );
       }
-    } else if (pkgVal && pkgVal.link === true && !expectedLinkKeys.has(pkgKey)) {
-      fail(`package-lock.json contains stale workspace symlink entry '${pkgKey}'.`);
+    } else if (pkgVal && pkgVal.link === true) {
+      const resolvedRel = typeof pkgVal.resolved === "string" ? pkgVal.resolved.replace(/^\.\//, "").replace(/\/+$/, "") : "";
+      const isLegitFileDepLink = Boolean(fileDepLinks.get(pkgKey)?.has(resolvedRel));
+      if (!expectedWsLinks.has(pkgKey) && !isLegitFileDepLink) {
+        fail(`package-lock.json contains stale workspace symlink entry '${pkgKey}'.`);
+      }
     }
   }
 
   return workspaceItems;
 }
 
-// Replaces ONLY declared workspace links & known retired lockfile workspace links (preserving unrelated symlinks).
-function linkDeclaredWorkspaces(modulesDir, stageRoot, workspaceItems, retiredLockLinkNames = new Set()) {
+// Enforces real-directory collision check ONLY on currently declared workspaces;
+// for retired workspaces (`retiredWorkspaceMap`: pkgName -> oldRelPath), unlinks ONLY if still a symlink pointing to old workspace!
+// Allows seamless migration of a workspace to a same-named regular npm registry dependency!
+function linkDeclaredWorkspaces(modulesDir, stageRoot, workspaceItems, retiredWorkspaceMap = new Map()) {
   const modLst = lstatOrNull(modulesDir);
   if (!modLst || modLst.isSymbolicLink() || !modLst.isDirectory()) {
     fail(`Invalid stage node_modules directory: ${modulesDir}`);
   }
   const modulesReal = realpathSync(modulesDir);
+  const rootReal = realpathSync(stageRoot);
   const plannedNames = new Set(workspaceItems.map((w) => w.pkgName));
-  const checkNames = new Set([...plannedNames, ...retiredLockLinkNames]);
 
-  for (const pkgName of checkNames) {
+  // 1. Check real-directory collision strictly on CURRENTLY DECLARED workspaces only
+  for (const { pkgName } of workspaceItems) {
     const parts = pkgName.split("/");
     if (parts.length === 2) {
       const scopePath = join(modulesDir, parts[0]);
@@ -307,14 +358,22 @@ function linkDeclaredWorkspaces(modulesDir, stageRoot, workspaceItems, retiredLo
     }
   }
 
-  for (const retiredName of retiredLockLinkNames) {
+  // 2. Clean retired workspace symlinks ONLY when they are still symlinks pointing to the retired workspace dir
+  const repoRootReal = realpathSync(repoRoot);
+  for (const [retiredName, retiredRel] of retiredWorkspaceMap.entries()) {
     if (plannedNames.has(retiredName)) continue;
     const retiredPath = join(modulesDir, ...retiredName.split("/"));
-    if (lstatOrNull(retiredPath)?.isSymbolicLink()) {
-      unlinkSync(retiredPath);
+    const retiredLst = lstatOrNull(retiredPath);
+    if (retiredLst?.isSymbolicLink()) {
+      const parentReal = realpathSync(dirname(retiredPath));
+      const linkTargetAbs = resolve(parentReal, readlinkSync(retiredPath));
+      if (linkTargetAbs === join(rootReal, retiredRel) || linkTargetAbs === join(repoRootReal, retiredRel)) {
+        unlinkSync(retiredPath);
+      }
     }
   }
 
+  // 3. Create declared workspace symlinks
   for (const { pkgName, wsReal } of workspaceItems) {
     const linkPath = join(modulesDir, ...pkgName.split("/"));
     const parentDir = dirname(linkPath);
@@ -333,23 +392,35 @@ function linkDeclaredWorkspaces(modulesDir, stageRoot, workspaceItems, retiredLo
   }
 }
 
-function collectHeadLockWorkspaceLinks() {
-  const known = new Set();
+function collectHeadWorkspaceLinks() {
+  const wsLinks = new Map();
   const headLockProbe = spawnSync("git", ["show", "HEAD:package-lock.json"], { cwd: repoRoot, encoding: "utf8" });
   if (headLockProbe.status === 0) {
     try {
       const lockJson = JSON.parse(headLockProbe.stdout);
-      for (const [k, v] of Object.entries(lockJson.packages || {})) {
-        if (k.startsWith("node_modules/") && v && v.link === true) {
-          const name = k.slice("node_modules/".length);
-          if (VALID_NPM_NAME_RE.test(name)) known.add(name);
+      const packages = lockJson.packages || {};
+      const { targetDirs: fileDepDirs } = collectFileDependencyTargets(packages);
+      const virtualWs = mapWorkspaces.virtual({ lockfile: lockJson, cwd: "/virtual-root" });
+      const virtualWsRelByPkg = new Map();
+      for (const [wsPkgName, wsAbs] of virtualWs.entries()) {
+        const rel = posix.relative("/virtual-root", wsAbs).replace(/^\.\//, "").replace(/\/+$/, "");
+        if (rel && !fileDepDirs.has(rel)) {
+          virtualWsRelByPkg.set(wsPkgName, rel);
+        }
+      }
+      for (const [k, v] of Object.entries(packages)) {
+        if (!k.startsWith("node_modules/") || !v || v.link !== true) continue;
+        const name = k.slice("node_modules/".length);
+        const resolvedRel = typeof v.resolved === "string" ? v.resolved.replace(/^\.\//, "").replace(/\/+$/, "") : "";
+        if (VALID_NPM_NAME_RE.test(name) && virtualWsRelByPkg.get(name) === resolvedRel && !fileDepDirs.has(resolvedRel)) {
+          wsLinks.set(name, resolvedRel);
         }
       }
     } catch {
       // Ignore
     }
   }
-  return known;
+  return wsLinks;
 }
 
 let tempStageDir = null;
@@ -458,7 +529,7 @@ try {
     }
 
     const workspaceItems = await verifyStagedManifestsAndLockfile(tempStageDir, entries);
-    const retiredLinks = collectHeadLockWorkspaceLinks();
+    const retiredWorkspaceMap = collectHeadWorkspaceLinks();
     const stagedLockHash = sha256File(join(tempStageDir, "package-lock.json"));
     const repoModules = join(repoRoot, "node_modules");
     const stageModules = join(tempStageDir, "node_modules");
@@ -472,7 +543,7 @@ try {
         { cwd: repoRoot, stdio: ["ignore", "ignore", "pipe"] }
       );
       if (snapRes.status === 0) {
-        linkDeclaredWorkspaces(stageModules, tempStageDir, workspaceItems, retiredLinks);
+        linkDeclaredWorkspaces(stageModules, tempStageDir, workspaceItems, retiredWorkspaceMap);
         snapshotReady = true;
       }
     }
@@ -484,7 +555,7 @@ try {
         cwd: tempStageDir,
         stdio: "inherit"
       });
-      linkDeclaredWorkspaces(stageModules, tempStageDir, workspaceItems, retiredLinks);
+      linkDeclaredWorkspaces(stageModules, tempStageDir, workspaceItems, retiredWorkspaceMap);
     }
 
     console.log("[git-guard] Verifying materialized staged index tree (npm run check)...");

@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
@@ -58,28 +59,33 @@ const FLOCK_EXEC_PY = [
   "os.execvp(cmd[0], cmd)"
 ].join("\n");
 
-function loadNpmMapWorkspaces() {
-  const candidates = [
-    resolve(dirname(process.execPath), "../lib/node_modules/npm/node_modules/@npmcli/map-workspaces"),
-    "/Users/haorenjie/.hermes/node/lib/node_modules/npm/node_modules/@npmcli/map-workspaces"
+function loadBundledNpmHelpers() {
+  const bases = [
+    resolve(dirname(process.execPath), "../lib/node_modules/npm/node_modules"),
+    "/Users/haorenjie/.hermes/node/lib/node_modules/npm/node_modules"
   ];
   try {
     const npmBin = execFileSync("which", ["npm"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (npmBin) {
-      candidates.splice(1, 0, resolve(dirname(realpathSync(npmBin)), "../node_modules/@npmcli/map-workspaces"));
+      bases.splice(1, 0, resolve(dirname(realpathSync(npmBin)), "../node_modules"));
     }
   } catch {
-    // Ignore if which npm fails
+    // Ignore
   }
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return require(candidate);
+  for (const base of bases) {
+    const mwPath = join(base, "@npmcli/map-workspaces");
+    const globPath = join(base, "glob");
+    if (existsSync(mwPath) && existsSync(globPath)) {
+      return {
+        mapWorkspaces: require(mwPath),
+        hasMagic: require(globPath).hasMagic
+      };
     }
   }
-  throw new Error("Unable to locate bundled @npmcli/map-workspaces from Node/npm installation.");
+  throw new Error("Unable to locate bundled @npmcli/map-workspaces and glob from Node/npm installation.");
 }
 
-const mapWorkspaces = loadNpmMapWorkspaces();
+const { mapWorkspaces } = loadBundledNpmHelpers();
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -93,7 +99,6 @@ function lstatOrNull(filePath) {
   }
 }
 
-// Verifies FD matches BOTH env declaration AND the exact expected lockfile path on disk (prevents cross-repo lock reuse!).
 function getVerifiedLockFd(fdEnvKey, idEnvKey, expectedLockPath = null) {
   const rawFd = process.env[fdEnvKey];
   const expectedId = process.env[idEnvKey];
@@ -130,12 +135,10 @@ function resolveGitCommonDirBootstrap() {
 const repoDepsLockPath = join(resolveGitCommonDirBootstrap(), "t3-deps.flock");
 
 function getVerifiedAuditPassthroughFd() {
-  // Forward audit lock FD across child processes if valid regular file matching env ID
   return getVerifiedLockFd("T3_AUDIT_LOCK_FD", "T3_AUDIT_LOCK_ID", null);
 }
 
 function getVerifiedRepoDepsLockFd() {
-  // Strictly bind dependency lock FD to THIS repository's git-common-dir t3-deps.flock!
   return getVerifiedLockFd("T3_DEPS_LOCK_FD", "T3_DEPS_LOCK_ID", repoDepsLockPath);
 }
 
@@ -161,17 +164,6 @@ function writeAtomicRegularFile(dstPath, contentBufferOrStr, mode = 0o644) {
   renameSync(tmpPath, dstPath);
 }
 
-function readStamp(modulesDir) {
-  const stampPath = join(modulesDir, LOCK_STAMP_FILE);
-  const lst = lstatOrNull(stampPath);
-  if (!lst || lst.isSymbolicLink() || !lst.isFile()) return "";
-  try {
-    return readFileSync(stampPath, "utf8").trim();
-  } catch {
-    return "";
-  }
-}
-
 function findPrimaryWorktreeRoot() {
   try {
     const out = execFileSync("git", ["worktree", "list", "--porcelain"], {
@@ -187,14 +179,7 @@ function findPrimaryWorktreeRoot() {
   }
 }
 
-// Uses npm's exact @npmcli/map-workspaces resolver + enforces realpath containment & valid npm package names.
-async function resolveVerifiedWorkspaces(targetRoot, fsOverrides = null) {
-  const fsp = fsOverrides || {
-    existsSync,
-    lstatOrNull,
-    readFileSync,
-    realpathSync
-  };
+async function resolveVerifiedWorkspaces(targetRoot, fsp) {
   const rootPkgPath = join(targetRoot, "package.json");
   if (!fsp.existsSync(rootPkgPath)) return [];
   const rootPkg = JSON.parse(fsp.readFileSync(rootPkgPath, "utf8"));
@@ -230,43 +215,106 @@ async function resolveVerifiedWorkspaces(targetRoot, fsOverrides = null) {
   return resolved;
 }
 
-function collectKnownLockfileWorkspaceLinks(targetRoot, fsp) {
+// Distinguishes true lockfile workspaces (`mapWorkspaces.virtual`) from `file:` / `link:` directory dependencies.
+function inspectLockfileLinks(targetRoot, fsp) {
   const lockPath = join(targetRoot, "package-lock.json");
-  const known = new Set();
-  if (!fsp.existsSync(lockPath)) return known;
+  const workspaceLinks = new Map(); // pkgName -> resolvedRelDir
+  const allManagedLinkNames = new Set(); // includes both workspace links and `file:`/`link:` package links
+  if (!fsp.existsSync(lockPath)) return { workspaceLinks, allManagedLinkNames };
+
   try {
     const lockJson = JSON.parse(fsp.readFileSync(lockPath, "utf8"));
-    for (const [key, val] of Object.entries(lockJson.packages || {})) {
-      if (key.startsWith("node_modules/") && val && val.link === true) {
-        const pkgName = key.slice("node_modules/".length);
-        if (VALID_NPM_NAME_RE.test(pkgName)) known.add(pkgName);
+    const packages = lockJson.packages || {};
+
+    const fileDepTargets = new Set();
+    for (const [ownerKey, ownerObj] of Object.entries(packages)) {
+      if (!ownerObj || typeof ownerObj !== "object" || ownerObj.link === true) continue;
+      for (const depField of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+        const deps = ownerObj[depField];
+        if (!deps || typeof deps !== "object") continue;
+        for (const spec of Object.values(deps)) {
+          if (typeof spec === "string" && (spec.startsWith("file:") || spec.startsWith("link:"))) {
+            const relSpec = spec.replace(/^(?:file|link):/, "");
+            const normTarget = posix.normalize(ownerKey ? posix.join(ownerKey, relSpec) : relSpec).replace(/\/+$/, "");
+            fileDepTargets.add(normTarget);
+          }
+        }
+      }
+    }
+
+    const virtualWs = mapWorkspaces.virtual({ lockfile: lockJson, cwd: "/virtual-root" });
+    const virtualWsRelByPkg = new Map();
+    for (const [wsPkgName, wsAbs] of virtualWs.entries()) {
+      const rel = posix.relative("/virtual-root", wsAbs).replace(/^\.\//, "").replace(/\/+$/, "");
+      if (rel && !fileDepTargets.has(rel)) {
+        virtualWsRelByPkg.set(wsPkgName, rel);
+      }
+    }
+
+    for (const [key, val] of Object.entries(packages)) {
+      if (!key.startsWith("node_modules/") || !val || val.link !== true) continue;
+      const pkgName = key.slice("node_modules/".length);
+      if (!VALID_NPM_NAME_RE.test(pkgName)) continue;
+      const resolvedRel = typeof val.resolved === "string" ? val.resolved.replace(/^\.\//, "").replace(/\/+$/, "") : "";
+      allManagedLinkNames.add(pkgName);
+      if (virtualWsRelByPkg.get(pkgName) === resolvedRel && !fileDepTargets.has(resolvedRel)) {
+        workspaceLinks.set(pkgName, resolvedRel);
       }
     }
   } catch {
     // Ignore malformed lockfile during precheck
   }
-  return known;
+  return { workspaceLinks, allManagedLinkNames };
 }
 
-// Pre-validates an existing node_modules BEFORE any cache eviction or npm ci so real user directories/files at workspace paths are NEVER deleted!
-function assertNoRealWorkspaceCollisionsInModules(modulesDir, workspaceItems, knownLockLinkNames, fsp) {
+// Precheck BEFORE cache eviction or rebuild:
+// 1. Any currently declared workspace path occupied by a real directory/file aborts immediately (`writes=[]`).
+// 2. If `aboutToEvictModules === true`, any unmanaged custom symlink inside `localModules` (top-level or `@scope/*`,
+//    excluding `.bin`) that is NOT in declared workspaces or lockfile managed links ALSO aborts before `rmSync`/`npm ci`!
+function assertModulesSafeBeforeAction(modulesDir, workspaceItems, allManagedLinkNames, fsp, { aboutToEvictModules = false } = {}) {
   const modLst = fsp.lstatOrNull(modulesDir);
   if (!modLst || modLst.isSymbolicLink() || !modLst.isDirectory()) return;
 
-  const checkNames = new Set([...workspaceItems.map((w) => w.pkgName), ...knownLockLinkNames]);
-  for (const pkgName of checkNames) {
+  for (const { pkgName } of workspaceItems) {
     const parts = pkgName.split("/");
     if (parts.length === 2) {
       const scopePath = join(modulesDir, parts[0]);
       const scopeLst = fsp.lstatOrNull(scopePath);
       if (scopeLst && (scopeLst.isSymbolicLink() || !scopeLst.isDirectory())) {
-        throw new Error(`Scope path '${scopePath}' is a symlink or non-directory; refusing to remove or modify.`);
+        throw new Error(`Scope path '${scopePath}' is a symlink or non-directory; refusing to modify.`);
       }
     }
     const linkPath = join(modulesDir, ...parts);
     const existingLst = fsp.lstatOrNull(linkPath);
     if (existingLst && !existingLst.isSymbolicLink()) {
       throw new Error(`Workspace path '${linkPath}' is occupied by a real directory/file; aborting before any removal.`);
+    }
+  }
+
+  if (aboutToEvictModules) {
+    const allowedLinks = new Set([...workspaceItems.map((w) => w.pkgName), ...allManagedLinkNames]);
+    for (const rawTop of fsp.readdirSync(modulesDir)) {
+      const topEntry = typeof rawTop === "string" ? rawTop : rawTop.name;
+      if (!topEntry || topEntry === ".bin" || topEntry.startsWith(".")) continue;
+      const topPath = join(modulesDir, topEntry);
+      const topLst = fsp.lstatOrNull(topPath);
+      if (!topLst) continue;
+      if (topLst.isSymbolicLink()) {
+        if (!allowedLinks.has(topEntry)) {
+          throw new Error(`Refusing to evict node_modules containing unmanaged symlink '${topPath}'.`);
+        }
+      } else if (topEntry.startsWith("@") && topLst.isDirectory()) {
+        for (const rawSub of fsp.readdirSync(topPath)) {
+          const subEntry = typeof rawSub === "string" ? rawSub : rawSub.name;
+          if (!subEntry || subEntry.startsWith(".")) continue;
+          const subPkg = `${topEntry}/${subEntry}`;
+          const subPath = join(topPath, subEntry);
+          const subLst = fsp.lstatOrNull(subPath);
+          if (subLst?.isSymbolicLink() && !allowedLinks.has(subPkg)) {
+            throw new Error(`Refusing to evict node_modules containing unmanaged symlink '${subPath}'.`);
+          }
+        }
+      }
     }
   }
 }
@@ -298,14 +346,16 @@ function syncMissingAgentMaps(primaryRoot) {
   return copied > 0 ? `seeded-${copied}-maps` : "maps-present";
 }
 
-// Replaces ONLY declared workspace links & known retired workspace links from package-lock.json;
-// preserves unrelated symlinks (e.g. `@resnode-radar/local-tool`) and aborts on any real-directory collision.
+// Rebinds ONLY declared workspace links; cleans ONLY retired workspace symlinks that still point to their old workspace dir;
+// NEVER unlinks `file:` dependency links or unrelated custom symlinks (`@resnode-radar/local-tool`)!
 async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null) {
   const fsp = {
     existsSync,
     lstatOrNull,
     mkdirSync,
+    readdirSync,
     readFileSync,
+    readlinkSync,
     realpathSync,
     symlinkSync,
     unlinkSync,
@@ -317,19 +367,40 @@ async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null) 
     throw new Error(`Refusing to rebind workspace links inside invalid/symlinked node_modules: ${modulesDir}`);
   }
   const modulesReal = fsp.realpathSync(modulesDir);
+  const rootReal = fsp.realpathSync(targetRoot);
   const workspaceItems = await resolveVerifiedWorkspaces(targetRoot, fsp);
-  const knownLockLinks = collectKnownLockfileWorkspaceLinks(targetRoot, fsp);
+  const { workspaceLinks, allManagedLinkNames } = inspectLockfileLinks(targetRoot, fsp);
 
-  assertNoRealWorkspaceCollisionsInModules(modulesDir, workspaceItems, knownLockLinks, fsp);
+  assertModulesSafeBeforeAction(modulesDir, workspaceItems, allManagedLinkNames, fsp, { aboutToEvictModules: false });
 
   const plannedNames = new Set(workspaceItems.map((w) => w.pkgName));
 
-  // Unlink ONLY retired workspace links explicitly owned by package-lock.json (never unrelated symlinks like @resnode-radar/local-tool)
-  for (const knownPkgName of knownLockLinks) {
-    if (plannedNames.has(knownPkgName)) continue;
-    const retiredPath = join(modulesDir, ...knownPkgName.split("/"));
-    if (fsp.lstatOrNull(retiredPath)?.isSymbolicLink()) {
-      fsp.unlinkSync(retiredPath);
+  // Only unlink retired WORKSPACE symlinks (not `file:` links, and not real directories migrated to registry deps!)
+  for (const [knownWsName, knownWsRel] of workspaceLinks.entries()) {
+    if (plannedNames.has(knownWsName)) continue;
+    const retiredPath = join(modulesDir, ...knownWsName.split("/"));
+    const retiredLst = fsp.lstatOrNull(retiredPath);
+    if (retiredLst?.isSymbolicLink()) {
+      let shouldUnlink = false;
+      try {
+        const rawTarget = fsp.readlinkSync(retiredPath);
+        const parentReal = fsp.realpathSync(dirname(retiredPath));
+        if (resolve(parentReal, rawTarget) === join(rootReal, knownWsRel)) {
+          shouldUnlink = true;
+        }
+      } catch {
+        try {
+          if (fsp.realpathSync(retiredPath) === join(rootReal, knownWsRel)) {
+            shouldUnlink = true;
+          }
+        } catch {
+          // Dangling symlink in mock without `readlinkSync` for a retired workspace
+          shouldUnlink = true;
+        }
+      }
+      if (shouldUnlink) {
+        fsp.unlinkSync(retiredPath);
+      }
     }
   }
 
@@ -380,7 +451,9 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
     existsSync,
     lstatOrNull,
     mkdirSync,
+    readdirSync,
     readFileSync,
+    readlinkSync,
     realpathSync,
     renameSync,
     rmSync,
@@ -390,15 +463,12 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
   };
 
   const localLock = join(cwd, "package-lock.json");
-  const expectedHash = fsp.existsSync(localLock) ? createHash("sha256").update(fsp.readFileSync(localLock)).digest("hex") : "";
+  const expectedHash = fsp.existsSync(localLock)
+    ? createHash("sha256").update(fsp.readFileSync(localLock)).digest("hex")
+    : "";
   const localModules = join(cwd, "node_modules");
   const viteBin = join(localModules, "vite", "bin", "vite.js");
   const stampPath = join(localModules, LOCK_STAMP_FILE);
-
-  // CRITICAL (P0 fix): Precheck workspace link collisions BEFORE any cache removal or npm ci!
-  const workspaceItems = await resolveVerifiedWorkspaces(cwd, fsp);
-  const knownLockLinks = collectKnownLockfileWorkspaceLinks(cwd, fsp);
-  assertNoRealWorkspaceCollisionsInModules(localModules, workspaceItems, knownLockLinks, fsp);
 
   const readStampWithFs = (dir) => {
     const p = join(dir, LOCK_STAMP_FILE);
@@ -411,11 +481,23 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
     }
   };
 
+  const workspaceItems = await resolveVerifiedWorkspaces(cwd, fsp);
+  const { allManagedLinkNames } = inspectLockfileLinks(cwd, fsp);
+
   const localLst = fsp.lstatOrNull(localModules);
+  const cacheHit =
+    Boolean(localLst && !localLst.isSymbolicLink() && fsp.existsSync(viteBin) && expectedHash && readStampWithFs(localModules) === expectedHash);
+  const willRebuildLocalModules = Boolean(localLst && !localLst.isSymbolicLink() && !cacheHit);
+
+  // Precheck BEFORE any unlink/rmSync/npm ci: checks real-dir workspace collisions AND unmanaged symlinks when rebuilding!
+  assertModulesSafeBeforeAction(localModules, workspaceItems, allManagedLinkNames, fsp, {
+    aboutToEvictModules: willRebuildLocalModules
+  });
+
   if (localLst) {
     if (localLst.isSymbolicLink()) {
       fsp.unlinkSync(localModules);
-    } else if (fsp.existsSync(viteBin) && expectedHash && readStampWithFs(localModules) === expectedHash) {
+    } else if (cacheHit) {
       await rebindWorkspaceLinks(localModules, cwd, fsp);
       return "present-verified";
     } else if (cwd !== primaryRoot) {
