@@ -1043,9 +1043,9 @@ const ALLOWED_OVERRIDE_STRING_FIELDS = [
   "updatedAt"
 ];
 
-// Matches packages/contracts/src/affiliates-catalog.js applyAffiliateParams (`/^[a-zA-Z0-9._-]{1,64}$/`)
-// while also forbidding leading `-` so CLI flags can never be stored as an affiliate ID.
-const VALID_AFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+// Matches packages/contracts/src/affiliates-catalog.js applyAffiliateParams (`/^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/`)
+// while also forbidding leading `-` so CLI flags can never be stored as an affiliate ID (and permitting Base64 `=` padding used by Blesta).
+const VALID_AFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/;
 const VALID_AFF_PARAM_RE = /^[a-z0-9_.-]{1,32}$/i;
 
 function validateCatalogPatch(cleanId, patch = {}, sourceLabel = "affiliate catalog update") {

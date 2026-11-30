@@ -136,20 +136,22 @@ export const AFFILIATE_PROFILES = {
   aaitr: {
     panelType: "whmcs",
     affParam: "aff",
-    affId: "",
+    affId: "1135",
+    affUrl: "https://www.aaitr.com/aff.php?aff=1135",
     promoCode: "",
     promoLabel: "",
     registerUrl: "https://www.aaitr.com/register.php",
     affiliatePortalUrl: "https://www.aaitr.com/affiliates.php"
   },
   usvps24: {
-    panelType: "whmcs",
-    affParam: "aff",
-    affId: "",
-    promoCode: "",
-    promoLabel: "",
-    registerUrl: "https://usvps24.com/register.php",
-    affiliatePortalUrl: "https://usvps24.com/affiliates.php"
+    panelType: "custom",
+    affParam: "ref",
+    affId: "58WI5SMD",
+    affUrl: "https://usvps24.com/r/58WI5SMD",
+    promoCode: "58WI5SMD",
+    promoLabel: "干杯Cloud 邀请码",
+    registerUrl: "https://usvps24.com/register",
+    affiliatePortalUrl: "https://usvps24.com/account/affiliate"
   },
   pqs: {
     panelType: "whmcs",
@@ -419,6 +421,295 @@ export const AFFILIATE_PROFILES = {
     promoLabel: "",
     registerUrl: "https://panel.flawlessnode.com/register",
     affiliatePortalUrl: "https://panel.flawlessnode.com/affiliates.php"
+  },
+  vpstaxi: {
+    panelType: "blesta",
+    affParam: "a",
+    affId: "MzI3Mw==",
+    affUrl: "https://my.vps.taxi/order/forms/a/MzI3Mw==",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://my.vps.taxi/order/signup/index/vps",
+    affiliatePortalUrl: "https://my.vps.taxi/order/affiliates/"
+  },
+  miraigrid: {
+    panelType: "custom",
+    affParam: "ref",
+    affId: "",
+    promoCode: "MG-VGW4XTXWOF",
+    promoLabel: "官方循环 94 折优惠码",
+    registerUrl: "https://miraigrid.com/register/",
+    affiliatePortalUrl: "https://miraigrid.com/referrals/"
+  },
+  panstar: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "ZNAZZRDR",
+    affUrl: "https://panstar.ai/register?aff=ZNAZZRDR",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://panstar.ai/register",
+    affiliatePortalUrl: "https://panstar.ai/console/referrals"
+  },
+  novixlink: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "759",
+    affUrl: "https://novixlink.com/aff.php?aff=759",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://novixlink.com/register.php",
+    affiliatePortalUrl: "https://novixlink.com/affiliates.php"
+  },
+  neburst: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "ywz91",
+    affUrl: "https://neburst.com/auth/sign-up/?aff=ywz91",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://neburst.com/zh/auth/sign-up/",
+    affiliatePortalUrl: "https://dash.neburst.com/zh/account/referral"
+  },
+  iaclouds: {
+    panelType: "custom",
+    affParam: "ref",
+    affId: "REF4a7ccc54",
+    affUrl: "https://brea.cloud/register?ref=REF4a7ccc54",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://brea.cloud/register",
+    affiliatePortalUrl: "https://brea.cloud/affiliate"
+  },
+  attvps: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "205",
+    affUrl: "https://attvps.com/aff.php?aff=205",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://attvps.com/register.php",
+    affiliatePortalUrl: "https://attvps.com/affiliates.php"
+  },
+  ciallonetworks: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "217",
+    affUrl: "https://ciallonet.works/aff.php?aff=217",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://ciallonet.works/register.php",
+    affiliatePortalUrl: "https://ciallonet.works/affiliates.php"
+  },
+  vmshell: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "3109",
+    affUrl: "https://vmshell.com/aff.php?aff=3109",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://vmshell.com/register.php",
+    affiliatePortalUrl: "https://vmshell.com/affiliates.php"
+  },
+  terabix: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "206",
+    affUrl: "https://clients.terabix.net/aff.php?aff=206",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://clients.terabix.net/register.php",
+    affiliatePortalUrl: "https://clients.terabix.net/affiliates.php"
+  },
+  residentialservice: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "185",
+    affUrl: "https://residential-service.com/aff.php?aff=185",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://residential-service.com/register.php",
+    affiliatePortalUrl: "https://residential-service.com/affiliates.php"
+  },
+  nosla: {
+    panelType: "blesta",
+    affParam: "a",
+    affId: "5b3523dbe931ea69",
+    affUrl: "https://ccp.nosla.cloud/order/forms/a/5b3523dbe931ea69",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://ccp.nosla.cloud/order/signup/index/register",
+    affiliatePortalUrl: "https://ccp.nosla.cloud/order/affiliates/"
+  },
+  aethercloud: {
+    panelType: "custom",
+    affParam: "ref",
+    affId: "3AGBrlyzEO",
+    affUrl: "https://aethercloud.io?ref=3AGBrlyzEO",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://aethercloud.io/register",
+    affiliatePortalUrl: "https://aethercloud.io/account/affiliate"
+  },
+  xuezhangvps: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "240",
+    affUrl: "https://xuezhangvps.shop/aff.php?aff=240",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://xuezhangvps.shop/register.php",
+    affiliatePortalUrl: "https://xuezhangvps.shop/affiliates.php"
+  },
+  highendnetwork: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "97",
+    affUrl: "https://billing.highendnetwork.com/aff.php?aff=97",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://billing.highendnetwork.com/register.php",
+    affiliatePortalUrl: "https://billing.highendnetwork.com/affiliates.php"
+  },
+  legendvps: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "690",
+    affUrl: "https://legendvps.com/aff.php?aff=690",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://legendvps.com/register.php",
+    affiliatePortalUrl: "https://legendvps.com/affiliates.php"
+  },
+  yinnet: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "1238",
+    affUrl: "https://www.yin-net.com/aff.php?aff=1238",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://www.yin-net.com/register.php",
+    affiliatePortalUrl: "https://www.yin-net.com/affiliates.php"
+  },
+  fxtransit: {
+    panelType: "custom",
+    affParam: "ref",
+    affId: "8CF294AE",
+    affUrl: "https://fxtransit.io/register?ref=8CF294AE",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://fxtransit.io/register",
+    affiliatePortalUrl: "https://fxtransit.io/dashboard/affiliate"
+  },
+  ppflight: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "1307",
+    affUrl: "https://www.ppflight.com/?aff=1307",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://www.ppflight.com/dashboard/register?locale=en_US",
+    affiliatePortalUrl: "https://www.ppflight.com/dashboard/affiliate"
+  },
+  radonet: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "74",
+    affUrl: "https://radonet.co.uk/aff.php?aff=74",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://radonet.co.uk/register",
+    affiliatePortalUrl: "https://radonet.co.uk/affiliates"
+  },
+  coffeehost: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "52",
+    affUrl: "https://store.coffeehost.net/aff.php?aff=52",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://store.coffeehost.net/register.php",
+    affiliatePortalUrl: "https://store.coffeehost.net/affiliates.php"
+  },
+  bage: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "1275",
+    affUrl: "https://www.bagevm.com/aff.php?aff=1275",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://www.bagevm.com/register.php",
+    affiliatePortalUrl: "https://www.bagevm.com/affiliates.php"
+  },
+  goodlycloud: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "252",
+    affUrl: "https://goodlyclouds.com/aff.php?aff=252",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://goodlyclouds.com/register.php",
+    affiliatePortalUrl: "https://goodlyclouds.com/affiliates"
+  },
+  breadcloud: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "156",
+    affUrl: "https://breadcloud.io/aff.php?aff=156",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://breadcloud.io/register.php",
+    affiliatePortalUrl: "https://breadcloud.io/affiliates.php"
+  },
+  vmrack: {
+    panelType: "custom",
+    affParam: "ref_code",
+    affId: "5wPtuEirpRV",
+    affUrl: "https://www.vmrack.net?ref_code=5wPtuEirpRV",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://sso.vmrack.net/sign-up?redirect=https%3A%2F%2Fwww.vmrack.net",
+    affiliatePortalUrl: "https://console.vmrack.net/refer-earn"
+  },
+  ipraft: {
+    panelType: "custom",
+    affParam: "ref",
+    affId: "rwuwz54n",
+    affUrl: "https://ipraft.com/r/rwuwz54n",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://console.ipraft.com/register",
+    affiliatePortalUrl: "https://console.ipraft.com/affiliate"
+  },
+  jdidc: {
+    panelType: "custom",
+    affParam: "aff",
+    affId: "9f179247",
+    affUrl: "https://www.jdidc.cn?aff=9f179247",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://www.jdidc.cn/user/register.php",
+    affiliatePortalUrl: "https://www.jdidc.cn/user/affiliate.php?tab=overview"
+  },
+  lightnode: {
+    panelType: "custom",
+    affParam: "inviteCode",
+    affId: "TGMNJV",
+    affUrl: "https://www.lightnode.com/?inviteCode=TGMNJV&promoteWay=LINK",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://console.lightnode.com/user/register",
+    affiliatePortalUrl: "https://console.lightnode.com/affiliate/link-code"
+  },
+  wawo: {
+    panelType: "whmcs",
+    affParam: "aff",
+    affId: "812",
+    affUrl: "https://wawo.wiki/aff.php?aff=812",
+    promoCode: "",
+    promoLabel: "",
+    registerUrl: "https://wawo.wiki/register.php",
+    affiliatePortalUrl: "https://wawo.wiki/affiliates.php"
   }
 };
 
@@ -645,7 +936,7 @@ export function applyAffiliateParams(rawUrl, providerOrId, overrides = null) {
     if (isBareRoot && meta.affUrl && isTrustedProviderUrl(meta.affUrl, providerOrId)) {
       return meta.affUrl;
     }
-    if (meta.affId && /^[a-zA-Z0-9._-]{1,64}$/.test(meta.affId)) {
+    if (meta.affId && /^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/.test(meta.affId)) {
       if (!parsed.searchParams.has(meta.affParam)) {
         parsed.searchParams.set(meta.affParam, meta.affId);
       }

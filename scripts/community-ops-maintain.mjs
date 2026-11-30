@@ -885,7 +885,7 @@ export async function runCommunityOpsMaintenance({
       }
       continue;
     }
-    if (rawOverrideAffId && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(rawOverrideAffId)) {
+    if (rawOverrideAffId && !/^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/.test(rawOverrideAffId)) {
       affiliateOverridesValid = false;
       errors.push(`Invalid runtime affiliate ID format for ${providerId}`);
     }
@@ -893,7 +893,7 @@ export async function runCommunityOpsMaintenance({
       affiliateOverridesValid = false;
       errors.push(`Invalid runtime affiliate param format for ${providerId}`);
     }
-    if (meta.affId && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(meta.affId)) {
+    if (meta.affId && !/^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/.test(meta.affId)) {
       errors.push(`Invalid effective affiliate ID format for ${providerId}`);
     }
     if (meta.affParam && !/^[a-z0-9_.-]{1,32}$/i.test(meta.affParam)) {

@@ -1335,7 +1335,7 @@ function validateRuntimeAffiliateOverrides(doc, sourceLabel) {
         );
       }
     }
-    if (typeof entry.affId === "string" && entry.affId.trim() && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(entry.affId.trim())) {
+    if (typeof entry.affId === "string" && entry.affId.trim() && !/^[a-zA-Z0-9][a-zA-Z0-9._=-]{0,63}$/.test(entry.affId.trim())) {
       throw new Error(
         `Invalid affiliate overrides JSON at ${sourceLabel}: "${providerId}.affId" has unsupported characters`
       );
