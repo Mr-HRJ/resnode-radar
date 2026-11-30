@@ -158,12 +158,24 @@ try {
     });
   }
 
+  const parentProbe = spawnSync("git", ["rev-parse", "--verify", `${pinnedSha}~1`], {
+    cwd: repoRoot,
+    encoding: "utf8"
+  });
+  const fallbackParentSha =
+    parentProbe.status === 0
+      ? parentProbe.stdout.trim()
+      : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+  const reviewBaseSha = validRange ? prevSha : fallbackParentSha;
+
   console.log(
     JSON.stringify({
       ok: true,
       mode,
       targetRef,
       baseSha: validRange ? prevSha : null,
+      reviewBaseSha,
+      reviewRange: `${reviewBaseSha}..${pinnedSha}`,
       pinnedSha,
       codeChangedFiles,
       needsCodexReview: !mode.startsWith("short-circuit")

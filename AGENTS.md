@@ -11,11 +11,11 @@
 - **Multi-file / cross-workspace changes (>3 files):** draft `PLANS.md` first before editing source.
 
 ## 2. T3 Dual-Model Cross-Play Protocol (Gemini × Codex)
-1. **Spec & Plan:** Gemini clarifies intent and writes `PLANS.md` → delegates 1 round of cold-start read-only critique to **Codex** (`delegate_task`, `role: "review"`). Always inline the plan text, base SHA, owned paths, and verification commands in `task` (isolated worktrees cannot see uncommitted `PLANS.md`).
-2. **Implementation Split by Strength:**
+1. **Model & Isolation Routing:** Call `orchestrator_capabilities` once per thread, then target Codex with `{ providerInstanceId: "codex", model: "gpt-6.2-astra", options: { reasoningEffort: "xhigh" } }` (never omit `options`, which defaults to `low`). Use `isolation: "shared"` for all read-only reviews (`role: "review"`, plans, or uncommitted diffs—`worktree` omits uncommitted edits); use `isolation: "worktree"` only for parallel write tasks from a committed base.
+2. **5-Field Handoff & Convergence:** Inline in every `delegate_task`: (a) goal & acceptance criteria, (b) `base_sha` + owned file allowlist (explicitly excluding unrelated dirty files), (c) trade-offs or prior `P0–P2` fix/objection map, (d) executed check outputs, (e) `PASS | NEEDS_FIX` verdict request. Fix clear minor `P2` items locally + re-test without re-delegating; stop after 3 failed attempts or 2 identical errors.
+3. **Implementation Split by Strength:**
    - **Frontend / UI / Interactions (`apps/web/`):** Gemini implements + verifies live in T3 `preview_*` (`390px` / `768px` / `1440px`, light & `html.dark`, confirming bound URL matches current worktree) → Codex reviews XSS, focus traps & state bugs.
    - **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Codex implements with strict edge-case tests; a single integrator owns shared contract/lockfile merges → Gemini audits cross-workspace consistency.
-3. **Max 3 Repair Attempts:** Stop and escalate if verification fails 3 times or hits identical errors twice.
 
 ## 3. Canonical Verification Commands (Node >= 24, Pure ESM)
 - **Fast Gate (~8s, run before every commit):** `npm run check`
