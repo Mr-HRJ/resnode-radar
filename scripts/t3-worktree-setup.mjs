@@ -374,39 +374,32 @@ function collectAllowedEvictionLinkTargets(
     }
   }
 
-  // Historical lockfile match from `HEAD` and exact `oldStampHash` in git history
-  if (!hasCustomFs) {
+  // Historical lockfile match strictly verified against `oldStampHash` (never trusting unverified HEAD-only targets!)
+  if (!hasCustomFs && /^[a-f0-9]{64}$/.test(oldStampHash || "")) {
     try {
-      const headProbe = spawnSync("git", ["show", "HEAD:package-lock.json"], {
+      const revsProbe = spawnSync("git", ["log", "-n", "20", "--format=%H", "--", "package-lock.json"], {
         cwd: targetRoot,
-        maxBuffer: 64 * 1024 * 1024,
+        encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"]
       });
-      if (headProbe.status === 0 && headProbe.stdout) {
-        const headParsed = parseLockfileLinksObject(JSON.parse(headProbe.stdout.toString("utf8")));
-        registerRelMap(headParsed.managedLinkTargets);
+      const candidateRevs = new Set(["HEAD"]);
+      if (revsProbe.status === 0 && revsProbe.stdout) {
+        for (const rev of revsProbe.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
+          candidateRevs.add(rev);
+        }
       }
-      if (/^[a-f0-9]{64}$/.test(oldStampHash || "")) {
-        const revsProbe = spawnSync("git", ["log", "-n", "20", "--format=%H", "--", "package-lock.json"], {
+      for (const rev of candidateRevs) {
+        const blobProbe = spawnSync("git", ["show", `${rev}:package-lock.json`], {
           cwd: targetRoot,
-          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
           stdio: ["ignore", "pipe", "ignore"]
         });
-        if (revsProbe.status === 0 && revsProbe.stdout) {
-          for (const rev of revsProbe.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-            const blobProbe = spawnSync("git", ["show", `${rev}:package-lock.json`], {
-              cwd: targetRoot,
-              maxBuffer: 64 * 1024 * 1024,
-              stdio: ["ignore", "pipe", "ignore"]
-            });
-            if (blobProbe.status === 0 && blobProbe.stdout) {
-              const blobHash = createHash("sha256").update(blobProbe.stdout).digest("hex");
-              if (blobHash === oldStampHash) {
-                const histParsed = parseLockfileLinksObject(JSON.parse(blobProbe.stdout.toString("utf8")));
-                registerRelMap(histParsed.managedLinkTargets);
-                break;
-              }
-            }
+        if (blobProbe.status === 0 && blobProbe.stdout) {
+          const blobHash = createHash("sha256").update(blobProbe.stdout).digest("hex");
+          if (blobHash === oldStampHash) {
+            const histParsed = parseLockfileLinksObject(JSON.parse(blobProbe.stdout.toString("utf8")));
+            registerRelMap(histParsed.managedLinkTargets);
+            break;
           }
         }
       }
@@ -534,7 +527,7 @@ function syncMissingAgentMaps(primaryRoot) {
 
 // Rebinds ONLY declared workspace links; cleans ONLY retired workspace symlinks that still point to their old workspace dir;
 // NEVER unlinks `file:` dependency links or unrelated custom symlinks (`@resnode-radar/local-tool`)!
-async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null) {
+async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null, { persistManifest = !fsOverrides } = {}) {
   const fsp = {
     existsSync,
     lstatOrNull,
@@ -627,7 +620,7 @@ async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null) 
     }
   }
 
-  if (!fsOverrides) {
+  if (persistManifest) {
     const record = {};
     for (const [pkgName, relDir] of managedLinkTargets.entries()) {
       record[pkgName] = relDir;
@@ -736,11 +729,13 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
     }
   );
 
+  const shouldPersistManifest = !fsOverrides;
+
   if (localLst) {
     if (localLst.isSymbolicLink()) {
       fsp.unlinkSync(localModules);
     } else if (cacheHit) {
-      await rebindWorkspaceLinks(localModules, cwd, fsp);
+      await rebindWorkspaceLinks(localModules, cwd, fsp, { persistManifest: shouldPersistManifest });
       return "present-verified";
     } else if (cwd !== primaryRoot) {
       fsp.rmSync(localModules, { recursive: true, force: true });
@@ -769,7 +764,7 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
       if (readStampWithFs(stageModules) !== expectedHash || readStampWithFs(primaryModules) !== expectedHash) {
         throw new Error("Copied node_modules stamp mismatch; discarding stage.");
       }
-      await rebindWorkspaceLinks(stageModules, cwd, fsp);
+      await rebindWorkspaceLinks(stageModules, cwd, fsp, { persistManifest: shouldPersistManifest });
       fsp.renameSync(stageModules, localModules);
       return "cloned-apfs-cow";
     } catch {
@@ -782,7 +777,7 @@ async function ensureNodeModulesLocked(primaryRoot, fsOverrides = null) {
     cwd,
     stdio: buildInheritedStdio("ignore")
   });
-  await rebindWorkspaceLinks(localModules, cwd, fsp);
+  await rebindWorkspaceLinks(localModules, cwd, fsp, { persistManifest: shouldPersistManifest });
   if (expectedHash) {
     writeAtomicRegularFile(stampPath, `${expectedHash}\n`, 0o644);
   }
