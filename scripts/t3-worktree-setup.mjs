@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   accessSync,
   constants,
@@ -17,11 +17,22 @@ import net from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const cwd = realpathSync(resolve(fileURLToPath(new URL("../", import.meta.url))));
+const scriptRoot = realpathSync(resolve(fileURLToPath(new URL("../", import.meta.url))));
+const cwd = process.env.T3_TARGET_WORKTREE ? realpathSync(resolve(process.env.T3_TARGET_WORKTREE)) : scriptRoot;
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function readStamp(modulesDir) {
+  const stampPath = join(modulesDir, LOCK_STAMP_FILE);
+  if (!existsSync(stampPath)) return "";
+  try {
+    return readFileSync(stampPath, "utf8").trim();
+  } catch {
+    return "";
+  }
 }
 
 function findPrimaryWorktreeRoot() {
@@ -57,8 +68,8 @@ function rebindWorkspaceLinks(modulesDir, targetRoot) {
   for (const [name, relTarget, expectedReal] of links) {
     const linkPath = join(scopeDir, name);
     rmSync(linkPath, { recursive: true, force: true });
-    symlinkSync(relTarget, linkPath, "dir");
     if (existsSync(expectedReal)) {
+      symlinkSync(relTarget, linkPath, "dir");
       const resolved = realpathSync(linkPath);
       const want = realpathSync(expectedReal);
       if (resolved !== want) {
@@ -75,21 +86,16 @@ function ensureNodeModules(primaryRoot) {
   const viteBin = join(localModules, "vite", "bin", "vite.js");
   const stampPath = join(localModules, LOCK_STAMP_FILE);
 
+  // Reuse existing installation ONLY when its recorded lockfile stamp strictly matches expectedHash.
+  // Never re-stamp an unverified or outdated node_modules directory without running npm ci.
   if (existsSync(localModules)) {
     const st = lstatSync(localModules);
     if (st.isSymbolicLink()) {
       rmSync(localModules, { force: true });
-    } else if (existsSync(viteBin)) {
-      const currentStamp = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : "";
-      if (!expectedHash || currentStamp === expectedHash || cwd === primaryRoot) {
-        rebindWorkspaceLinks(localModules, cwd);
-        if (expectedHash && currentStamp !== expectedHash) {
-          writeFileSync(stampPath, `${expectedHash}\n`);
-        }
-        return "present";
-      }
-      rmSync(localModules, { recursive: true, force: true });
-    } else {
+    } else if (existsSync(viteBin) && expectedHash && readStamp(localModules) === expectedHash) {
+      rebindWorkspaceLinks(localModules, cwd);
+      return "present-verified";
+    } else if (cwd !== primaryRoot) {
       rmSync(localModules, { recursive: true, force: true });
     }
   }
@@ -97,6 +103,7 @@ function ensureNodeModules(primaryRoot) {
   const primaryLock = join(primaryRoot, "package-lock.json");
   const primaryModules = join(primaryRoot, "node_modules");
 
+  // Clone from primaryRoot ONLY when BOTH primary package-lock.json AND primary .t3-lock-sha256 match expectedHash.
   if (
     primaryRoot !== cwd &&
     process.platform === "darwin" &&
@@ -104,7 +111,8 @@ function ensureNodeModules(primaryRoot) {
     existsSync(primaryModules) &&
     !lstatSync(primaryModules).isSymbolicLink() &&
     existsSync(primaryLock) &&
-    sha256File(primaryLock) === expectedHash
+    sha256File(primaryLock) === expectedHash &&
+    readStamp(primaryModules) === expectedHash
   ) {
     const stageModules = join(cwd, `.node_modules.stage.${process.pid}`);
     rmSync(stageModules, { recursive: true, force: true });
@@ -134,8 +142,9 @@ function ensureNodeModules(primaryRoot) {
 function ensureV2SeedData() {
   const dataDir = join(cwd, "data");
   const v2Latest = join(dataDir, "v2", "latest.json");
-  const v1Products = join(dataDir, "products.json");
-  if (!existsSync(v1Products)) return "no-v1-products";
+  const v1Products = join(dataDir, "data" === "data" ? "products.json" : "products.json");
+  const monitorScript = join(cwd, "scripts", "monitor.mjs");
+  if (!existsSync(v1Products) || !existsSync(monitorScript)) return "skipped-no-seed-inputs";
 
   let needsSeed = !existsSync(v2Latest);
   if (!needsSeed) {
@@ -148,13 +157,12 @@ function ensureV2SeedData() {
   }
   if (!needsSeed) return "already-seeded";
 
-  // Pin MONITOR_DATA_DIR & MONITOR_OUTPUT strictly to this worktree so inherited env never leaks outside.
   const cleanEnv = {
     ...process.env,
     MONITOR_DATA_DIR: dataDir,
     MONITOR_OUTPUT: v1Products
   };
-  execFileSync(process.execPath, [join(cwd, "scripts", "monitor.mjs"), "--seed-v2-from-v1"], {
+  execFileSync(process.execPath, [monitorScript, "--seed-v2-from-v1"], {
     cwd,
     env: cleanEnv,
     stdio: "inherit"
@@ -163,14 +171,23 @@ function ensureV2SeedData() {
 }
 
 function ensureGitHooksConfigured() {
-  execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd, stdio: "inherit" });
-  const configured = execFileSync("git", ["config", "--get", "core.hooksPath"], {
+  // Never write core.hooksPath into shared .git/config (which breaks linked worktrees on older branches lacking .githooks/).
+  // When global core.hooksPath is configured (e.g. ~/.config/git/hooks), strip any shared local override so global dispatcher
+  // guards EVERY worktree and chains into .githooks/<hook> when present.
+  // On machines without global core.hooksPath, scope core.hooksPath strictly to THIS worktree via --worktree.
+  const globalProbe = spawnSync("git", ["config", "--global", "--get", "core.hooksPath"], {
     cwd,
     encoding: "utf8"
-  }).trim();
-  if (configured !== ".githooks") {
-    throw new Error(`Expected core.hooksPath=.githooks, got '${configured}'`);
+  });
+  const hasGlobalHooks = globalProbe.status === 0 && Boolean(globalProbe.stdout.trim());
+
+  if (hasGlobalHooks) {
+    spawnSync("git", ["config", "--local", "--unset-all", "core.hooksPath"], { cwd });
+  } else if (existsSync(join(cwd, ".githooks", "pre-commit"))) {
+    execFileSync("git", ["config", "extensions.worktreeConfig", "true"], { cwd, stdio: "inherit" });
+    execFileSync("git", ["config", "--worktree", "core.hooksPath", ".githooks"], { cwd, stdio: "inherit" });
   }
+
   for (const hookName of ["pre-commit", "pre-merge-commit"]) {
     const hookPath = join(cwd, ".githooks", hookName);
     if (existsSync(hookPath)) {
