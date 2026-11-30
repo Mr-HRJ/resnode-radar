@@ -161,8 +161,17 @@ function buildInheritedStdio(stdoutMode = "ignore") {
 function writeAtomicRegularFile(dstPath, contentBufferOrStr, mode = 0o644) {
   mkdirSync(dirname(dstPath), { recursive: true });
   const tmpPath = `${dstPath}.tmp.${process.pid}.${randomUUID()}`;
-  writeFileSync(tmpPath, contentBufferOrStr, { mode });
-  renameSync(tmpPath, dstPath);
+  try {
+    writeFileSync(tmpPath, contentBufferOrStr, { mode });
+    renameSync(tmpPath, dstPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 function findPrimaryWorktreeRoot() {
@@ -628,11 +637,7 @@ async function rebindWorkspaceLinks(modulesDir, targetRoot, fsOverrides = null, 
     for (const { pkgName, relPath } of workspaceItems) {
       record[pkgName] = relPath;
     }
-    try {
-      writeAtomicRegularFile(join(modulesDir, MANAGED_LINKS_FILE), `${JSON.stringify(record, null, 2)}\n`, 0o644);
-    } catch {
-      // Ignore metadata write failure on read-only/mocked dirs
-    }
+    writeAtomicRegularFile(join(modulesDir, MANAGED_LINKS_FILE), `${JSON.stringify(record, null, 2)}\n`, 0o644);
   }
 }
 
