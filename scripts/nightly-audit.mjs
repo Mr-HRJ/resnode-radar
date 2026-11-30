@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,7 +70,10 @@ function getVerifiedAuditLockFd() {
   try {
     const st = fstatSync(3);
     if (!st.isFile()) return null;
-    return `${st.dev}:${st.ino}` === expectedId ? 3 : null;
+    const actualId = `${st.dev}:${st.ino}`;
+    if (actualId !== expectedId) return null;
+    const targetSt = statSync(kernelLockFile);
+    return `${targetSt.dev}:${targetSt.ino}` === actualId ? 3 : null;
   } catch {
     return null;
   }
