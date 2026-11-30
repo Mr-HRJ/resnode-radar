@@ -1,7 +1,7 @@
 # ResNode Radar (`vpsld.com`) — Agent Operating Map
 
 > Root map for **Gemini CLI** & **Codex CLI** in T3 Code. Keep under 65 lines.
-> Domain traps auto-load from workspace `AGENTS.md` files (`packages/contracts/`, `apps/collector/`, `apps/server/`, `apps/web/`).
+> Domain traps auto-load from workspace `AGENTS.md` / `GEMINI.md` files (`packages/contracts/`, `apps/collector/`, `apps/server/`, `apps/web/`).
 
 ## 1. Progressive Disclosure (Read Before Acting)
 - **Product views, 7 store tags, 8 deal tags & honest pricing:** `docs/product-experience.md`
@@ -11,17 +11,17 @@
 - **Multi-file / cross-workspace changes (>3 files):** draft `PLANS.md` first before editing source.
 
 ## 2. T3 Dual-Model Cross-Play Protocol (Gemini × Codex)
-1. **Spec & Plan:** Gemini clarifies intent and writes a concise `PLANS.md` → delegates 1 round of cold-start read-only critique to **Codex** (`delegate_task`, `role: "review"`, hard data/concurrency/boundary flaws only—no style nitpicks).
+1. **Spec & Plan:** Gemini clarifies intent and writes `PLANS.md` → delegates 1 round of cold-start read-only critique to **Codex** (`delegate_task`, `role: "review"`). Always inline the plan text, base SHA, owned paths, and verification commands in `task` (isolated worktrees cannot see uncommitted `PLANS.md`).
 2. **Implementation Split by Strength:**
-   - **Frontend / UI / Interactions (`apps/web/`):** Gemini implements + verifies live in T3 `preview_*` (`390px` / `768px` / `1440px`, light & `html.dark`) → Codex reviews XSS, focus traps & state bugs.
-   - **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Codex implements with strict edge-case tests → Gemini audits cross-workspace consistency & live browser rendering.
-3. **Max 3 Repair Attempts:** If verification fails 3 times or hits identical errors twice, stop and escalate instead of looping blindly.
+   - **Frontend / UI / Interactions (`apps/web/`):** Gemini implements + verifies live in T3 `preview_*` (`390px` / `768px` / `1440px`, light & `html.dark`, confirming bound URL matches current worktree) → Codex reviews XSS, focus traps & state bugs.
+   - **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Codex implements with strict edge-case tests; a single integrator owns shared contract/lockfile merges → Gemini audits cross-workspace consistency.
+3. **Max 3 Repair Attempts:** Stop and escalate if verification fails 3 times or hits identical errors twice.
 
 ## 3. Canonical Verification Commands (Node >= 24, Pure ESM)
 - **Fast Gate (~8s, run before every commit):** `npm run check`
 - **Full Suite (Node unit + Vitest + Playwright E2E):** `npm test`
 - **Snapshot v1 ↔ v2 Lossless Equivalence:** `npm run monitor:validate`
-- **Local Static + Pulse Preview:** `node scripts/serve-static.mjs --port "${PORT:-4173}"`
+- **Local Static + Pulse Preview (port 0 = OS free port):** `node scripts/serve-static.mjs --port "${PORT:-0}"`
 
 ## 4. Non-Negotiable Invariants
 1. **Strictly Zero TypeScript:** `0` `.ts`/`.tsx`/`.mts`/`.cts` or `tsconfig*.json` anywhere (`npm run check` fails immediately). Pure JS/MJS + Vue 3 SFCs + Zod contracts only.
