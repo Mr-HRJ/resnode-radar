@@ -69,18 +69,20 @@ function loadBundledNpmHelpers() {
   }
   for (const base of bases) {
     const mwPath = join(base, "@npmcli/map-workspaces");
-    const globPath = join(base, "glob");
-    if (existsSync(mwPath) && existsSync(globPath)) {
+    const mmPath = join(base, "minimatch");
+    if (existsSync(mwPath) && existsSync(mmPath)) {
+      const mmMod = require(mmPath);
       return {
         mapWorkspaces: require(mwPath),
-        hasMagic: require(globPath).hasMagic
+        minimatch: mmMod.minimatch,
+        Minimatch: mmMod.Minimatch
       };
     }
   }
-  throw new Error("Unable to locate bundled @npmcli/map-workspaces and glob from Node/npm installation.");
+  throw new Error("Unable to locate bundled @npmcli/map-workspaces and minimatch from Node/npm installation.");
 }
 
-const { mapWorkspaces, hasMagic } = loadBundledNpmHelpers();
+const { mapWorkspaces, minimatch, Minimatch } = loadBundledNpmHelpers();
 
 class GuardBlockedError extends Error {}
 
@@ -143,8 +145,40 @@ function pickLockComparableFields(manifestObj, { includeWorkspaces = false } = {
   return out;
 }
 
-function hasGlobMagic(pattern) {
-  return hasMagic(pattern, { magicalBraces: true });
+// Returns true ONLY when `stripped` is a pure literal directory path (no glob magic AND no bracket/escape metacharacters like `apps/[w]eb`).
+function isPureLiteralWorkspacePath(stripped) {
+  const mm = new Minimatch(stripped, { magicalBraces: true, windowsPathsNoEscape: true });
+  if (mm.hasMagic()) return false;
+  if (mm.set.length !== 1 || !mm.set[0].every((seg) => typeof seg === "string")) return false;
+  return mm.set[0].join("/") === stripped;
+}
+
+function collectActiveLiteralWorkspaces(rawList) {
+  const literals = [];
+  const negations = [];
+  for (const pat of rawList) {
+    if (typeof pat !== "string" || !pat.trim()) {
+      fail(`Invalid workspace entry '${String(pat)}' in package.json.`);
+    }
+    const trimmed = pat.trim();
+    const excl = trimmed.match(/^!+/);
+    const stripped = (excl ? trimmed.slice(excl[0].length) : trimmed).replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!stripped || stripped.startsWith("/") || stripped.split("/").includes("..")) {
+      fail(`Unsafe workspace pattern '${pat}' in package.json.`);
+    }
+    const isNegated = Boolean(excl && excl[0].length % 2 === 1);
+    if (isNegated) {
+      negations.push(stripped);
+    } else {
+      for (let i = negations.length - 1; i >= 0; i -= 1) {
+        if (minimatch(stripped, negations[i])) negations.splice(i, 1);
+      }
+      if (isPureLiteralWorkspacePath(stripped)) {
+        literals.push({ raw: pat, stripped });
+      }
+    }
+  }
+  return literals.filter(({ stripped }) => !negations.some((neg) => minimatch(stripped, neg)));
 }
 
 function extractWorkspacePatternsList(workspacesField) {
@@ -194,24 +228,10 @@ async function resolveVerifiedWorkspaces(stageRoot) {
     fail("package.json 'workspaces' must be an array or { packages: [...] }.");
   }
   const rootReal = realpathSync(stageRoot);
-  for (const pat of rawList) {
-    if (typeof pat !== "string" || !pat.trim()) {
-      fail(`Invalid workspace entry '${String(pat)}' in package.json.`);
-    }
-    const trimmed = pat.trim();
-    const excl = trimmed.match(/^!+/);
-    const stripped = (excl ? trimmed.slice(excl[0].length) : trimmed).replace(/^\.\//, "").replace(/\/+$/, "");
-    if (!stripped || stripped.startsWith("/") || stripped.split("/").includes("..")) {
-      fail(`Unsafe workspace pattern '${pat}' in package.json.`);
-    }
-    const isNegated = Boolean(excl && excl[0].length % 2 === 1);
-    // Use npm's own glob.hasMagic() so extglobs like `apps/@(server|web)` are expanded by mapWorkspaces,
-    // and skip existence check on `!` exclusion patterns!
-    if (!isNegated && !hasGlobMagic(stripped)) {
-      const mLst = lstatOrNull(join(stageRoot, stripped, "package.json"));
-      if (!mLst || mLst.isSymbolicLink() || !mLst.isFile()) {
-        fail(`Workspace '${pat}' declared in package.json is missing '${stripped}/package.json' in staged tree.`);
-      }
+  for (const { raw, stripped } of collectActiveLiteralWorkspaces(rawList)) {
+    const mLst = lstatOrNull(join(stageRoot, stripped, "package.json"));
+    if (!mLst || mLst.isSymbolicLink() || !mLst.isFile()) {
+      fail(`Workspace '${raw}' declared in package.json is missing '${stripped}/package.json' in staged tree.`);
     }
   }
 
@@ -329,45 +349,109 @@ async function verifyStagedManifestsAndLockfile(stageRoot, entries) {
   return workspaceItems;
 }
 
-// Enforces real-directory collision check ONLY on currently declared workspaces;
-// for retired workspaces (`retiredWorkspaceMap`: pkgName -> oldRelPath), unlinks ONLY if still a symlink pointing to old workspace!
-// Allows seamless migration of a workspace to a same-named regular npm registry dependency!
-function linkDeclaredWorkspaces(modulesDir, stageRoot, workspaceItems, retiredWorkspaceMap = new Map()) {
+function readStageActiveFileDepLinks(stageRoot) {
+  const lockPath = join(stageRoot, "package-lock.json");
+  if (!existsSync(lockPath)) return new Map();
+  try {
+    const lockJson = JSON.parse(readFileSync(lockPath, "utf8"));
+    return collectFileDependencyTargets(lockJson?.packages || {}).linkEntries;
+  } catch {
+    return new Map();
+  }
+}
+
+// Enforces scope-parent realpath containment on BOTH active and retired packages;
+// checks real-directory collision ONLY on currently declared workspaces;
+// cleans retired workspace symlinks ONLY when NOT retained as active `file:`/`link:` links in staged lockfile!
+function linkDeclaredWorkspaces(
+  modulesDir,
+  stageRoot,
+  workspaceItems,
+  retiredWorkspaceMap = new Map(),
+  activeFileDepLinks = null
+) {
+  const resolvedActiveFileDeps = activeFileDepLinks || readStageActiveFileDepLinks(stageRoot);
   const modLst = lstatOrNull(modulesDir);
   if (!modLst || modLst.isSymbolicLink() || !modLst.isDirectory()) {
     fail(`Invalid stage node_modules directory: ${modulesDir}`);
   }
   const modulesReal = realpathSync(modulesDir);
   const rootReal = realpathSync(stageRoot);
+  const repoRootReal = realpathSync(repoRoot);
   const plannedNames = new Set(workspaceItems.map((w) => w.pkgName));
 
-  // 1. Check real-directory collision strictly on CURRENTLY DECLARED workspaces only
-  for (const { pkgName } of workspaceItems) {
+  // 1a. Verify `@scope` parent directory containment for BOTH active and retired scoped package names
+  const checkedScopes = new Set();
+  for (const pkgName of [...plannedNames, ...retiredWorkspaceMap.keys()]) {
     const parts = pkgName.split("/");
-    if (parts.length === 2) {
+    if (parts.length === 2 && !checkedScopes.has(parts[0])) {
+      checkedScopes.add(parts[0]);
       const scopePath = join(modulesDir, parts[0]);
       const scopeLst = lstatOrNull(scopePath);
-      if (scopeLst && (scopeLst.isSymbolicLink() || !scopeLst.isDirectory())) {
-        fail(`Scope path '${scopePath}' in node_modules is not a real directory.`);
+      if (scopeLst) {
+        if (scopeLst.isSymbolicLink() || !scopeLst.isDirectory()) {
+          fail(`Scope path '${scopePath}' in node_modules is not a real directory.`);
+        }
+        const scopeReal = realpathSync(scopePath);
+        if (!scopeReal.startsWith(`${modulesReal}/`)) {
+          fail(`Scope path '${scopePath}' escaped stage node_modules (${scopeReal}).`);
+        }
       }
     }
-    const linkPath = join(modulesDir, ...parts);
+  }
+
+  // 1b. Check real-directory collision strictly on CURRENTLY DECLARED workspaces only
+  for (const { pkgName } of workspaceItems) {
+    const linkPath = join(modulesDir, ...pkgName.split("/"));
     const existingLst = lstatOrNull(linkPath);
     if (existingLst && !existingLst.isSymbolicLink()) {
       fail(`Workspace link path '${linkPath}' is occupied by a non-symlink directory/file.`);
     }
   }
 
-  // 2. Clean retired workspace symlinks ONLY when they are still symlinks pointing to the retired workspace dir
-  const repoRootReal = realpathSync(repoRoot);
+  // 2. Clean retired workspace symlinks ONLY when they still point to the retired workspace AND are NOT active `file:`/`link:` deps
   for (const [retiredName, retiredRel] of retiredWorkspaceMap.entries()) {
     if (plannedNames.has(retiredName)) continue;
+    const activeRelTargets = resolvedActiveFileDeps.get(`node_modules/${retiredName}`);
+    if (activeRelTargets?.has(retiredRel)) {
+      continue;
+    }
     const retiredPath = join(modulesDir, ...retiredName.split("/"));
+    const parentDir = dirname(retiredPath);
+    if (!existsSync(parentDir)) continue;
+    const parentLst = lstatOrNull(parentDir);
+    if (!parentLst || parentLst.isSymbolicLink() || !parentLst.isDirectory()) {
+      fail(`Retired workspace parent '${parentDir}' is not a real directory.`);
+    }
+    const parentReal = realpathSync(parentDir);
+    if (parentReal !== modulesReal && !parentReal.startsWith(`${modulesReal}/`)) {
+      fail(`Retired workspace parent '${parentDir}' escaped stage node_modules.`);
+    }
     const retiredLst = lstatOrNull(retiredPath);
     if (retiredLst?.isSymbolicLink()) {
-      const parentReal = realpathSync(dirname(retiredPath));
       const linkTargetAbs = resolve(parentReal, readlinkSync(retiredPath));
-      if (linkTargetAbs === join(rootReal, retiredRel) || linkTargetAbs === join(repoRootReal, retiredRel)) {
+      let normalizedLinkTarget = linkTargetAbs;
+      try {
+        normalizedLinkTarget = realpathSync(linkTargetAbs);
+      } catch {
+        // Keep lexical resolved path when target dir was removed
+      }
+      if (activeRelTargets) {
+        let matchesActiveFileDep = false;
+        for (const activeRel of activeRelTargets) {
+          const stageActiveAbs = resolve(rootReal, activeRel);
+          const repoActiveAbs = resolve(repoRootReal, activeRel);
+          if (normalizedLinkTarget === stageActiveAbs || normalizedLinkTarget === repoActiveAbs) {
+            matchesActiveFileDep = true;
+            break;
+          }
+        }
+        if (matchesActiveFileDep) continue;
+      }
+      if (
+        normalizedLinkTarget === resolve(rootReal, retiredRel) ||
+        normalizedLinkTarget === resolve(repoRootReal, retiredRel)
+      ) {
         unlinkSync(retiredPath);
       }
     }
