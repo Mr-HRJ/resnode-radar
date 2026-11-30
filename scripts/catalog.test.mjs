@@ -382,3 +382,19 @@ test("JDIDC plan location outranks routing prose and missing stock never becomes
   assert.equal(rows[7].status, "available");
   assert.equal(rows[7].stockCount, 3);
 });
+
+test("catalog card classification excludes optional dual-ISP add-ons, baremetal, and Cogent pseudo-home while recognizing HKT/US cities", () => {
+  const baremetalHtml = `<div class="product"><h3>洛杉矶C.Std-E5-2680v4</h3><ul><li>CPU : Dual Xeon E5-2680v4</li><li>内存 : 64GB DDR4</li><li>带宽 : 100M / 至少 1个 IPv4 (可更换双ISP)</li><li>AS9929 线路</li></ul><span class="price">¥3699.99</span>/月<a href="/cart.php?a=add&pid=88">立即购买</a></div>`;
+  const [bm] = parseCatalogPage(source, htmlResult(baremetalHtml, { finalUrl: "https://vendor.example/store/los-angeles-server" }), { baseRecord });
+  assert.equal(bm.category, "vps");
+  assert.equal(bm.region, "美国");
+
+  const cogentHtml = `<div class="product"><h3>美国洛杉矶Cogent_9929_家宽直播</h3><ul><li>2 vCPU / 2 GB RAM</li><li>200Mbps / 1.5TB / 9929</li></ul><span class="price">$15.90</span>/mo<a href="/cart.php?a=add&pid=89">Order</a></div>`;
+  const [cogent] = parseCatalogPage(source, htmlResult(cogentHtml), { baseRecord });
+  assert.equal(cogent.category, "vps");
+
+  const hktHtml = `<div class="product"><h3>HKT 300Mbps VPS</h3><ul><li>2 vCPU / 2 GB RAM</li><li>300Mbps 頻寬 / 5TB 流量</li></ul><span class="price">$22.00</span>/mo<a href="/store/hong-kong-shared-bandwidth/hkt-300m">Order</a></div>`;
+  const [hkt] = parseCatalogPage(source, htmlResult(hktHtml, { finalUrl: "https://vendor.example/store/hong-kong-shared-bandwidth" }), { baseRecord });
+  assert.equal(hkt.category, "home");
+  assert.equal(hkt.region, "香港");
+});

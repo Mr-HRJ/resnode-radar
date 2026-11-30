@@ -144,6 +144,13 @@ test("ShanDun public product API follows the official store's stock_control/qty 
   assert.equal(rows[0].route, "CN2 / 9929 / CMIN2");
   assert.equal(rows[1].price, "US$4.99 起/1個月");
   assert.equal(rows[2].category, "home");
+  const singleIspJson = JSON.stringify({
+    status: 200,
+    msg: "請求成功",
+    data: { count: 1, list: [item({ id: 88, name: "US 4837 NTT ISP", price: "4.99", description: specsHtml(["1個 美國原生 IPv4", "最高 1000M 頻寬"]) })] }
+  });
+  const [singleIsp] = parseShandunCatalog(shandun, page(singleIspJson, shandun.url), { baseRecord });
+  assert.equal(singleIsp.category, "vps");
   assert.equal(rows[1].hardware, "EPYC 高效能處理器 / NVMe SSD 高速儲存");
   const quote = priceQuote(rows[1]);
   assert.equal(quote.baseOnly, true, "configurable starting prices are never folded into a fixed monthly estimate");

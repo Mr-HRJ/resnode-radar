@@ -38,6 +38,12 @@ test("lazycat joins the region index and maps soldOut / vip_only", () => {
   assert.equal(c.status, "unavailable");
   assert.equal(c.region, null, "package not in region index");
   assert.equal(c.stockCount, null);
+  const [nonHome] = parseLazyCat(
+    src,
+    { html: JSON.stringify({ packages: [lazyPkg({ id: 19, name: "UK-Lite", description: "非家宽原生IP容器", display_tags: [{ text: "原生IP" }, { text: "非家宽" }] })] }), finalUrl: LAZY_PKGS },
+    { ...helpers, now: 2000 }
+  );
+  assert.equal(nonHome.category, "vps");
 });
 
 test("lazycat region index expires and schema drift throws", () => {

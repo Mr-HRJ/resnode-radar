@@ -128,7 +128,7 @@ export function parseUsvps24(source, result, { baseRecord }) {
     const status = !plan.available || count === 0 ? "unavailable" : restricted ? "unknown" : "available";
     return baseRecord(source, result, {
       id: `${source.id}:plan:${plan.id}`, name: plan.name,
-      category: /家宽|家寬|住宅|residential/i.test(`${plan.name} ${specs.ip_type}`) ? "home" : "vps",
+      category: /家宽|家寬|住宅|商宽|商寬|商业宽带|residential|\b(?:AT&T|Frontier|Verizon|Spectrum|Comcast)\b/i.test(`${plan.name} ${specs.ip_type} ${specs.line_badge || ""}`) ? "home" : "vps",
       region: "美国", route: specs.line_badge || specs.ip_type || null,
       hardware: [specs.cpu && `${specs.cpu} vCPU`, specs.ram_mb && `${specs.ram_mb} MB RAM`, specs.disk_gb && `${specs.disk_gb} GB SSD`].filter(Boolean).join(" / "),
       bandwidth: [specs.bandwidth_mbps && `${specs.bandwidth_mbps} Mbps`, specs.traffic_gb && `${specs.traffic_gb} GB`, specs.ip_count && `${specs.ip_count} IPv4`].filter(Boolean).join(" / "),

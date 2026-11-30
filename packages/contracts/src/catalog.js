@@ -18,6 +18,7 @@ import {
   describeRouteProfile,
   declaredRouteText,
   detectedRoutes,
+  featureEntries,
   macroRegionsFor,
   matchesRoute,
   normalizeSearch,
@@ -362,7 +363,7 @@ export function evaluateProviderTags(provider, providerPlans = []) {
   const pricedCoverage = shopDenom > 0 ? catalogCount / shopDenom : 0;
   const canFallbackSpecialist = rawAvailCount === 0 || pricedCoverage >= 0.5;
 
-  const explicitResShopRe = /家宽|家寬|住宅|民宅|residential|dual\s*isp|双\s*isp|雙\s*isp|本土\s*isp|isp\b|at&t|verizon|comcast|frontier|spectrum|sprint|hinet|hkt|hkbn|hgc|kddi|vnpt/i;
+  const explicitResShopRe = /家宽|家寬|住宅|民宅|residential|dual[-\s]*isp|duo\s*isp|双\s*isp|雙\s*isp|本土\s*isp|本土宽带|本土寬頻|商宽|商寬|商业宽带|at\s*&\s*t|\batt\b|verizon|comcast|xfinity|frontier|spectrum|charter|cox|rcn|sprint|hinet|hkt|hkbn|hgc|i-?cable|kddi|vnpt|viettel/i;
   let liveNonSmallCount = 0;
   let liveResCount = 0;
   let liveOptCount = 0;
@@ -372,7 +373,7 @@ export function evaluateProviderTags(provider, providerPlans = []) {
     const bw = p._numSpecs?.bandwidthMbps;
     if (Number.isFinite(bw) && bw < 50) continue;
     liveNonSmallCount += 1;
-    const resBlob = [p.name, p.route, p.note].map(plain).join(" ");
+    const resBlob = [p.name, p.route, p.ipType, p.bandwidth, p.note].map(plain).join(" ");
     if (p._classify?.isResidential && explicitResShopRe.test(resBlob)) liveResCount += 1;
     if (p._classify?.hasCnOpt) liveOptCount += 1;
     if ((p._classify?.routeProfile?.netCount || 0) >= 3 || /cn2\s*gia/i.test(`${plain(p.route)} ${plain(p.name)}`)) {
@@ -648,7 +649,7 @@ export const PLAN_TAG_DEFS = Object.freeze({
     shortLabel: "家宽直连",
     label: "家宽直连",
     tone: "home-opt",
-    summary: "明码固定周期（月均 ≤￥220）真住宅/双 ISP 且自带 CN 回国优化线路（9929/4837/CN2/三网/HiNet/IIJ），跨境免中转直连",
+    summary: "明码固定周期（月均 ≤￥220）真住宅/双 ISP 且自带 CN 回国优化线路（9929/4837/CN2/CMIN2/三网/软银/IIJ），跨境免中转直连",
     searchAliases: Object.freeze(["家宽直连", "直连家宽", "免中转", "直播家宽", "双ISP直连"])
   }),
   perf: Object.freeze({
@@ -683,8 +684,8 @@ const VPS_SIGNATURE_RE = /\b(mini|starter|voyager)\b/i;
 const PREMIUM_OPT_RE = /\b(cn2\s*gia|9929|cmin2)\b/i;
 const FLAGSHIP_CPU_RE = /\b(amd\s+ryzen(?:\s*[579]?\s*\d{4}\w*)?|ryzen(?:\s*[579]?\s*\d{4}\w*)?|amd\s+epyc(?:\s*(?:7|9)\w+|\s*(?:genoa|milan|rome|turin))?|epyc\s*(?:7|9)\w+|xeon\s*(?:platinum|gold)(?:\s*\d{4}\w*)?)\b/i;
 const EXPLICIT_MULTI_VCPU_RE = /\b([2-9]|\d{2})\s*x\s*[\d.]+\s*ghz\s*vcpu/i;
-const HOME_SIGNAL_RE = /家宽|家寬|住宅|双\s*isp|雙\s*isp|dual\s*isp|hinet|att\b|at&t|verizon|frontier|comcast|softbank|软银/i;
-const BARE_METAL_RE = /\b(dual\s+xeon|e5-\d{4})\b|物理机|独立服务器|裸金属|dedicated\s+server/i;
+const HOME_SIGNAL_RE = /家宽|家寬|住宅|商宽|商寬|商业宽带|双\s*isp|雙\s*isp|dual[-\s]*isp|duo\s*isp|\batt\b|at\s*&\s*t|verizon|frontier|spectrum|comcast|xfinity|cox|rcn|hkt|hkbn|hgc|i-?cable|hinet|softbank|软银|軟銀|kddi|vnpt/i;
+const BARE_METAL_RE = /\b(?:dual\s+xeon|e5-\d{4}\s*v?\d*|mac\s*mini(?:\s*m\d+)?)\b|物理机|独享物理机|独立服务器|獨立伺服器|独服|獨服|裸金属|dedicated\s+server|254\s*个\s*ip/i;
 
 function formatTagTraffic(gb) {
   if (gb >= 1024 && gb % 1024 === 0) return `${gb / 1024}TB`;
@@ -822,9 +823,10 @@ export function evaluatePlanTags(plan) {
     hasVerifiedQuota;
   const isStdAnnualGem = annualSpecOk && bw >= 100 && (unl || (Number.isFinite(tr) && tr >= 800)) && cny <= 24;
   const isOptResAnnualGem = annualSpecOk && (hasCnOpt || isRes) && bw >= 50 && cny <= 48;
+  const resTierLabel = classify.ipTier?.label || "真家宽/双ISP";
   if (isStdAnnualGem || isOptResAnnualGem) {
     const cycleText = plan._pricing?.displayLabel || "年付";
-    const trackNote = isRes && hasCnOpt ? "家宽直连" : isRes ? "真家宽/双ISP" : hasCnOpt ? `${route.headline || "CN优化"}` : "大流量常规";
+    const trackNote = isRes && hasCnOpt ? "家宽直连" : isRes ? resTierLabel : hasCnOpt ? `${route.headline || "CN优化"}` : "大流量常规";
     tags.push({
       ...PLAN_TAG_DEFS.annual,
       reason: `${cycleText}（折合 ￥${cny.toFixed(1)}/月 · ${trackNote} · 长付实惠款）`
@@ -837,7 +839,7 @@ export function evaluatePlanTags(plan) {
     if (hasCnOpt && bw >= 100 && ((isPremiumOpt && cny <= 48) || cny <= 36)) {
       valReason = `平价${route.headline || "CN优化"}（￥${cny.toFixed(1)}/月 · ${formatTagPort(bw)}）`;
     } else if (isRes && bw >= 100 && cny <= 55) {
-      valReason = `平价真家宽/双ISP（￥${cny.toFixed(1)}/月 · ${formatTagPort(bw)}）`;
+      valReason = `平价${resTierLabel}（￥${cny.toFixed(1)}/月 · ${formatTagPort(bw)}）`;
     } else if (
       Number.isFinite(cpu) &&
       cpu >= 2 &&
@@ -857,20 +859,21 @@ export function evaluatePlanTags(plan) {
     tags.push({ ...PLAN_TAG_DEFS.value, reason: valReason });
   }
 
-  // 5. Residential + CN Optimized Direct (家宽直连): verified fixed-cycle, explicit home/ISP signal, no baremetal
+  // 5. Residential + CN Optimized Direct (家宽直连): verified fixed-cycle, genuine household/commercial broadband (not pure 原生·双ISP), no baremetal
   if (
     isRes &&
+    resTierLabel !== "原生·双ISP" &&
     hasCnOpt &&
     cny <= 220 &&
     bw >= 50 &&
     hasVerifiedQuota &&
-    HOME_SIGNAL_RE.test(`${name} ${plain(plan.route)}`) &&
+    HOME_SIGNAL_RE.test(`${name} ${plain(plan.route)} ${plain(plan.bandwidth)} ${plain(plan.ipType)}`) &&
     !BARE_METAL_RE.test(rawBlob)
   ) {
     const routeLabel = route.headline || "CN 回国优化";
     tags.push({
       ...PLAN_TAG_DEFS["home-opt"],
-      reason: `￥${cny.toFixed(1)}/月 · 真住宅/双ISP 叠加 ${routeLabel} · ${formatTagPort(bw)}（直连免中转）`
+      reason: `￥${cny.toFixed(1)}/月 · ${resTierLabel} 叠加 ${routeLabel} · ${formatTagPort(bw)}（直连免中转）`
     });
   }
 
@@ -923,7 +926,7 @@ export function evaluatePlanTags(plan) {
     (cny <= 60 || ((isRes || pid === "boil") && cny <= 160)) &&
     (hasCnOpt || isRes || cny <= 45 || providerBaseWeight(pid) >= 240)
   ) {
-    const trait = isRes ? "真家宽" : hasCnOpt ? (route.headline || "优化线路") : cny <= 45 ? `￥${cny.toFixed(1)}/月平价` : "热门机房";
+    const trait = isRes ? resTierLabel : hasCnOpt ? (route.headline || "优化线路") : cny <= 45 ? `￥${cny.toFixed(1)}/月平价` : "热门机房";
     tags.push({
       ...PLAN_TAG_DEFS.scarce,
       reason: `实测精确余量仅剩 ${plan.stockCount} 台（${trait} · ${formatTagPort(bw)} 紧俏现货）`
@@ -995,8 +998,26 @@ export const SORT_OPTIONS = [
   { value: "orig-asc", label: "💵 原币种报价：低 → 高" }
 ];
 
-const residentialTextRe = /家宽|家寬|住宅|民宅|residential|dual\s*isp|双\s*isp|雙\s*isp|comcast|verizon|at&t|frontier|hinet|softbank|att\b/i;
-const nativeIpRe = /原生\s*ip|native\s*ip/i;
+const residentialTextRe = /家宽|家寬|住宅|民宅|residential|dual[-\s]*isp|duo\s*isp|双\s*isp|雙\s*isp|comcast|verizon|at\s*&\s*t|frontier|hinet|softbank|att\b/i;
+const nativeIpRe = /原生\s*ipv?[46]?\b|\bnative\s*ipv?[46]?\b|原生双\s*isp|原生雙\s*isp|原生住宅|原生家宽|原生家寬/i;
+const OPTIONAL_ISP_ADDON_RE =
+  /[（(][^）)]*(?:可更换|可选|支持更换|付费更换|加购|升级)[^）)]*(?:双\s*isp|雙\s*isp|dual[-\s]*isp|家宽|家寬|住宅|原生\s*ip)[^）)]*[）)]|(?:可更换|可选|支持更换|付费更换|加购)\s*(?:双\s*isp|雙\s*isp|dual[-\s]*isp|家宽|家寬|住宅|原生\s*ip)/gi;
+const NON_RESIDENTIAL_NEGATION_RE =
+  /(?:非|不是|无|無|不含)\s*(?:真\s*)?(?:家宽|家寬|住宅|民宅)|非住宅|\bnon[-\s]*residential\b|\bsemi[-\s]*residential\b/gi;
+const NON_NATIVE_IP_STRIP_RE =
+  /(?:非|不是|无|無|不含)\s*原生\s*ip|广播\s*ip\s*[（(]?\s*非原生\s*[）)]?|ddos\s*原生防护|原生\s*ddos\s*防护|原生防护/gi;
+const DUAL_ISP_RE = /双\s*isp|雙\s*isp|(?:^|[^a-z])(?:dual|duo)[-\s_]*isp(?:$|[^a-z])/i;
+const EXPLICIT_HOME_CLAIM_RE =
+  /家宽|家寬|住宅|民宅|(?:^|[^a-z])residential(?:$|[^a-z])|本土宽带|本土寬頻|动态\s*ip\s*宽带|動態\s*ip\s*寬頻|(?:^|[^a-z])ftth(?:$|[^a-z])/i;
+const COMMERCIAL_BROADBAND_RE =
+  /商宽|商寬|商业宽带|商業寬頻|商业静态\s*ip|(?:^|[^a-z])business\s*(?:isp|broadband|fiber)(?:$|[^a-z])|(?:^|[^a-z])beanfield(?:$|[^a-z])/i;
+const HOUSEHOLD_ISP_RE =
+  /(?:^|[^a-z])(?:at\s*&\s*t|att|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|windstream|optimum|centurylink|quantum\s*fiber|sprint|wave\s*broadband|mifflin|pavlov|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|hinet|seednet|aptg|softbank|kddi|au\s*hikari|biglobe|sonn?et|docomo|flets|kt|korea[-\s]*telecom|skb|sk\s*broadband|lg\s*u\+?|sejong|bt|sky\s*(?:uk|broadband)|virgin|vodafone|talktalk|bell|telus|rogers|vnpt|viettel|fpt|tm\s*unifi|maxis|ais|true\s*online|dito|pldt|globe\s*telecom|starhub|singtel|m1)(?:$|[^a-z])|有线宽频|有線寬頻|网上行|網上行|中华电信|中華電信|台湾大哥大|软银|軟銀/i;
+const STRICT_LOCAL_ACCESS_ISP_RE =
+  /(?:^|[^a-z])(?:at\s*&\s*t|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|optimum|quantum\s*fiber|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|hinet|sky\s*broadband|virgin\s*media|talktalk|vnpt|viettel|fpt\s*telecom)(?:$|[^a-z])|(?:^|[^a-z])att\s*(?:光纤|家宽|住宅|宽带|商宽|isp|fiber)|有线宽频|有線寬頻|网上行|網上行|中华电信\s*hinet|中華電信\s*hinet/i;
+const BACKBONE_PSEUDO_HOME_RE =
+  /(?:^|[^a-z])(?:cogent|gtt|hurricane\s*electric|arelion|telia|zayo|lumen|level\s*3)(?:$|[^a-z])/i;
+const DIAGNOSTIC_FEATURE_KEY_RE = /^(?:测试\s*ip|test\s*ip|looking\s*glass|lg|evidence|tos|aup)$/i;
 
 const providerLookup = new Map();
 for (const p of providers) {
@@ -1018,34 +1039,104 @@ export function resolveProvider(product) {
 
 /**
  * Strict ontological classification:
- * Never conflates a datacenter VPS claiming "Native IP" with true residential/ISP broadband (`category === "home"`).
+ * Never conflates a datacenter VPS claiming "Native IP", optional dual-ISP add-ons, negated `非家宽`,
+ * baremetal servers, or Tier-1 transit carriers (`Cogent`/`GTT`) with true residential/ISP broadband.
  */
 export function classifyProduct(product) {
-  const category = product?.category === "home" ? "home" : product?.category === "vps" ? "vps" : "unclassified";
-  const textBlob = [product?.name, product?.route, product?.region, product?.note].map(plain).join(" ");
+  const rawCategory = product?.category === "home" ? "home" : product?.category === "vps" ? "vps" : "unclassified";
+  const nonDiagFeatures = featureEntries(product)
+    .filter(([key]) => !key || !DIAGNOSTIC_FEATURE_KEY_RE.test(key))
+    .map(([key, val]) => (key ? `${key}: ${val}` : val));
+  const rawIdentityBlob = [
+    product?.name,
+    product?.route,
+    product?.carrier,
+    product?.ipType,
+    product?.bandwidth,
+    product?.note,
+    ...nonDiagFeatures
+  ]
+    .map(plain)
+    .filter(Boolean)
+    .join(" ");
+
+  const hasExplicitNonResidential = NON_RESIDENTIAL_NEGATION_RE.test(rawIdentityBlob);
+  NON_RESIDENTIAL_NEGATION_RE.lastIndex = 0;
+
+  const cleanedBlob = rawIdentityBlob
+    .replace(OPTIONAL_ISP_ADDON_RE, " ")
+    .replace(NON_RESIDENTIAL_NEGATION_RE, " ");
+  const nativeCleanBlob = cleanedBlob.replace(NON_NATIVE_IP_STRIP_RE, " ");
+
   const hasNatTag = Array.isArray(product?.riskTags) && product.riskTags.some((t) => t?.value === "nat-shared");
   const isNat = hasNatTag || hasSharedIpEvidence(product);
 
-  const isResidential = category === "home";
-  const isDualIsp = /双\s*isp|雙\s*isp|dual\s*isp/i.test(textBlob);
-  const isNativeIp = nativeIpRe.test(textBlob);
+  const isBaremetal = BARE_METAL_RE.test(`${plain(product?.name)} ${plain(product?.hardware)} ${plain(product?.note)}`);
+  const isMainlandDomestic = isMainlandDomesticPlan({
+    _regions: productRegions(product),
+    region: product?.region,
+    name: product?.name
+  });
 
+  const isDualIsp = !isBaremetal && !isMainlandDomestic && DUAL_ISP_RE.test(cleanedBlob);
+  const isNativeIp = nativeIpRe.test(nativeCleanBlob);
+  const hasHouseholdIsp = HOUSEHOLD_ISP_RE.test(cleanedBlob);
+  const hasExplicitHomeClaim = EXPLICIT_HOME_CLAIM_RE.test(cleanedBlob);
+  const isCommercialBroadband = COMMERCIAL_BROADBAND_RE.test(cleanedBlob);
+  const isBackbonePseudoHome = BACKBONE_PSEUDO_HOME_RE.test(cleanedBlob) && !hasHouseholdIsp && !isDualIsp;
+
+  let isResidential = false;
+  if (!isBaremetal && !hasExplicitNonResidential && !isMainlandDomestic && !isBackbonePseudoHome) {
+    if (rawCategory === "home") {
+      isResidential =
+        isDualIsp ||
+        hasExplicitHomeClaim ||
+        isCommercialBroadband ||
+        hasHouseholdIsp ||
+        /\bisp\b/i.test(cleanedBlob);
+    } else {
+      isResidential =
+        isDualIsp ||
+        hasExplicitHomeClaim ||
+        isCommercialBroadband ||
+        STRICT_LOCAL_ACCESS_ISP_RE.test(cleanedBlob);
+    }
+  }
+
+  const category = isResidential ? "home" : rawCategory === "home" ? "vps" : rawCategory;
   const routes = detectedRoutes(product);
   const routeProfile = describeRouteProfile(product, { isResidential, isDualIsp, isNativeIp, isNat });
   const hasCnOpt = routeProfile.hasCnOpt;
-  const isLanding = !isResidential && !hasCnOpt;
+  const isLanding = !isResidential && !hasCnOpt && !isMainlandDomestic;
 
   let ipTier;
   if (isResidential) {
-    ipTier = isDualIsp
-      ? { value: "residential-dual-isp", label: "家宽·双ISP", tone: "home" }
-      : { value: "residential", label: "真家宽·ISP", tone: "home" };
+    if (isNat) {
+      ipTier = isDualIsp
+        ? { value: "residential-dual-isp", label: "双ISP·NAT", tone: "home" }
+        : { value: "residential", label: "家宽·NAT", tone: "home" };
+    } else if (isDualIsp) {
+      const verifiedHomeDualIsp = (hasExplicitHomeClaim || hasHouseholdIsp) && !/落地机/.test(plain(product?.name));
+      ipTier = {
+        value: "residential-dual-isp",
+        label: verifiedHomeDualIsp ? "家宽·双ISP" : "原生·双ISP",
+        tone: "home"
+      };
+    } else if (isCommercialBroadband) {
+      ipTier = { value: "residential", label: "商宽·ISP", tone: "home" };
+    } else if (hasHouseholdIsp || hasExplicitHomeClaim) {
+      ipTier = { value: "residential", label: "真家宽·ISP", tone: "home" };
+    } else {
+      ipTier = { value: "residential", label: "住宅·ISP", tone: "home" };
+    }
+  } else if (isMainlandDomestic) {
+    ipTier = { value: "domestic-datacenter", label: isNat ? "国内·NAT" : "国内机房", tone: "landing" };
   } else if (hasCnOpt) {
-    ipTier = { value: "cn-optimized", label: isNativeIp ? "优化·原生IP" : "回国优化", tone: "opt" };
+    ipTier = { value: "cn-optimized", label: isNat ? "优化·NAT" : isNativeIp ? "优化·原生IP" : "回国优化", tone: "opt" };
   } else if (isNativeIp) {
-    ipTier = { value: "datacenter-native", label: "机房原生IP", tone: "native" };
+    ipTier = { value: "datacenter-native", label: isNat ? "原生·NAT" : "机房原生IP", tone: "native" };
   } else {
-    ipTier = { value: "datacenter", label: "国际纯落地", tone: "landing" };
+    ipTier = { value: "datacenter", label: isNat ? "国际·NAT" : "国际纯落地", tone: "landing" };
   }
 
   const delivery = isNat ? "nat" : "unknown";
@@ -1057,12 +1148,13 @@ export function classifyProduct(product) {
     isNativeIp,
     isNat,
     isLanding,
+    isMainlandDomestic,
     delivery,
     ipTier,
     routes,
     routeProfile,
     hasCnOpt,
-    mentionsResidentialInVps: !isResidential && residentialTextRe.test(textBlob)
+    mentionsResidentialInVps: !isResidential && residentialTextRe.test(cleanedBlob)
   };
 }
 
@@ -1145,8 +1237,13 @@ export function normalizeProduct(raw, index, exchangeRates, eventIndex = new Map
   const planTagInfo = evaluatePlanTags(normalized);
   normalized._planTags = planTagInfo.tags;
   normalized._primaryPlanTag = planTagInfo.primaryTag;
-  if (planTagInfo.tags.length > 0) {
-    const tagBlob = normalizeSearch(planTagInfo.tags.flatMap((t) => [t.shortLabel, t.label, ...(t.searchAliases || [])]).join(" "));
+  const extraSearchParts = [
+    classify.ipTier?.label,
+    classify.routeProfile?.headline,
+    ...planTagInfo.tags.flatMap((t) => [t.shortLabel, t.label, ...(t.searchAliases || [])])
+  ].filter(Boolean);
+  if (extraSearchParts.length > 0) {
+    const tagBlob = normalizeSearch(extraSearchParts.join(" "));
     if (tagBlob) normalized._search = `${normalized._search} ${tagBlob}`;
   }
 

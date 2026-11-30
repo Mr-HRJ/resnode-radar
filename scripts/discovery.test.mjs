@@ -853,17 +853,48 @@ test("evaluatePlanTags marks genuine blockbusters, generous plans, value lines, 
 
   // 7. New dimensions: 家宽直连 (home-opt), 性能高配 (perf), 紧俏余量 (scarce), 年付特惠 (annual) + strict bw/quota checks on perf
   const homeDirect = mk({
+    providerId: "lisahost",
+    category: "home",
+    name: "美国9929精品网络双ISP住宅IP VPS - 基础版",
+    route: "9929 双 ISP 家宽住宅",
+    bandwidth: "100 Mbps / 3 TB",
+    price: "CNY 88/月",
+    priceValue: 88,
+    currency: "CNY"
+  }, 10);
+  assert.equal(homeDirect._classify.ipTier.label, "家宽·双ISP");
+  assert.equal(homeDirect._primaryPlanTag?.key, "home-opt");
+  assert.deepEqual(homeDirect._planTags.map((t) => t.key), ["home-opt"]);
+
+  // Pseudo-home Cogent AS174 backbone & pure 原生·双ISP (without 家宽/住宅 claim) MUST NOT claim 真家宽·ISP or 家宽直连
+  const cogentPseudoHome = mk({
     providerId: "wepc",
     category: "home",
     name: "美国洛杉矶Cogent_9929_家宽直播",
-    route: "联通 9929 双ISP住宅",
-    bandwidth: "200 Mbps / 1 TB",
+    route: "9929",
+    bandwidth: "200 Mbps / 1.5 TB",
     price: "USD 15.9/month",
     priceValue: 15.9,
     currency: "USD"
-  }, 10);
-  assert.equal(homeDirect._primaryPlanTag?.key, "home-opt");
-  assert.deepEqual(homeDirect._planTags.map((t) => t.key), ["home-opt"]);
+  }, 101);
+  assert.equal(cogentPseudoHome._classify.isResidential, false);
+  assert.equal(cogentPseudoHome._classify.ipTier.label, "回国优化");
+  assert.equal(cogentPseudoHome._planTags.some((t) => t.key === "home-opt"), false);
+
+  const nativeDualIspOnly = mk({
+    providerId: "666clouds",
+    category: "home",
+    name: "美西原生IP双ISP - 9929优化线路 · 2核2G",
+    route: "9929",
+    bandwidth: "1000 Mbps / 2 TB",
+    price: "CNY 110/月",
+    priceValue: 110,
+    currency: "CNY"
+  }, 102);
+  assert.equal(nativeDualIspOnly._classify.isResidential, true);
+  assert.equal(nativeDualIspOnly._classify.isDualIsp, true);
+  assert.equal(nativeDualIspOnly._classify.ipTier.label, "原生·双ISP");
+  assert.equal(nativeDualIspOnly._planTags.some((t) => t.key === "home-opt"), false);
 
   const perfEpyc = mk({
     providerId: "hostdzire",
@@ -977,4 +1008,131 @@ test("evaluatePlanTags marks genuine blockbusters, generous plans, value lines, 
     assert.match(url, new RegExp(`deal=${dealKey}`));
     assert.equal(parseUrlState(url).filters.deal, dealKey);
   }
+});
+
+test("tag rigor audit: optional add-ons, baremetal, negated home, Semi-Residential, NAT badges, shared port speed, Taiwan HiNet, 3-carrier feature keys, and domestic China IDC", () => {
+  // 1. Baremetal Dual Xeon with optional "(可更换双ISP)" add-on is NEVER residential or dual-ISP
+  const baremetalAddon = normalizeProduct({
+    id: "yunyoo-bm",
+    providerId: "yunyoo",
+    category: "home",
+    name: "洛杉矶C.Std-E5-2680v4",
+    region: "美国",
+    route: "9929 / AS4837",
+    hardware: "CPU : Dual Xeon E5-2680v4 / 内存 : 64GB DDR4",
+    bandwidth: "带宽 : 100M (200M Burst) / 至少 1个 IPv4 (可更换双ISP)",
+    status: "available"
+  }, 0);
+  assert.equal(baremetalAddon._classify.isResidential, false);
+  assert.equal(baremetalAddon._classify.isDualIsp, false);
+  assert.equal(baremetalAddon._classify.ipTier.label, "回国优化");
+
+  // 2. Negated "非家宽" NAT container is NEVER residential and explicitly carries "·NAT" in ipTier
+  const negatedHomeNat = normalizeProduct({
+    id: "lazy-uk-lite",
+    providerId: "lazycat",
+    category: "home",
+    name: "UK-Lite · UK Mini",
+    region: "英国",
+    route: "NAT / container / 原生IP / ISP / 非家宽",
+    bandwidth: "300Mbps / 500 GB/月 / 4 端口",
+    status: "available"
+  }, 1);
+  assert.equal(negatedHomeNat._classify.isResidential, false);
+  assert.equal(negatedHomeNat._classify.isNat, true);
+  assert.equal(negatedHomeNat._classify.ipTier.label, "原生·NAT");
+
+  // 3. Semi-Residential (COGENT) & DDos原生防护 never misclassify as 真家宽·ISP or 原生IP
+  const semiRes = classifyProduct({
+    category: "home",
+    name: "美国原生IP系列 - Semi-Residential ( COGENT )",
+    region: "美国"
+  });
+  assert.equal(semiRes.isResidential, false);
+  assert.equal(semiRes.ipTier.label, "机房原生IP");
+
+  const ddosNativeGuard = classifyProduct({
+    category: "vps",
+    name: "德国9929 A型",
+    region: "德国",
+    route: "9929",
+    note: "DDos原生防护：100G"
+  });
+  assert.equal(ddosNativeGuard.isNativeIp, false);
+  assert.equal(ddosNativeGuard.ipTier.label, "回国优化");
+
+  // 4. Shared port bandwidth "200Mbps （共享端口） / 1 x IPv4" is NOT NAT, whereas "住宅共享 / 包含 10 个端口" IS NAT
+  const sharedPortSpeed = normalizeProduct({
+    id: "nosla-1",
+    providerId: "nosla",
+    category: "vps",
+    name: "洛杉矶-特惠-S",
+    region: "美国",
+    route: "9929",
+    bandwidth: "200Mbps （共享端口） / 1000GB / 1 x IPv4（美国原生IP）",
+    riskTags: [{ value: "nat-shared", label: "NAT/共享", severity: "medium" }],
+    status: "available"
+  }, 2);
+  assert.equal(sharedPortSpeed._classify.isNat, false);
+  assert.equal(sharedPortSpeed._classify.isNativeIp, true);
+  assert.equal(sharedPortSpeed._classify.ipTier.label, "优化·原生IP");
+  assert.equal(sharedPortSpeed.riskTags.some((t) => t.value === "nat-shared"), false);
+
+  const sharedResPorts = normalizeProduct({
+    id: "mirai-nat",
+    providerId: "miraigrid",
+    category: "home",
+    name: "日本 软银 住宅共享 VPS 2T",
+    region: "日本",
+    route: "SoftBank 住宅网络",
+    bandwidth: "网络：1Gbps 住宅共享 / 流量：2TB / 端口：包含 10 个端口",
+    status: "available"
+  }, 3);
+  assert.equal(sharedResPorts._classify.isResidential, true);
+  assert.equal(sharedResPorts._classify.isNat, true);
+  assert.equal(sharedResPorts._classify.ipTier.label, "家宽·NAT");
+
+  // 5. Taiwan HiNet local broadband is NOT Mainland CN return-optimized unless CN optimization is declared
+  const twHinet = classifyProduct({
+    category: "home",
+    name: "台湾彰化 HiNet 动态家宽 VDS",
+    region: "台湾",
+    route: "HiNet 动态 IP"
+  });
+  assert.equal(twHinet.isResidential, true);
+  assert.equal(twHinet.hasCnOpt, false);
+  assert.equal(twHinet.routeProfile.headline, "HiNet 住宅宽带");
+
+  // 6. Per-carrier 电信/联通/移动 9929 feature entries resolve to 3-net 三网精品优化
+  const zoroUk9929 = classifyProduct({
+    category: "vps",
+    name: "UK-9929-Mini",
+    region: "英国",
+    route: "三网回程 9929 · 原生 IP",
+    raw: {
+      features: {
+        电信: "回程 9929｜英国",
+        联通: "双程 9929｜英国",
+        移动: "回程 9929｜英国"
+      }
+    }
+  });
+  assert.equal(zoroUk9929.routeProfile.netCount, 3);
+  assert.equal(zoroUk9929.routeProfile.headline, "三网精品优化");
+  assert.equal(zoroUk9929.ipTier.label, "优化·原生IP");
+
+  // 7. Mainland China domestic IDC gets 国内机房 / 国内·NAT and is excluded from 国际纯落地 (landing)
+  const domesticIdc = normalizeProduct({
+    id: "jd-jinan",
+    providerId: "jdidc",
+    category: "vps",
+    name: "济南移动-Xeon Gold",
+    region: "中国内地",
+    bandwidth: "100Mbps / 1000GB",
+    status: "available"
+  }, 4);
+  assert.equal(domesticIdc._classify.isMainlandDomestic, true);
+  assert.equal(domesticIdc._classify.isLanding, false);
+  assert.equal(domesticIdc._classify.ipTier.label, "国内机房");
+  assert.equal(matchesFilters(domesticIdc, { ...DEFAULT_FILTERS, track: "landing" }), false);
 });

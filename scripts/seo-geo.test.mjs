@@ -4771,7 +4771,9 @@ test("Domain 2 v17 & Domain 4 v14 re-audit: read-only dist refreshes data/seo & 
       inventory: inv1,
       affiliateOverrides: {
         bwh: { promoCode: "", promoLabel: "" },
-        lisahost: { promoCode: "", promoLabel: "" }
+        lisahost: { promoCode: "", promoLabel: "" },
+        usvps24: { promoCode: "", promoLabel: "" },
+        miraigrid: { promoCode: "", promoLabel: "" }
       }
     });
     const monthlyCleared = readFileSync(join(seoClearedOut, "topic/cheap-monthly-vps/index.html"), "utf8");

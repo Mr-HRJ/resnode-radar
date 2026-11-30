@@ -379,7 +379,7 @@ export function featureEntries(product) {
 }
 
 const routePatterns = {
-  cn2: /\b(?:cn\s*2(?=$|[^a-z0-9]|gia|gt)|ctggia|as\s*4809\b)/i,
+  cn2: /(?:\b(?:cn\s*2(?=$|[^a-z0-9]|gia|gt)|ctggia|as\s*4809\b)|(?:洛杉矶|洛杉磯|美西|圣何塞|聖荷西|香港|日本|东京|東京|\blax|\bsjc|\bhkg?)[-_ ·]*gia\b)/i,
   "9929": /(?:\b(?:as\s*)?9929\b|\bcuii\b|\bcu2\b)/i,
   cmin2: /(?:\bcmi\s*n\s*2\b|\bcmi\s*2\b|\bas\s*58807\b)/i,
   "4837": /\b(?:as\s*)?4837\b/i,
@@ -390,6 +390,7 @@ const routePatterns = {
 
 const coreRouteKeys = ["cn2", "9929", "cmin2", "4837", "iij_sb", "hinet", "bgp"];
 const carrierKey = /^(?:route|routing|carrier|network|线路|線路|网络|網絡|运营商|運營商|电信|電信|联通|聯通|移动|移動)$/i;
+const namedCnCarrierKey = /^(?:电信|電信|联通|聯通|移动|移動)$/i;
 
 export function declaredRouteText(product) {
   return [
@@ -398,7 +399,7 @@ export function declaredRouteText(product) {
     product?.carrier,
     ...featureEntries(product)
       .filter(([key]) => !key || carrierKey.test(key))
-      .map(([, content]) => content)
+      .map(([key, content]) => (key && namedCnCarrierKey.test(key) ? `${key}: ${content}` : content))
   ]
     .map(plain)
     .filter(Boolean)
@@ -429,27 +430,50 @@ const residentialIspPatterns = [
   ["AT&T", /\bat\s*&\s*t\b|\batt\b/i],
   ["Verizon", /\bverizon\b/i],
   ["Frontier", /\bfrontier\b/i],
+  ["Spectrum", /\bspectrum\b|\bcharter\b/i],
   ["Comcast", /\bcomcast\b|\bxfinity\b/i],
-  ["RCN", /\brcn\b/i],
+  ["Cox", /\bcox\b/i],
+  ["RCN", /\brcn\b|\bastound\b/i],
+  ["HKT", /\bpccw[-\s]*hkt\b|\bhkt\b|网上行|網上行/i],
+  ["HKBN", /\bhkbn\b/i],
+  ["HGC", /\bhgc\b/i],
+  ["i-Cable", /\bi-?cable\b|有线宽频|有線寬頻/i],
   ["SoftBank", /softbank|软银|軟銀/i],
+  ["KDDI", /\bkddi\b|\bau\s*hikari\b/i],
   ["HiNet", /\bhinet\b/i],
   ["NTT", /\bntt\b/i],
   ["Sky", /\bsky\s*(?:uk|broadband)?\b/i],
   ["Virgin", /\bvirgin\b/i],
+  ["BT", /\bbt\b/i],
+  ["Vodafone", /\bvodafone\b/i],
+  ["Bell", /\bbell\b/i],
+  ["Telus", /\btelus\b/i],
+  ["VNPT", /\bvnpt\b/i],
+  ["Viettel", /\bviettel\b/i],
   ["KT", /\bkt\b/i]
 ];
 
 export function describeRouteProfile(product, { isResidential = false, isDualIsp = false, isNativeIp = false, isNat = false } = {}) {
   const declared = declaredRouteText(product);
+  const cnOptClean = declared.replace(
+    /(?:非|无|無|不含|没有|不提供)\s*(?:大陆|大陸|回国|回國|中国|中國)?\s*(?:优化|優化|直连|直連)(?:线|線)?(?:路)?|\bglobal\s*國際優化線路\b|国际优化线路|國際優化線路|運算優化|计算优化|wan\s*latency\s*optimized|gtt\s*直连(?:优化)?/gi,
+    " "
+  );
 
   let ct = null;
-  if (/cn\s*2\s*gia|ctggia/i.test(declared)) {
+  if (/cn\s*2\s*gia|ctggia|(?:洛杉矶|洛杉磯|美西|圣何塞|聖荷西|香港|日本|东京|東京|\blax|\bsjc|\bhkg?)[-_ ·]*gia\b/i.test(declared)) {
     ct = { carrier: "电信", short: "电·CN2 GIA", full: "电信 CN2 GIA", premium: true, tone: "cn2" };
   } else if (/cn\s*2\s*gt/i.test(declared)) {
     ct = { carrier: "电信", short: "电·CN2 GT", full: "电信 CN2 GT", premium: false, tone: "cn2" };
   } else if (routePatterns.cn2.test(declared)) {
     ct = { carrier: "电信", short: "电·CN2", full: "电信 CN2", premium: false, tone: "cn2" };
-  } else if (/电信(?:直连|优化|精品|回程)|\bchina\s*telecom\s*(?:direct|optimized)/i.test(declared)) {
+  } else if (/(?:电信|電信)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*(?:as\s*)?(?:9929|cuii)/i.test(declared)) {
+    ct = { carrier: "电信", short: "电·9929", full: "电信回程 9929", premium: true, tone: "9929" };
+  } else if (/(?:电信|電信)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*(?:cmi\s*n\s*2|cmi\s*2|as\s*58807)/i.test(declared)) {
+    ct = { carrier: "电信", short: "电·CMIN2", full: "电信回程 CMIN2", premium: true, tone: "cmin2" };
+  } else if (/(?:电信|電信)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*(?:as\s*)?4837/i.test(declared)) {
+    ct = { carrier: "电信", short: "电·4837", full: "电信回程 4837", premium: false, tone: "4837" };
+  } else if (/(?:电信|電信)(?:直连|直連|优化|優化|精品|回程|双程|雙程)|\bchina\s*telecom\s*(?:direct|optimized)/i.test(cnOptClean)) {
     ct = { carrier: "电信", short: "电·直连", full: "电信直连优化", premium: false, tone: "cn2" };
   }
 
@@ -460,27 +484,36 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
     cu = { carrier: "联通", short: "联·4837", full: "联通 4837", premium: false, tone: "4837" };
   } else if (/\b(?:as\s*)?10099\b|\bcug\b/i.test(declared)) {
     cu = { carrier: "联通", short: "联·10099", full: "联通 10099", premium: false, tone: "9929" };
-  } else if (/联通(?:直连|优化|精品|回程)|\bchina\s*unicom\s*(?:direct|optimized)/i.test(declared)) {
+  } else if (/(?:联通|聯通)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*(?:cn\s*2\s*gia|cmi\s*n\s*2)/i.test(declared)) {
+    cu = { carrier: "联通", short: "联·精品", full: "联通精品回程", premium: true, tone: "9929" };
+  } else if (/(?:联通|聯通)(?:直连|直連|优化|優化|精品|回程|双程|雙程)|\bchina\s*unicom\s*(?:direct|optimized)/i.test(cnOptClean)) {
     cu = { carrier: "联通", short: "联·直连", full: "联通直连优化", premium: false, tone: "4837" };
   }
 
   let cm = null;
   if (routePatterns.cmin2.test(declared)) {
     cm = { carrier: "移动", short: "移·CMIN2", full: "移动 CMIN2", premium: true, tone: "cmin2" };
-  } else if (/(?:\bcmi\b|\bas\s*58453\b|china\s*mobile\s*(?:direct|optimized)|移动(?:直连|优化|精品|回程))/i.test(declared)) {
+  } else if (/(?:移动|移動)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*(?:as\s*)?(?:9929|cuii)/i.test(declared)) {
+    cm = { carrier: "移动", short: "移·9929", full: "移动回程 9929", premium: true, tone: "9929" };
+  } else if (/(?:移动|移動)\s*[:：]?\s*(?:双程|雙程|回程|去程)?\s*cn\s*2\s*gia/i.test(declared)) {
+    cm = { carrier: "移动", short: "移·CN2 GIA", full: "移动回程 CN2 GIA", premium: true, tone: "cn2" };
+  } else if (/(?:\bcmi\b|\bas\s*58453\b|china\s*mobile\s*(?:direct|optimized)|(?:移动|移動)(?:直连|直連|优化|優化|精品|回程|双程|雙程|4837))/i.test(cnOptClean)) {
     cm = { carrier: "移动", short: "移·CMI", full: "移动 CMI 直连", premium: false, tone: "cmin2" };
   }
 
   const cnCarriers = [ct, cu, cm].filter(Boolean);
-  const explicitThreeNet = /三网(?:直连|优化|回程|精品|cmi|gia|4837|9929)|三網(?:直連|優化|回程|精品)|three[- ]?net\s*optimized/i.test(declared);
-  const explicitTwoNet = /双网(?:直连|优化|回程)|雙網/i.test(declared);
+  const explicitThreeNet = /三网(?:双向|双程|回程|去程)*(?:直连|优化|回程|精品|cmi|gia|4837|9929)|三網(?:雙向|雙程|回程|去程)*(?:直連|優化|回程|精品)|three[- ]?net\s*optimized/i.test(cnOptClean);
+  const explicitTwoNet = /双网(?:直连|优化|回程)|雙網/i.test(cnOptClean);
   const netCount = explicitThreeNet || cnCarriers.length === 3 ? 3 : explicitTwoNet || cnCarriers.length === 2 ? 2 : cnCarriers.length === 1 ? 1 : 0;
 
   const hasSoftbank = /softbank|软银|軟銀/i.test(declared);
   const hasIij = /\biij\b/i.test(declared);
   const hasHinet = /\bhinet\b/i.test(declared);
   const hasCnix = /\bcnix\b/i.test(declared);
-  const hasGenericCnOpt = /回国优化|回國優化|大陆优化|大陸優化|cn\s*优化|cn\s*優化|精品网|精品網/i.test(declared);
+  const hasGenericCnOpt =
+    /回国优化|回國優化|大陆优化|大陸優化|大陆直连|大陸直連|回国直连|回國直連|cn\s*优化|cn\s*優化|精品网|精品網|\bchina\s*(?:standard\s*|premium\s*|direct\s*)?(?:route|optimized)\b|\bstandard\s+china\s+route\b|(?:香港|日本|东京|大阪|韩国|首尔|新加坡|美国|美西|洛杉矶|圣何塞|德国|法兰克福|英国|伦敦|台湾|欧洲|亚太|\bbgp)[-_ ·/]*(?:优化线路|優化線路)|(?:^|[\s·\-/|])(?:优化线路|優化線路)(?:$|[\s·\-/|\d])/i.test(
+      cnOptClean
+    );
   // Generic latency or transit claims do not identify an optimized destination.
   const genericOptLabel = /wan\s*latency\s*optimized/i.test(declared)
     ? "WAN 延迟优化（范围未注明）"
@@ -517,16 +550,19 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
     headline = cnCarriers[0].full;
     headlineTone = "opt-1";
     scopeBadge = "单网";
-  } else if (hasSoftbank || hasIij || hasHinet) {
-    headline = hasSoftbank && hasIij ? "日本 软银/IIJ" : hasSoftbank ? "日本软银直连" : hasIij ? "日本 IIJ 直连" : "台湾 HiNet 宽带";
+  } else if (hasSoftbank || hasIij) {
+    headline = hasSoftbank && hasIij ? "日本 软银/IIJ" : hasSoftbank ? "日本软银直连" : "日本 IIJ 直连";
     headlineTone = isResidential ? "home" : "opt-1";
   } else if (hasGenericCnOpt) {
     headline = "大陆直连优化";
     headlineTone = "opt-1";
     if (chips.length === 0) chips.push({ label: "回国优化", tone: "cn2" });
+  } else if (hasHinet) {
+    headline = isResidential ? "HiNet 住宅宽带" : "台湾 HiNet 宽带";
+    headlineTone = isResidential ? "home" : "intl";
   } else if (isResidential) {
     const isp = residentialIspPatterns.find(([, re]) => re.test(declared))?.[0] || "";
-    headline = isp ? `${isp} 住宅宽带` : isDualIsp ? "双ISP 原生住宅" : "海外本土家宽";
+    headline = isp ? `${isp} 住宅宽带` : isDualIsp ? "双ISP 原生网络" : "海外本土家宽";
     headlineTone = "home";
     if (isp && !chips.some((c) => c.label.toLowerCase() === isp.toLowerCase())) {
       chips.push({ label: `${isp} 宿主`, tone: "home" });
@@ -552,7 +588,7 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
 
   return {
     netCount,
-    hasCnOpt: netCount > 0 || hasSoftbank || hasIij || hasHinet || hasGenericCnOpt,
+    hasCnOpt: netCount > 0 || hasSoftbank || hasIij || hasGenericCnOpt,
     headline,
     headlineTone,
     scopeBadge,
@@ -756,33 +792,33 @@ export function parseNumericSpecs(product, specs = productSpecs(product)) {
 }
 
 const countryPatterns = [
-  ["US", /美国|美國|洛杉矶|洛杉磯|纽约|紐約|芝加哥|西雅图|达拉斯|圣何塞|硅谷|夏威夷|\b(?:us|usa|united states|los angeles|new york|seattle|chicago|dallas|san jose|hawaii)\b/i],
-  ["GB", /英国|英國|伦敦|倫敦|\b(?:uk|gb|united kingdom|britain|london)\b/i],
-  ["HK", /香港|\b(?:hk|cnhk|hong kong)\b/i],
-  ["TW", /台湾|台灣|臺灣|台北|臺北|彰化|\b(?:tw|cntw|taiwan|taipei)\b/i],
+  ["US", /美国|美國|洛杉矶|洛杉磯|纽约|紐約|芝加哥|西雅图|达拉斯|圣何塞|硅谷|夏威夷|阿什本|迈阿密|凤凰城|盐湖城|堪萨斯|加州|美西|美东|俄勒冈|弗吉尼亚|\b(?:us|usa|united states|los angeles|new york|seattle|chicago|dallas|san jose|hawaii|ashburn|miami|phoenix|oregon|virginia|irvine|odessa|sjc|lax)\b/i],
+  ["GB", /英国|英國|伦敦|倫敦|考文垂|\b(?:uk|gb|united kingdom|britain|london|coventry)\b/i],
+  ["HK", /香港|\b(?:hk|cnhk|hong kong|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable)\b/i],
+  ["TW", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|\b(?:tw|cntw|taiwan|taipei|hinet|miaoli|taichung|kaohsiung)\b/i],
   ["MO", /澳门|澳門|\b(?:mo|macau|macao)\b/i],
   ["CN", /中国|中國|大陆|大陸|内地|內地|\b(?:cn|china)\b/i],
   ["JP", /日本|东京|東京|大阪|\b(?:jp|japan|tokyo|osaka)\b/i],
   ["SG", /新加坡|\b(?:sg|sgp|singapore)\b/i],
   ["KR", /韩国|韓國|首尔|首爾|\b(?:kr|icn|south korea|korea|seoul)\b/i],
-  ["DE", /德国|德國|法兰克福|法蘭克福|\b(?:de|germany|frankfurt)\b/i],
-  ["CA", /加拿大|\b(?:ca|canada|toronto)\b/i],
-  ["NL", /荷兰|荷蘭|\b(?:nl|netherlands|amsterdam)\b/i],
-  ["FR", /法国|法國|\b(?:fr|france|paris)\b/i],
-  ["AU", /澳大利亚|澳大利亞|澳洲|\b(?:au|australia|sydney)\b/i],
-  ["MY", /马来西亚|馬來西亞|\b(?:my|malaysia)\b/i],
-  ["VN", /越南|\b(?:vn|vietnam)\b/i],
+  ["DE", /德国|德國|法兰克福|法蘭克福|柏林|纽伦堡|\b(?:de|germany|frankfurt|berlin|nuremberg)\b/i],
+  ["CA", /加拿大|多伦多|温哥华|蒙特利尔|\b(?:ca|canada|toronto|vancouver|montreal|beanfield)\b/i],
+  ["NL", /荷兰|荷蘭|阿姆斯特丹|\b(?:nl|netherlands|amsterdam)\b/i],
+  ["FR", /法国|法國|巴黎|\b(?:fr|france|paris)\b/i],
+  ["AU", /澳大利亚|澳大利亞|澳洲|悉尼|墨尔本|\b(?:au|australia|sydney|melbourne)\b/i],
+  ["MY", /马来西亚|馬來西亞|吉隆坡|\b(?:my|malaysia|kuala lumpur)\b/i],
+  ["VN", /越南|河内|胡志明|\b(?:vn|vietnam|hanoi|ho chi minh)\b/i],
   ["RO", /罗马尼亚|羅馬尼亞|\b(?:ro|romania)\b/i],
   ["EE", /爱沙尼亚|\b(?:ee|estonia)\b/i],
   ["IN", /印度|\b(?:india)\b|^in$/i],
-  ["TH", /泰国|泰國|\b(?:th|thailand)\b/i]
+  ["TH", /泰国|泰國|曼谷|\b(?:th|thailand|bangkok)\b/i]
 ];
 
 const euCodes = new Set([
   "NL", "FR", "RO", "EE", "CH", "SE", "IT", "ES", "PL", "FI", "AT", "IS", "BG",
   "IE", "CZ", "BE", "PT", "NO", "DK", "LU", "GR", "HU", "SK", "LT", "LV", "UA", "MD"
 ]);
-const apacCodes = new Set(["AU", "MY", "VN", "IN", "TH", "MO", "CN", "NZ", "ID", "PH"]);
+const apacCodes = new Set(["AU", "MY", "VN", "IN", "TH", "MO", "CN", "NZ", "ID", "PH", "ZA"]);
 
 function cleanRegionInput(region) {
   return plain(region)
@@ -823,6 +859,8 @@ const cityHintsByCountry = [
   ["US", "华盛顿", /华盛顿|華盛頓|\bwashington\s*,?\s*dc\b|\biad\d*\b/i],
   ["US", "堪萨斯", /堪萨斯|\bkansas\s*city\b|\bmci\d*\b/i],
   ["US", "凤凰城", /凤凰城|鳳凰城|\bphoenix\b|\bphx\d*\b/i],
+  ["US", "阿什本", /阿什本|\bashburn\b/i],
+  ["US", "尔湾", /尔湾|\birvine\b/i],
   ["US", "加州", /加州|加利福尼亚|\bcalifornia\b/i],
   ["JP", "东京", /东京|東京|\btokyo\b|\btyo\d*\b|\bnrt\d*\b/i],
   ["JP", "大阪", /大阪|\bosaka\b|\bosa\d*\b|\bkix\d*\b/i],
@@ -830,13 +868,16 @@ const cityHintsByCountry = [
   ["HK", "新界", /新界|\bnew\s*territories\b/i],
   ["TW", "台北", /台北|臺北|\btaipei\b|\btpe\d*\b/i],
   ["TW", "彰化", /彰化|\bchanghua\b/i],
+  ["TW", "苗栗", /苗栗|\bmiaoli\b/i],
+  ["TW", "台中", /台中|臺中|\btaichung\b/i],
   ["KR", "首尔", /首尔|首爾|\bseoul\b|\bicn\d*\b/i],
   ["DE", "法兰克福", /法兰克福|法蘭克福|\bfrankfurt\b|\bfra[-_0-9]|\bfra\b/i],
   ["NL", "阿姆斯特丹", /阿姆斯特丹|\bamsterdam\b|\bams[-_.0-9]|\bams\b/i],
   ["GB", "伦敦", /伦敦|倫敦|\blondon\b|\blon\d*\b|\blhr\d*\b/i],
   ["GB", "考文垂", /考文垂|\bcoventry\b/i],
   ["FR", "巴黎", /巴黎|\bparis\b|\bcdg\d*\b/i],
-  ["CA", "多伦多", /多伦多|多倫多|\btoronto\b|\byyz\d*\b/i],
+  ["CA", "多伦多", /多伦多|多倫多|\btoronto\b|\byyz\d*\b|\bbeanfield\b/i],
+  ["CA", "温哥华", /温哥华|溫哥華|\bvancouver\b|\byvr\d*\b/i],
   ["AU", "悉尼", /悉尼|雪梨|\bsydney\b|\bsyd\d*\b/i],
   ["IS", "雷克雅未克", /雷克雅未克|\breykjavik\b/i],
   ["AE", "迪拜", /迪拜|杜拜|\bdubai\b|\bdxb\d*\b/i]
@@ -857,7 +898,8 @@ const extraIsoPatterns = [
   ["NZ", /新西兰|奥克兰|\b(?:new zealand|auckland)\b/i],
   ["BG", /保加利亚|索非亚|\b(?:bulgaria|sofia)\b/i],
   ["ID", /印尼|印度尼西亚|雅加达|\b(?:indonesia|jakarta)\b/i],
-  ["PH", /菲律宾|马尼拉|\b(?:philippines|manila)\b/i]
+  ["PH", /菲律宾|马尼拉|\b(?:philippines|manila)\b/i],
+  ["ZA", /南非|约翰内斯堡|\b(?:za|south\s*africa|johannesburg)\b/i]
 ];
 
 const allCountryPatterns = [...countryPatterns, ...extraIsoPatterns];

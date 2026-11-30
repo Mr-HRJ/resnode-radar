@@ -17,7 +17,12 @@ const text = (value) => (typeof value === "string" || typeof value === "number" 
 const strictText = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
 const money = (value) => Number(Number(value).toFixed(2));
 const join = (parts) => parts.filter(Boolean).join(" / ") || null;
-const homePattern = /家宽|家寬|住宅|residential|真家宽|动态IP家宽/i;
+const homePattern = /家宽|家寬|住宅|商宽|商寬|商业宽带|residential|真家宽|动态IP家宽|双\s*ISP|雙\s*ISP|dual[-\s]*isp/i;
+function isHomeSpaText(value) {
+  const cleaned = text(value)
+    .replace(/(?:非|不是|无|無|不含)\s*(?:真\s*)?(?:家宽|家寬|住宅|民宅)|\bnon[-\s]*residential\b|\bsemi[-\s]*residential\b/gi, " ");
+  return homePattern.test(cleaned);
+}
 
 function parseStrictFiniteNumber(value) {
   if (typeof value === "number") {
@@ -175,7 +180,7 @@ export function parseLazyCat(source, result, { baseRecord, lazyCatRegions, now =
         id: `${source.id}:plan:${pkg.id}-${plan.id}`,
         sourceUrl: `${origin}/market`,
         name: `${text(pkg.name)} · ${text(plan.name)}`,
-        category: homePattern.test(`${pkg.name} ${pkg.description} ${tags.join(" ")}`) ? "home" : "vps",
+        category: isHomeSpaText(`${pkg.name} ${pkg.description} ${tags.join(" ")}`) ? "home" : "vps",
         region: region ? countryName(region.code, region.name) : null,
         route: join([pkg.network_mode === "nat" ? "NAT" : text(pkg.network_mode).toUpperCase(), text(pkg.instance_type), ...tags]),
         hardware: join([
@@ -243,7 +248,7 @@ export function parseNmCloud(source, result, { baseRecord }) {
       id: `${source.id}:plan:${product.code}`,
       sourceUrl: `${origin}/pricing`,
       name: group ? `${group} · ${text(product.name)}` : text(product.name),
-      category: homePattern.test(`${group} ${product.name}`) ? "home" : "vps",
+      category: isHomeSpaText(`${group} ${product.name}`) ? "home" : "vps",
       region: regionFromText(`${group} ${product.name}`),
       route: join([text(product.networkProfile).replace(/_/g, " ") || null, text(product.kind).toUpperCase() || null]),
       hardware: join([spec.cpuCores && `${spec.cpuCores} vCPU`, sizeFromMb(spec.memoryMib) && `${sizeFromMb(spec.memoryMib)} RAM`, spec.diskGib && `${spec.diskGib} GB ${text(spec.diskType).toUpperCase() || "disk"}`]),
@@ -327,7 +332,7 @@ export function parseBreaCloud(source, result, { baseRecord }) {
         id: `${source.id}:plan:${product.id}-${pool?.pool_id ?? "nopool"}`,
         sourceUrl: `${origin}/products${usage ? "" : "?mode=periodic"}`,
         name: `${strictText(product.name)} · ${text(pool?.name) || text(product.group_name)}`,
-        category: homePattern.test(`${product.name} ${product.description} ${pool?.name}`) ? "home" : "vps",
+        category: isHomeSpaText(`${product.name} ${product.description} ${pool?.name}`) ? "home" : "vps",
         region: text(pool?.location) || null,
         route: text(pool?.description) || null,
         hardware: join([product.cpu_cores && `${product.cpu_cores} vCPU`, sizeFromMb(product.memory_mb) && `${sizeFromMb(product.memory_mb)} RAM`, product.disk_gb && `${product.disk_gb} GB disk`]),
@@ -417,7 +422,7 @@ export function parseKfcHost(source, result, { baseRecord }) {
       id: `${source.id}:plan:${product.id}`,
       sourceUrl: `${origin}/center/pricing`,
       name: text(product.name_en) && text(product.name_en) !== strictText(product.name) ? `${strictText(product.name)} ${text(product.name_en)}` : strictText(product.name),
-      category: homePattern.test(`${product.name} ${product.desc}`) ? "home" : "vps",
+      category: isHomeSpaText(`${product.name} ${product.desc}`) ? "home" : "vps",
       region: countryName(option.region || option.ecs_region || regionCode),
       route: null,
       hardware: join([option.cpu && `${option.cpu} vCPU`, sizeFromMb(option.memory) && `${sizeFromMb(option.memory)} RAM`, option.system_disk && `${option.system_disk} GB disk`]),

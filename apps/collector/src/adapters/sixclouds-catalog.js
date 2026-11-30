@@ -73,7 +73,7 @@ export function parseSixCloudsCatalog(source, result, { baseRecord }) {
           id, name: `${clean(product.name)} · ${clean(plan.name)}`,
           category: /家宽|家寬|住宅|双\s*ISP/i.test(product.name) ? "home" : "vps",
           region: publishedRegion(group.name, product.name),
-          route: [...new Set(product.name.match(/CN2\s*GIA|CMIN2|9929|4837|NTT|GTT|AT&T|软银/gi) || [])].join(" / ") || null,
+          route: [...new Set(`${group.name} ${product.name}`.match(/CN2\s*GIA|CMIN2|9929|4837|三网双向优化|三网优化|三网直连|优化线路|双\s*ISP|原生\s*IP|NTT|GTT|AT&T|软银/gi) || [])].join(" / ") || null,
           hardware: `${plan.cpu} vCPU / ${plan.memMb} MB RAM / ${plan.sysDiskGb} GB Disk`,
           bandwidth: `${plan.bwMbps} Mbps / ${plan.flowGb} GB Traffic`,
           currency: "CNY", price: `CNY ${prices[cycle].toFixed(2)}/${cycles[cycle]}`, priceValue: prices[cycle],

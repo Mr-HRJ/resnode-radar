@@ -86,11 +86,18 @@ export function parseCatalogApi(source, result, { baseRecord }) {
       const configurable = specs.product_type === "diy";
       const base = source.website || source.url;
       const name = (typeof item.name_zh_cn === "string" && clean(item.name_zh_cn)) || clean(item.name);
+      const detailText = detail.join(" ");
+      const isPhysicalDedicated = /物理机|独立服务器|裸金属|\bMac\s*mini\b/i.test(`${name} ${detailText}`);
+      const miraiRoute = /softbank|软银|軟銀/i.test(`${name} ${detailText}`)
+        ? "SoftBank 住宅网络"
+        : /住宅|家宽/i.test(`${name} ${detailText}`)
+          ? "日本住宅网络"
+          : null;
       records.push(baseRecord(source, result, {
         id: `${source.id}:plan:${itemId}:${planId}`, name,
-        category: /住宅|家宽|residential/i.test(`${name} ${item.category?.name}`) ? "home" : "vps",
+        category: !isPhysicalDedicated && /住宅|家宽|residential/i.test(`${name} ${item.category?.name}`) ? "home" : "vps",
         region: source.catalogFormat === "miraigrid" ? "日本" : item.regions?.map((r) => regionNames[r] || r).join(" / ") || null,
-        route: source.catalogFormat === "miraigrid" ? "SoftBank 住宅网络" : null,
+        route: source.catalogFormat === "miraigrid" ? miraiRoute : null,
         hardware: hardware || null, bandwidth: bandwidth || null,
         price: `${currency} ${amount}/${plan.name}${configurable ? "起（基础价）" : ""}`, priceValue: amount, currency,
         status, statusLabel: status === "available" ? (count === null ? "官方标注可用" : `库存 ${count}`) : status === "unavailable" ? "不可订购" : "库存未公开",

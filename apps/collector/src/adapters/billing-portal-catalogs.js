@@ -280,7 +280,7 @@ export function parseShandunCatalog(source, result, { baseRecord }) {
       id: `${source.id}:plan:${id}`,
       sourceUrl: page.href,
       name,
-      category: /雙\s*ISP|双\s*ISP|原生\s*IP|家寬|家宽|住宅/i.test(specs.join(" ")) && /ISP/i.test(name) ? "home" : "vps",
+      category: /雙\s*ISP|双\s*ISP|家寬|家宽|住宅|residential/i.test(`${name} ${specs.join(" ")}`) ? "home" : "vps",
       region: shandunRegions[regionName] ?? regionFrom(regionName) ?? null,
       route: routes || null,
       hardware: hardware || null,

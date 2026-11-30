@@ -114,9 +114,54 @@ function textLines(node) {
 }
 
 function regionFrom(value) {
-  const options = [["香港", /香港|Hong Kong|\bHKG\b/i], ["台湾", /台湾|台灣|Taipei|Taiwan|\bTPE\b/i], ["日本", /日本|Tokyo|Osaka|Japan|\bTYO\b/i], ["新加坡", /新加坡|Singapore|\bSIN\b/i], ["美国", /美国|美國|Los Angeles|San Jose|Seattle|Dallas|Phoenix|New York|United States|New Jersey|Manassas|Miami|Hawaii|Washington,?\s+D\.?C\.?|\bUS\b|\bLAX\b/i], ["英国", /英国|英國|London|United Kingdom|\bUK\b/i], ["德国", /德国|德國|Germany|Frankfurt|\bDE\b/i], ["荷兰", /荷兰|Netherlands|Amsterdam|\bAMS\b/i], ["韩国", /韩国|韓國|Korea|Seoul/i], ["加拿大", /加拿大|Canada|Toronto/i], ["澳大利亚", /Australia|Sydney|澳大利亚/i], ["土耳其", /Turkey|Türkiye|土耳其/i], ["法国", /France|Paris|法国|法國/i], ["保加利亚", /Bulgaria|Sofia|保加利亚/i], ["越南", /Vietnam|越南/i], ["意大利", /Italy|意大利/i], ["新西兰", /New Zealand|新西兰/i], ["菲律宾", /Philippines|菲律宾/i], ["西班牙", /Spain|西班牙/i], ["印度尼西亚", /Indonesia|印度尼西亚|印尼/i], ["南非", /South Africa|南非/i], ["阿联酋", /United Arab Emirates|Dubai|阿联酋/i], ["巴西", /Brazil|巴西/i], ["马来西亚", /Malaysia|马来西亚/i], ["泰国", /Thailand|泰国/i]];
+  const options = [
+    ["香港", /香港|Hong[- ]?Kong|\bHKG\d*\b|\b(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable)\b/i],
+    ["台湾", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|Taipei|Taiwan|Changhua|Miaoli|Taichung|\bTPE\d*\b|\bHiNet\b/i],
+    ["日本", /日本|东京|東京|大阪|Tokyo|Osaka|Japan|\bTYO\d*\b|\bNRT\d*\b/i],
+    ["新加坡", /新加坡|Singapore|\bSIN\b|\bSGP\b/i],
+    ["美国", /美国|美國|洛杉矶|洛杉磯|圣何塞|聖荷西|西雅图|西雅圖|达拉斯|達拉斯|凤凰城|鳳凰城|纽约|紐約|芝加哥|硅谷|迈阿密|阿什本|盐湖城|堪萨斯|夏威夷|加州|美西|美东|Los[- ]?Angeles|San[- ]?Jose|Seattle|Dallas|Phoenix|New[- ]?York|United[- ]?States|New[- ]?Jersey|Manassas|Miami|Ashburn|Irvine|Odessa|Hawaii|Washington,?\s+D\.?C\.?|\bUS\b|\bLAX\d*\b|\bSJC\d*\b/i],
+    ["英国", /英国|英國|伦敦|倫敦|考文垂|London|Coventry|United[- ]?Kingdom|\bUK\b|\bGB\b/i],
+    ["德国", /德国|德國|法兰克福|法蘭克福|柏林|纽伦堡|Germany|Frankfurt|Berlin|Nuremberg|\bDE\b|\bFRA\d*\b/i],
+    ["荷兰", /荷兰|荷蘭|阿姆斯特丹|Netherlands|Amsterdam|\bAMS\d*\b/i],
+    ["韩国", /韩国|韓國|首尔|首爾|Korea|Seoul|\bICN\d*\b/i],
+    ["加拿大", /加拿大|多伦多|温哥华|蒙特利尔|Canada|Toronto|Vancouver|Montreal|\bYYZ\d*\b|\bBeanfield\b/i],
+    ["澳大利亚", /Australia|Sydney|Melbourne|澳大利亚|澳大利亞|澳洲|悉尼|墨尔本/i],
+    ["土耳其", /Turkey|Türkiye|Istanbul|土耳其|伊斯坦布尔/i],
+    ["法国", /France|Paris|法国|法國|巴黎/i],
+    ["保加利亚", /Bulgaria|Sofia|保加利亚|索非亚/i],
+    ["越南", /Vietnam|Hanoi|越南|河内|胡志明/i],
+    ["意大利", /Italy|Milan|Rome|意大利|米兰|罗马/i],
+    ["新西兰", /New[- ]?Zealand|Auckland|新西兰|奥克兰/i],
+    ["菲律宾", /Philippines|Manila|菲律宾|马尼拉/i],
+    ["西班牙", /Spain|Madrid|西班牙|马德里/i],
+    ["印度尼西亚", /Indonesia|Jakarta|印度尼西亚|印尼|雅加达/i],
+    ["南非", /South[- ]?Africa|Johannesburg|南非|约翰内斯堡/i],
+    ["阿联酋", /United[- ]?Arab[- ]?Emirates|Dubai|阿联酋|迪拜/i],
+    ["巴西", /Brazil|Sao[- ]?Paulo|巴西|圣保罗/i],
+    ["马来西亚", /Malaysia|Kuala[- ]?Lumpur|马来西亚|吉隆坡/i],
+    ["泰国", /Thailand|Bangkok|泰国|泰國|曼谷/i]
+  ];
   const matches = options.filter(([, pattern]) => pattern.test(value)).map(([name]) => name);
   return matches.length === 1 ? matches[0] : matches.length > 1 ? "多地区（下单选择）" : null;
+}
+
+function classifyCatalogCardCategory(name, cardSpecsText) {
+  const raw = `${name} ${cardSpecsText}`;
+  if (/\b(?:Dual\s+Xeon|E5-\d{4}\s*v?\d*|Mac\s*mini)\b|独立服务器|獨立伺服器|独服|獨服|物理机|裸金属|dedicated\s+server/i.test(raw)) {
+    return "vps";
+  }
+  const cleaned = raw
+    .replace(/[（(][^）)]*(?:可更换|可选|支持更换|付费更换|加购|升级)[^）)]*(?:双\s*ISP|雙\s*ISP|Dual[-\s]*ISP|家宽|家寬|住宅)[^）)]*[）)]/gi, " ")
+    .replace(/(?:可更换|可选|支持更换|付费更换|加购)\s*(?:双\s*ISP|雙\s*ISP|Dual[-\s]*ISP|家宽|家寬|住宅)/gi, " ")
+    .replace(/(?:非|不是|无|無|不含)\s*(?:真\s*)?(?:家宽|家寬|住宅|民宅)|\bnon[-\s]*residential\b|\bsemi[-\s]*residential\b/gi, " ");
+  const hasDualIsp = /双\s*ISP|雙\s*ISP|(?:^|[^a-z])(?:dual|duo)[-_ ]*isp(?:$|[^a-z])/i.test(cleaned);
+  const hasLocalIsp = /(?:^|[^a-z])(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable|HiNet|AT\s*&\s*T|Verizon|Frontier|Spectrum|Comcast|Xfinity|Cox|RCN|VNPT|Viettel)(?:$|[^a-z])/i.test(cleaned);
+  if (/(?:^|[^a-z])(?:Cogent|GTT)(?:$|[^a-z])/i.test(cleaned) && !hasDualIsp && !hasLocalIsp) {
+    return "vps";
+  }
+  return hasDualIsp || hasLocalIsp || /住宅|家宽|家寬|商宽|商寬|商业宽带|residential|\b(?:HKT|HKBN|HGC)-HOME\b/i.test(cleaned)
+    ? "home"
+    : "vps";
 }
 
 function orderLinks(node, base) {
@@ -225,17 +270,18 @@ export function parseCatalogPage(source, result, helpers) {
     const specs = [...new Set([...features, ...cellFeatures, ...lines.filter((x) => specsPattern.test(x) || /Gbps|Mbps|流量|带宽/i.test(x))])].filter((x) => x.length < 180);
     const hardware = specs.filter((x) => /CPU|vCore|RAM|DDR|SSD|NVMe|HDD|Storage|内存|記憶體|硬盘|磁碟|核心/i.test(x)).slice(0,5).join(" / ");
     const bandwidth = specs.filter((x) => /流量|带宽|頻寬|transfer|traffic|bandwidth|IPv[46]|Gbps|Mbps/i.test(x)).slice(0,3).join(" / ");
-    const routes = [...new Set(value.match(/CN2\s*GIA|CN2\s*GT|CMIN2|9929|4837|AS\d{3,6}|BGP|IIJ|HiNet/g) ?? [])].join(" / ");
-    const category = /住宅|家宽|家寬|residential|双\s*ISP|dual[- ]?isp|\b(?:HKT|HKBN|HGC)-HOME\b/i.test(`${name} ${value}`) ? "home" : "vps";
+    const routes = [...new Set(value.match(/CN2\s*GIA|CN2\s*GT|CMIN2|9929|4837|AS\d{3,6}|BGP|IIJ|HiNet|SoftBank|软银|雙\s*ISP|双\s*ISP|Dual\s*ISP|Duo\s*ISP|原生\s*IP|HKT|HKBN|HGC|AT&T|Frontier|Verizon|Spectrum/gi) ?? [])].join(" / ");
+    const category = classifyCatalogCardCategory(name, `${hardware} ${bandwidth} ${routes} ${features.join(" ")}`);
     const quickcart = order && new URL(order.url);
     const quickcartIdentity = quickcart?.searchParams.get("module") === "quickcart" && /^\d+$/.test(quickcart.searchParams.get("id") || "");
     // Hash routers identify the offer, but a marketing link alone proves no stock.
     const routedOrder = quickcart && orderRouteHash.test(quickcart.hash);
     const identity = specificOrder || quickcartIdentity || routedOrder ? order.url : `${base}|${name}`;
+    const pathSlug = (() => { try { return new URL(base).pathname; } catch { return ""; } })();
     records.push(baseRecord(source, result, {
       id: `${source.id}:plan:${createHash("sha256").update(identity).digest("hex").slice(0,16)}`,
       sourceUrl: base, name, category,
-      region: regionFrom(`${name} ${source.pageLabel || ""}`) || regionFrom(value) || regionFrom(pageTitle),
+      region: regionFrom(name) || regionFrom(`${source.pageLabel || ""} ${pathSlug}`) || regionFrom(value) || regionFrom(pageTitle),
       route: routes || null,
       hardware: hardware || null, bandwidth: bandwidth || null,
       note: `官方产品页信息；${priceNote ? `${priceNote}；` : ""}购买前请确认当前库存与计费周期`,

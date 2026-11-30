@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,15 +37,21 @@ async function runBrowserE2E() {
   let browser = null;
 
   try {
-    // 1. Build real production VPS bundle into workDir/dist
+    // 1. Load baseline inventory (falling back to tracked HEAD snapshot if an offline local daemon emptied working-tree stock)
+    let repoProducts = JSON.parse(readFileSync(join(repoRoot, "data/products.json"), "utf8"));
+    if (!Array.isArray(repoProducts.products) || repoProducts.products.filter((p) => p.status === "available").length < 50) {
+      repoProducts = JSON.parse(
+        execFileSync("git", ["show", "HEAD:data/products.json"], { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+      );
+    }
+
+    // 2. Build real production VPS bundle into workDir/dist & seed deterministic fixture-backed snapshot
     const distDir = join(workDir, "dist");
-    buildVps(distDir, "https://vpsld.com/");
+    buildVps(distDir, "https://vpsld.com/", { inventory: repoProducts });
     cpSync(join(repoRoot, "LICENSE"), join(workDir, "LICENSE"));
 
-    // 2. Seed deterministic fixture-backed snapshot (preserving repo snapshot timestamps & FX intact!)
     const dataDir = join(workDir, "data");
     mkdirSync(dataDir, { recursive: true });
-    const repoProducts = JSON.parse(readFileSync(join(repoRoot, "data/products.json"), "utf8"));
     const snapGenIso = repoProducts.generatedAt;
     const snapGenMs = Date.parse(snapGenIso);
     // Anchor valid-FX scenario & clocks strictly to snapGenMs so stale repo FX never backdates deterministic events

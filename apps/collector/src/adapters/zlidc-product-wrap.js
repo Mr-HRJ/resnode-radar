@@ -1,5 +1,21 @@
 import { parse } from "node-html-parser";
 
+const ZLIDC_ISO_REGIONS = {
+  US: "美国", UK: "英国", GB: "英国", HK: "香港", TW: "台湾", JP: "日本", KR: "韩国", SG: "新加坡",
+  DE: "德国", NL: "荷兰", FR: "法国", CA: "加拿大", AU: "澳大利亚", MY: "马来西亚", VN: "越南",
+  TH: "泰国", PH: "菲律宾", ID: "印度尼西亚", IN: "印度", AE: "阿联酋", TR: "土耳其", ZA: "南非",
+  ES: "西班牙", IT: "意大利", AT: "奥地利", CH: "瑞士", SE: "瑞典", PL: "波兰", RO: "罗马尼亚", BR: "巴西"
+};
+
+function inferZlidcRegion(name, fallback) {
+  const m = String(name || "").match(/^([A-Z]{2})[-_\s]+(?:ISP|VPS|CN2|BGP|NAT|HOME)\b/i);
+  if (m) {
+    const mapped = ZLIDC_ISO_REGIONS[m[1].toUpperCase()];
+    if (mapped) return mapped;
+  }
+  return fallback ?? null;
+}
+
 function zlidcFeatureMap(card, cleanText) {
   const out = {};
   for (const li of card.querySelectorAll("li")) {
@@ -63,7 +79,7 @@ export function parseZlidcProductWrap(source, fetchResult, generatedAt, helpers)
       finalUrl: fetchResult.finalUrl ?? source.url,
       fetchedAt: generatedAt,
       httpStatus: fetchResult.statusCode ?? null,
-      region: source.regionHint ?? null,
+      region: inferZlidcRegion(name, source.regionHint),
       route,
       name,
       note: "ZLIDC SEO/ISP product page; stock may require support confirmation for pre-order products",

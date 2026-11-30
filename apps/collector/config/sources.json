@@ -237,7 +237,7 @@
     "url": "https://my.zorocloud.com/store/isp-4837",
     "cardSelector": ".package",
     "regionHint": "英国",
-    "routeHint": "双程 CUII 9929",
+    "routeHint": "三网回程 9929 · 原生 IP",
     "requestIntervalMs": 10000,
     "providerId": "zorocloud"
   },
@@ -367,7 +367,7 @@
     "url": "https://xuezhangvps.shop/index.php/store/isp",
     "cardSelector": ".product",
     "regionHint": "日本",
-    "routeHint": "住宅双 ISP",
+    "routeHint": "双 ISP",
     "providerId": "xuezhangvps"
   },
   {
@@ -400,7 +400,7 @@
     "url": "https://xuezhangvps.shop/index.php/store/jphomevps",
     "cardSelector": ".product",
     "regionHint": "日本",
-    "routeHint": "真家宽 NAT / 双 ISP",
+    "routeHint": "真家宽 / 双 ISP",
     "providerId": "xuezhangvps"
   },
   {

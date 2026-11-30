@@ -890,12 +890,12 @@ export function scoreEventPriority(ev, productsById = new Map()) {
   const textBlob = `${ev?.name || ""} ${ev?.region || ""} ${product?.route || ""} ${product?.note || ""}`;
 
   let score = 0;
-  const isRes =
-    Boolean(profile?.isResidential) ||
-    /家宽|住宅|双\s*isp|dual\s*isp|\bisp\b/i.test(textBlob);
-  const isCnOpt =
-    Boolean(profile?.hasCnOpt) ||
-    /cn2|gia|9929|cmin2|4837|cmi|大陆优化|回国优化/i.test(textBlob);
+  const isRes = profile
+    ? Boolean(profile.isResidential)
+    : /家宽|住宅|双\s*isp|dual\s*isp/i.test(textBlob);
+  const isCnOpt = profile
+    ? Boolean(profile.hasCnOpt)
+    : /cn2|gia|9929|cmin2|4837|cmi|大陆优化|回国优化/i.test(textBlob);
 
   if (isRes) score += 1_000;
   if (isCnOpt) score += 280;
@@ -956,9 +956,9 @@ export function formatTelegramRestockCard(
     badgeParts.push("🟢 <b>现货补货预警</b>");
   }
   if (profile?.isResidential) {
-    badgeParts.push(profile.isDualIsp ? "🏠 家宽·双ISP" : "🏠 真家宽·ISP");
+    badgeParts.push(`🏠 ${profile.ipTier?.label || (profile.isDualIsp ? "家宽·双ISP" : "真家宽·ISP")}`);
   } else if (profile?.hasCnOpt) {
-    badgeParts.push("⚡ 回国优化");
+    badgeParts.push(`⚡ ${profile.ipTier?.label || "回国优化"}`);
   }
 
   const stock = Number.isInteger(ev?.stockCount)
@@ -1142,6 +1142,8 @@ export function buildDailyCommunityBrief(
   });
 
   const sortByPriceThenWeight = (a, b) => {
+    const natDiff = Number(Boolean(a.profile?.isNat)) - Number(Boolean(b.profile?.isNat));
+    if (natDiff !== 0) return natDiff;
     const aHas = Number.isFinite(a.cny) && a.cny > 0;
     const bHas = Number.isFinite(b.cny) && b.cny > 0;
     if (aHas && bHas && Math.abs(a.cny - b.cny) > 0.01) return a.cny - b.cny;
