@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   accessSync,
@@ -14,20 +14,38 @@ import {
   writeFileSync
 } from "node:fs";
 import net from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const selfPath = fileURLToPath(import.meta.url);
 const scriptRoot = realpathSync(resolve(fileURLToPath(new URL("../", import.meta.url))));
 const cwd = process.env.T3_TARGET_WORKTREE ? realpathSync(resolve(process.env.T3_TARGET_WORKTREE)) : scriptRoot;
+const mapsOnly = process.argv.includes("--maps-only");
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
+function lstatOrNull(filePath) {
+  try {
+    return lstatSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomicRegularFile(dstPath, contentBufferOrStr, mode = 0o644) {
+  mkdirSync(dirname(dstPath), { recursive: true });
+  const tmpPath = `${dstPath}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmpPath, contentBufferOrStr, { mode });
+  renameSync(tmpPath, dstPath);
+}
+
 function readStamp(modulesDir) {
   const stampPath = join(modulesDir, LOCK_STAMP_FILE);
-  if (!existsSync(stampPath)) return "";
+  const lst = lstatOrNull(stampPath);
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) return "";
   try {
     return readFileSync(stampPath, "utf8").trim();
   } catch {
@@ -49,12 +67,49 @@ function findPrimaryWorktreeRoot() {
   }
 }
 
+function resolveGitCommonDir() {
+  try {
+    const raw = execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8" }).trim();
+    return resolve(cwd, raw);
+  } catch {
+    return join(cwd, ".git");
+  }
+}
+
+function syncMissingAgentMaps(primaryRoot) {
+  if (cwd === primaryRoot) return "primary-checkout";
+  const relCandidates = [
+    "AGENTS.md",
+    "GEMINI.md",
+    "packages/contracts/AGENTS.md",
+    "packages/contracts/GEMINI.md",
+    "apps/collector/AGENTS.md",
+    "apps/collector/GEMINI.md",
+    "apps/server/AGENTS.md",
+    "apps/server/GEMINI.md",
+    "apps/web/AGENTS.md",
+    "apps/web/GEMINI.md"
+  ];
+  let copied = 0;
+  for (const rel of relCandidates) {
+    const src = join(primaryRoot, rel);
+    const dst = join(cwd, rel);
+    if (!existsSync(src) || !existsSync(dirname(dst))) continue;
+    // Preserve branch-existing regular files; replace broken/unsafe symlinks or populate missing maps.
+    const dstLst = lstatOrNull(dst);
+    if (dstLst && !dstLst.isSymbolicLink()) continue;
+    writeAtomicRegularFile(dst, readFileSync(src), 0o644);
+    copied += 1;
+  }
+  return copied > 0 ? `seeded-${copied}-maps` : "maps-present";
+}
+
 function rebindWorkspaceLinks(modulesDir, targetRoot) {
   if (lstatSync(modulesDir).isSymbolicLink()) {
     throw new Error(`Refusing to rebind workspace links inside symlinked node_modules: ${modulesDir}`);
   }
   const scopeDir = join(modulesDir, "@resnode-radar");
-  if (existsSync(scopeDir) && lstatSync(scopeDir).isSymbolicLink()) {
+  if (lstatOrNull(scopeDir)?.isSymbolicLink()) {
     rmSync(scopeDir, { force: true });
   }
   mkdirSync(scopeDir, { recursive: true });
@@ -79,18 +134,34 @@ function rebindWorkspaceLinks(modulesDir, targetRoot) {
   }
 }
 
-function ensureNodeModules(primaryRoot) {
+function runWithDepsMutex(fnArgs) {
+  const depsLock = join(resolveGitCommonDir(), "t3-deps.lock");
+  const res = spawnSync(
+    "/usr/bin/lockf",
+    ["-k", depsLock, process.execPath, selfPath, ...fnArgs],
+    {
+      cwd,
+      env: { ...process.env, T3_TARGET_WORKTREE: cwd, T3_DEPS_LOCK_HELD: "1" },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"]
+    }
+  );
+  if (res.status !== 0) {
+    throw new Error(`Locked dependency setup failed with status ${res.status}`);
+  }
+  return res.stdout.trim().split("\n").pop() || "npm-ci";
+}
+
+function ensureNodeModulesLocked(primaryRoot) {
   const localLock = join(cwd, "package-lock.json");
   const expectedHash = existsSync(localLock) ? sha256File(localLock) : "";
   const localModules = join(cwd, "node_modules");
   const viteBin = join(localModules, "vite", "bin", "vite.js");
   const stampPath = join(localModules, LOCK_STAMP_FILE);
 
-  // Reuse existing installation ONLY when its recorded lockfile stamp strictly matches expectedHash.
-  // Never re-stamp an unverified or outdated node_modules directory without running npm ci.
-  if (existsSync(localModules)) {
-    const st = lstatSync(localModules);
-    if (st.isSymbolicLink()) {
+  const localLst = lstatOrNull(localModules);
+  if (localLst) {
+    if (localLst.isSymbolicLink()) {
       rmSync(localModules, { force: true });
     } else if (existsSync(viteBin) && expectedHash && readStamp(localModules) === expectedHash) {
       rebindWorkspaceLinks(localModules, cwd);
@@ -103,7 +174,8 @@ function ensureNodeModules(primaryRoot) {
   const primaryLock = join(primaryRoot, "package-lock.json");
   const primaryModules = join(primaryRoot, "node_modules");
 
-  // Clone from primaryRoot ONLY when BOTH primary package-lock.json AND primary .t3-lock-sha256 match expectedHash.
+  // Under shared t3-deps.lock, primaryModules cannot be concurrently reinstalled during cp -Rc.
+  // Preserve and verify the copied .t3-lock-sha256 rather than overwriting it blindly.
   if (
     primaryRoot !== cwd &&
     process.platform === "darwin" &&
@@ -117,9 +189,11 @@ function ensureNodeModules(primaryRoot) {
     const stageModules = join(cwd, `.node_modules.stage.${process.pid}`);
     rmSync(stageModules, { recursive: true, force: true });
     try {
-      execFileSync("cp", ["-Rc", primaryModules, stageModules], { stdio: "inherit" });
+      execFileSync("cp", ["-Rc", primaryModules, stageModules], { stdio: ["ignore", "ignore", "inherit"] });
+      if (readStamp(stageModules) !== expectedHash || readStamp(primaryModules) !== expectedHash) {
+        throw new Error("Copied node_modules stamp mismatch; discarding stage.");
+      }
       rebindWorkspaceLinks(stageModules, cwd);
-      writeFileSync(join(stageModules, LOCK_STAMP_FILE), `${expectedHash}\n`);
       renameSync(stageModules, localModules);
       return "cloned-apfs-cow";
     } catch {
@@ -130,11 +204,11 @@ function ensureNodeModules(primaryRoot) {
 
   execFileSync("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], {
     cwd,
-    stdio: "inherit"
+    stdio: ["ignore", "ignore", "inherit"]
   });
   rebindWorkspaceLinks(localModules, cwd);
   if (expectedHash) {
-    writeFileSync(stampPath, `${expectedHash}\n`);
+    writeAtomicRegularFile(stampPath, `${expectedHash}\n`, 0o644);
   }
   return "npm-ci";
 }
@@ -142,7 +216,7 @@ function ensureNodeModules(primaryRoot) {
 function ensureV2SeedData() {
   const dataDir = join(cwd, "data");
   const v2Latest = join(dataDir, "v2", "latest.json");
-  const v1Products = join(dataDir, "data" === "data" ? "products.json" : "products.json");
+  const v1Products = join(dataDir, "products.json");
   const monitorScript = join(cwd, "scripts", "monitor.mjs");
   if (!existsSync(v1Products) || !existsSync(monitorScript)) return "skipped-no-seed-inputs";
 
@@ -171,10 +245,6 @@ function ensureV2SeedData() {
 }
 
 function ensureGitHooksConfigured() {
-  // Never write core.hooksPath into shared .git/config (which breaks linked worktrees on older branches lacking .githooks/).
-  // When global core.hooksPath is configured (e.g. ~/.config/git/hooks), strip any shared local override so global dispatcher
-  // guards EVERY worktree and chains into .githooks/<hook> when present.
-  // On machines without global core.hooksPath, scope core.hooksPath strictly to THIS worktree via --worktree.
   const globalProbe = spawnSync("git", ["config", "--global", "--get", "core.hooksPath"], {
     cwd,
     encoding: "utf8"
@@ -217,20 +287,35 @@ async function pickSuggestedPort(primaryRoot) {
   return 0;
 }
 
-ensureGitHooksConfigured();
 const primaryRoot = findPrimaryWorktreeRoot();
-const depsMode = ensureNodeModules(primaryRoot);
+if (process.argv.includes("--deps-locked-worker")) {
+  console.log(ensureNodeModulesLocked(primaryRoot));
+  process.exit(0);
+}
+
+ensureGitHooksConfigured();
+const mapsMode = syncMissingAgentMaps(primaryRoot);
+if (mapsOnly) {
+  console.log(`[t3-worktree-setup] Maps-only pass complete: maps=${mapsMode} (${cwd})`);
+  process.exit(0);
+}
+
+const depsMode =
+  process.env.T3_DEPS_LOCK_HELD === "1"
+    ? ensureNodeModulesLocked(primaryRoot)
+    : runWithDepsMutex(["--deps-locked-worker"]);
 const seedMode = ensureV2SeedData();
 const assignedPort = await pickSuggestedPort(primaryRoot);
 
 if (cwd !== primaryRoot) {
   mkdirSync(join(cwd, ".local"), { recursive: true });
-  writeFileSync(
+  writeAtomicRegularFile(
     join(cwd, ".local", "worktree-env.json"),
-    `${JSON.stringify({ cwd, primaryRoot, port: assignedPort, updatedAt: new Date().toISOString() }, null, 2)}\n`
+    `${JSON.stringify({ cwd, primaryRoot, port: assignedPort, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+    0o644
   );
 }
 
 console.log(
-  `[t3-worktree-setup] Ready: deps=${depsMode}, snapshot=${seedMode}, suggestedPort=${assignedPort} (${cwd})`
+  `[t3-worktree-setup] Ready: maps=${mapsMode}, deps=${depsMode}, snapshot=${seedMode}, suggestedPort=${assignedPort} (${cwd})`
 );

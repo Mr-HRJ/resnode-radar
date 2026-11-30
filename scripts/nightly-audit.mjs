@@ -7,17 +7,16 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const selfPath = fileURLToPath(import.meta.url);
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const stateDir = join(repoRoot, ".local");
-const lockDir = join(stateDir, "nightly-audit.lock.d");
-const reapLockDir = join(stateDir, "nightly-audit.reap.d");
+const kernelLockFile = join(stateDir, "nightly-audit.flock");
 const watermarkFile = join(stateDir, "nightly-audit-watermark.json");
 
 const ENV_ALLOWLIST = [
@@ -43,6 +42,27 @@ function buildHermeticEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+// Acquire OS kernel flock(2) via `/usr/bin/lockf -k -t 0` for the entire process lifetime.
+// `-k` keeps the lockfile permanently (zero rmSync / zero reaper race), and the Darwin kernel
+// releases the lock automatically on normal exit or crash.
+if (process.env.NIGHTLY_AUDIT_UNDER_LOCKF !== "1") {
+  mkdirSync(stateDir, { recursive: true });
+  const res = spawnSync(
+    "/usr/bin/lockf",
+    ["-k", "-t", "0", kernelLockFile, process.execPath, selfPath, ...process.argv.slice(2)],
+    {
+      cwd: repoRoot,
+      env: buildHermeticEnv({ NIGHTLY_AUDIT_UNDER_LOCKF: "1" }),
+      stdio: "inherit"
+    }
+  );
+  if (res.status === 75) {
+    console.error(`Nightly audit lock is currently held (${kernelLockFile}); exiting without mutating state.`);
+    process.exit(1);
+  }
+  process.exit(res.status ?? 1);
+}
+
 function git(args, cwd = repoRoot) {
   return execFileSync("git", args, {
     cwd,
@@ -50,121 +70,6 @@ function git(args, cwd = repoRoot) {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024
   }).trim();
-}
-
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function readLockOwner() {
-  const ownerPath = join(lockDir, "owner.json");
-  if (!existsSync(ownerPath)) return null;
-  try {
-    return JSON.parse(readFileSync(ownerPath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function withReapMutex(fn) {
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try {
-      mkdirSync(reapLockDir);
-      writeFileSync(join(reapLockDir, "pid"), `${process.pid}\n`);
-      try {
-        return fn();
-      } finally {
-        rmSync(reapLockDir, { recursive: true, force: true });
-      }
-    } catch {
-      try {
-        const st = statSync(reapLockDir);
-        const reaperPidRaw = existsSync(join(reapLockDir, "pid"))
-          ? Number.parseInt(readFileSync(join(reapLockDir, "pid"), "utf8").trim(), 10)
-          : NaN;
-        if (Date.now() - st.mtimeMs > 15000 && !isPidAlive(reaperPidRaw)) {
-          rmSync(reapLockDir, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // Concurrent release; retry
-      }
-      sleepSync(25);
-    }
-  }
-  throw new Error("Timed out acquiring nightly-audit reaper mutex.");
-}
-
-function acquireLock() {
-  mkdirSync(stateDir, { recursive: true });
-  const token = randomUUID();
-  const stageDir = join(stateDir, `.lock-stage.${process.pid}.${token}`);
-  mkdirSync(stageDir, { recursive: true });
-  writeFileSync(
-    join(stageDir, "owner.json"),
-    `${JSON.stringify({ pid: process.pid, token, startedAt: new Date().toISOString() })}\n`
-  );
-
-  try {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      try {
-        renameSync(stageDir, lockDir);
-        return token;
-      } catch {
-        const holder = readLockOwner();
-        if (holder && isPidAlive(holder.pid)) {
-          throw new Error(`Nightly audit already running (PID ${holder.pid}, started ${holder.startedAt})`);
-        }
-        const observedToken = holder?.token || null;
-        withReapMutex(() => {
-          if (!existsSync(lockDir)) return;
-          const recheck = readLockOwner();
-          if (recheck && isPidAlive(recheck.pid)) return;
-          if (observedToken && recheck?.token && recheck.token !== observedToken) return;
-          const st = statSync(lockDir);
-          if (!recheck && Date.now() - st.mtimeMs < 2000) return;
-          const trashDir = join(stateDir, `.lock-trash.${process.pid}.${randomUUID()}`);
-          try {
-            renameSync(lockDir, trashDir);
-            rmSync(trashDir, { recursive: true, force: true });
-          } catch {
-            // Another reaper already handled it
-          }
-        });
-        sleepSync(20);
-      }
-    }
-    throw new Error("Unable to acquire nightly-audit lock after contending with concurrent runs.");
-  } catch (err) {
-    rmSync(stageDir, { recursive: true, force: true });
-    throw err;
-  }
-}
-
-function releaseLock(token) {
-  if (!token) return;
-  try {
-    withReapMutex(() => {
-      const current = readLockOwner();
-      if (current?.token !== token) return;
-      const releaseDir = join(stateDir, `.lock-release.${token}`);
-      renameSync(lockDir, releaseDir);
-      rmSync(releaseDir, { recursive: true, force: true });
-    });
-  } catch {
-    // Ignore if lock was not held
-  }
 }
 
 function isCommitPresent(sha) {
@@ -185,42 +90,60 @@ function isAncestor(ancestorSha, descendantSha) {
   );
 }
 
-function readWatermarks() {
+// Strictly distinguish ENOENT (returns {}) from corrupted/invalid JSON (throws immediately to protect sibling refs).
+function readWatermarksStrict() {
   if (!existsSync(watermarkFile)) return {};
+  const raw = readFileSync(watermarkFile, "utf8");
+  let parsed;
   try {
-    return JSON.parse(readFileSync(watermarkFile, "utf8")) || {};
-  } catch {
-    return {};
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Corrupted watermark JSON at ${watermarkFile}: ${err.message}`);
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid watermark root structure at ${watermarkFile}; expected plain JSON object.`);
+  }
+  return parsed;
 }
 
-function updateWatermarkLocked(refKey, nextSha, { expectedPrev = null, allowDiverged = false, initOnly = false, force = false } = {}) {
+function updateWatermarkLocked(
+  refKey,
+  nextSha,
+  { expectedPrev = null, allowDiverged = false, initOnly = false, force = false } = {}
+) {
   if (!isCommitPresent(nextSha)) {
     throw new Error(`Invalid or unknown commit SHA for watermark update: '${nextSha}'`);
   }
   mkdirSync(stateDir, { recursive: true });
-  const current = readWatermarks();
-  const existingSha = current[refKey]?.sha || "";
+  const current = readWatermarksStrict();
+  const existingSha = typeof current[refKey]?.sha === "string" ? current[refKey].sha : "";
 
   if (initOnly) {
     if (existingSha && !force) {
       throw new Error(`Watermark for '${refKey}' already initialized at ${existingSha} (pass --force to reset).`);
     }
   } else {
-    if (expectedPrev !== null && existingSha !== expectedPrev) {
+    if (!expectedPrev || !/^[0-9a-f]{40}$/i.test(expectedPrev)) {
+      throw new Error("--mark-reviewed requires a valid 40-char --expected-prev <sha> CAS argument.");
+    }
+    if (!existingSha) {
+      throw new Error(`Watermark for '${refKey}' is not initialized; run --init-baseline first.`);
+    }
+    if (existingSha !== expectedPrev) {
       throw new Error(
-        `Watermark CAS mismatch for '${refKey}': expected '${expectedPrev}', found '${existingSha || "<unset>"}'.`
+        `Watermark CAS mismatch for '${refKey}': expected '${expectedPrev}', found '${existingSha}'.`
       );
     }
-    if (existingSha && existingSha !== nextSha && !allowDiverged) {
+    if (existingSha !== nextSha) {
+      // NEVER allow pure ancestor rollback via --mark-reviewed (even if --allow-diverged is set)
       if (isAncestor(nextSha, existingSha)) {
         throw new Error(
-          `Refusing to regress watermark for '${refKey}' backwards from ${existingSha} to ancestor ${nextSha}.`
+          `Refusing to regress watermark for '${refKey}' backwards from ${existingSha} to ancestor ${nextSha} (use --init-baseline --force only for intentional history rewind).`
         );
       }
-      if (!isAncestor(existingSha, nextSha)) {
+      if (!isAncestor(existingSha, nextSha) && !allowDiverged) {
         throw new Error(
-          `Target ${nextSha} is not a fast-forward descendant of ${existingSha} for '${refKey}' (pass --allow-diverged after reviewing merge-base..target).`
+          `Target ${nextSha} is diverged from ${existingSha} for '${refKey}' (pass --allow-diverged only after reviewing merge-base..target).`
         );
       }
     }
@@ -264,49 +187,44 @@ if (initIdx !== -1) {
     console.error("Usage: node scripts/nightly-audit.mjs --init-baseline <refKey> <40-char-sha> [--force]");
     process.exit(1);
   }
-  const lockToken = acquireLock();
-  try {
-    const resolved = git(["rev-parse", `${initSha}^{commit}`]);
-    updateWatermarkLocked(refKey, resolved, { initOnly: true, force });
-    console.log(JSON.stringify({ initialized: true, refKey, sha: resolved }));
-  } finally {
-    releaseLock(lockToken);
-  }
+  const resolved = git(["rev-parse", `${initSha}^{commit}`]);
+  updateWatermarkLocked(refKey, resolved, { initOnly: true, force });
+  console.log(JSON.stringify({ initialized: true, refKey, sha: resolved }));
   process.exit(0);
 }
 
 const markIdx = args.indexOf("--mark-reviewed");
 if (markIdx !== -1) {
-  const refKey = args[markIdx + 1] || "main";
+  const refKey = args[markIdx + 1];
   const reviewedSha = args[markIdx + 2];
   const expIdx = args.indexOf("--expected-prev");
-  const expectedPrev = expIdx !== -1 ? args[expIdx + 1] || "" : null;
+  const expectedPrev = expIdx !== -1 ? args[expIdx + 1] : null;
   const allowDiverged = args.includes("--allow-diverged");
-  if (!reviewedSha || !/^[0-9a-f]{40}$/i.test(reviewedSha)) {
+  if (
+    !refKey ||
+    !reviewedSha ||
+    !/^[0-9a-f]{40}$/i.test(reviewedSha) ||
+    !expectedPrev ||
+    !/^[0-9a-f]{40}$/i.test(expectedPrev)
+  ) {
     console.error(
-      "Usage: node scripts/nightly-audit.mjs --mark-reviewed <refKey> <40-char-sha> [--expected-prev <sha>] [--allow-diverged]"
+      "Usage: node scripts/nightly-audit.mjs --mark-reviewed <refKey> <40-char-sha> --expected-prev <40-char-sha> [--allow-diverged]"
     );
     process.exit(1);
   }
-  const lockToken = acquireLock();
-  try {
-    updateWatermarkLocked(refKey, reviewedSha, { expectedPrev, allowDiverged });
-    console.log(JSON.stringify({ marked: true, refKey, sha: reviewedSha, expectedPrev, allowDiverged }));
-  } finally {
-    releaseLock(lockToken);
-  }
+  updateWatermarkLocked(refKey, reviewedSha, { expectedPrev, allowDiverged });
+  console.log(JSON.stringify({ marked: true, refKey, sha: reviewedSha, expectedPrev, allowDiverged }));
   process.exit(0);
 }
 
 const targetRef = args[0] || "main";
-const lockToken = acquireLock();
 let tempWorktree = null;
 
 try {
   execFileSync("git", ["worktree", "prune"], { cwd: repoRoot, env: buildHermeticEnv(), stdio: "ignore" });
   const pinnedSha = git(["rev-parse", `${targetRef}^{commit}`]);
-  const watermarks = readWatermarks();
-  const prevSha = watermarks[targetRef]?.sha || "";
+  const watermarks = readWatermarksStrict();
+  const prevSha = typeof watermarks[targetRef]?.sha === "string" ? watermarks[targetRef].sha : "";
 
   if (!prevSha || !isCommitPresent(prevSha)) {
     throw new Error(
@@ -325,19 +243,24 @@ try {
     const allTouchedPaths = diffPathsBothSidesNul(`${prevSha}..${pinnedSha}`);
     codeChangedFiles = allTouchedPaths.filter((f) => !f.startsWith("data/"));
     mode = codeChangedFiles.length === 0 ? "short-circuit-data-only" : "full-delta";
+  } else if (isAncestor(pinnedSha, prevSha)) {
+    throw new Error(
+      `Target '${targetRef}' (${pinnedSha}) moved backwards to an ancestor of watermark ${prevSha}; refusing automatic rollback. Reset explicitly via --init-baseline ${targetRef} ${pinnedSha} --force if intentional.`
+    );
   } else {
     const mb = spawnSync("git", ["merge-base", prevSha, pinnedSha], {
       cwd: repoRoot,
       env: buildHermeticEnv(),
       encoding: "utf8"
     });
-    if (mb.status !== 0 || !mb.stdout.trim()) {
+    const mergeBaseSha = mb.status === 0 ? mb.stdout.trim() : "";
+    if (!mergeBaseSha || mergeBaseSha === pinnedSha) {
       throw new Error(
-        `History for '${targetRef}' (${pinnedSha}) shares no merge-base with watermark ${prevSha}; reset baseline explicitly via --init-baseline --force.`
+        `History for '${targetRef}' (${pinnedSha}) has no valid fork merge-base with watermark ${prevSha}; reset baseline explicitly via --init-baseline --force.`
       );
     }
     diverged = true;
-    reviewBaseSha = mb.stdout.trim();
+    reviewBaseSha = mergeBaseSha;
     const allTouchedPaths = diffPathsBothSidesNul(`${reviewBaseSha}..${pinnedSha}`);
     codeChangedFiles = allTouchedPaths.filter((f) => !f.startsWith("data/"));
     mode = "full-diverged";
@@ -356,11 +279,8 @@ try {
     MONITOR_OUTPUT: join(tempWorktree, "data", "products.json")
   });
 
-  const setupScript = existsSync(join(tempWorktree, "scripts", "t3-worktree-setup.mjs"))
-    ? join(tempWorktree, "scripts", "t3-worktree-setup.mjs")
-    : join(repoRoot, "scripts", "t3-worktree-setup.mjs");
-
-  execFileSync(process.execPath, [setupScript], {
+  // ALWAYS execute the audited canonical initializer from repoRoot (never historical setup scripts from older commits).
+  execFileSync(process.execPath, [join(repoRoot, "scripts", "t3-worktree-setup.mjs")], {
     cwd: tempWorktree,
     env: cleanEnv,
     stdio: "inherit"
@@ -414,5 +334,4 @@ try {
     rmSync(tempWorktree, { recursive: true, force: true });
     spawnSync("git", ["worktree", "prune"], { cwd: repoRoot, env: buildHermeticEnv() });
   }
-  releaseLock(lockToken);
 }
