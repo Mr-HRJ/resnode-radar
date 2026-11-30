@@ -29,7 +29,9 @@ const ENV_ALLOWLIST = [
   "LC_ALL",
   "LC_CTYPE",
   "TERM",
-  "SHELL"
+  "SHELL",
+  "T3_AUDIT_LOCK_FD",
+  "T3_AUDIT_LOCK_ID"
 ];
 
 const FLOCK_EXEC_NB_PY = [
@@ -44,19 +46,11 @@ const FLOCK_EXEC_NB_PY = [
   "    os.dup2(fd, 3)",
   "    os.close(fd)",
   "os.set_inheritable(3, True)",
+  "st = os.fstat(3)",
+  "os.environ['T3_AUDIT_LOCK_FD'] = '3'",
+  "os.environ['T3_AUDIT_LOCK_ID'] = f'{st.st_dev}:{st.st_ino}'",
   "os.execvp(cmd[0], cmd)"
 ].join("\n");
-
-function auditChildStdio(stdoutMode = "inherit") {
-  let fd3 = "ignore";
-  try {
-    fstatSync(3);
-    fd3 = 3;
-  } catch {
-    fd3 = "ignore";
-  }
-  return ["ignore", stdoutMode, "inherit", fd3];
-}
 
 function buildHermeticEnv(extra = {}) {
   const env = { CI: "1" };
@@ -68,18 +62,35 @@ function buildHermeticEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-// Acquire kernel flock(2) via python3 os.execv with an inheritable file descriptor:
-// There is NO separate wrapper process—this Node worker itself (and any live child writer it spawns)
-// holds the open file description directly until the entire job tree finishes.
-if (process.env.NIGHTLY_AUDIT_FD_LOCKED !== "1") {
+function getVerifiedAuditLockFd() {
+  const rawFd = process.env.T3_AUDIT_LOCK_FD;
+  const expectedId = process.env.T3_AUDIT_LOCK_ID;
+  if (rawFd !== "3" || !expectedId) return null;
+  try {
+    const st = fstatSync(3);
+    if (!st.isFile()) return null;
+    return `${st.dev}:${st.ino}` === expectedId ? 3 : null;
+  } catch {
+    return null;
+  }
+}
+
+function auditChildStdio(stdoutMode = "inherit", stderrMode = "inherit") {
+  const fd3 = getVerifiedAuditLockFd();
+  return fd3 === 3 ? ["ignore", stdoutMode, stderrMode, 3] : ["ignore", stdoutMode, stderrMode];
+}
+
+// Acquire kernel flock(2) via python3 os.execvp with verified regular-file FD 3:
+// All child processes (including initial prune, git queries, setup, npm, and cleanup) inherit FD 3.
+if (getVerifiedAuditLockFd() === null) {
   mkdirSync(stateDir, { recursive: true });
   const res = spawnSync(
     "/usr/bin/python3",
     ["-c", FLOCK_EXEC_NB_PY, kernelLockFile, process.execPath, selfPath, ...process.argv.slice(2)],
     {
       cwd: repoRoot,
-      env: buildHermeticEnv({ NIGHTLY_AUDIT_FD_LOCKED: "1" }),
-      stdio: "inherit"
+      env: buildHermeticEnv(),
+      stdio: ["ignore", "inherit", "inherit"]
     }
   );
   if (res.status === 75) {
@@ -94,19 +105,22 @@ function git(args, cwd = repoRoot) {
     cwd,
     env: buildHermeticEnv(),
     encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: auditChildStdio("pipe", "pipe")
   }).trim();
 }
 
 function isCommitPresent(sha) {
   return (
     Boolean(sha && /^[0-9a-f]{40}$/i.test(sha)) &&
-    spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: repoRoot, env: buildHermeticEnv() })
-      .status === 0
+    spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], {
+      cwd: repoRoot,
+      env: buildHermeticEnv(),
+      stdio: auditChildStdio("ignore", "ignore")
+    }).status === 0
   );
 }
 
-// Strictly verifies both commits exist and distinguishes exit 0 (true), 1 (false), and >=2 / 128 (throws).
 function checkIsAncestorStrict(ancestorSha, descendantSha) {
   if (!isCommitPresent(ancestorSha)) {
     throw new Error(`Commit object '${ancestorSha}' does not exist in repository.`);
@@ -117,7 +131,8 @@ function checkIsAncestorStrict(ancestorSha, descendantSha) {
   const res = spawnSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
     cwd: repoRoot,
     env: buildHermeticEnv(),
-    encoding: "utf8"
+    encoding: "utf8",
+    stdio: auditChildStdio("pipe", "pipe")
   });
   if (res.status === 0) return true;
   if (res.status === 1) return false;
@@ -133,7 +148,8 @@ function findRequiredMergeBase(shaA, shaB) {
   const res = spawnSync("git", ["merge-base", shaA, shaB], {
     cwd: repoRoot,
     env: buildHermeticEnv(),
-    encoding: "utf8"
+    encoding: "utf8",
+    stdio: auditChildStdio("pipe", "pipe")
   });
   const mb = res.status === 0 ? res.stdout.trim() : "";
   if (res.status !== 0 || !isCommitPresent(mb)) {
@@ -144,7 +160,6 @@ function findRequiredMergeBase(shaA, shaB) {
   return mb;
 }
 
-// Read watermark file directly; return {} ONLY on ENOENT so ENOTDIR/EACCES/EISDIR or corrupt JSON halts immediately.
 function readWatermarksStrict() {
   let raw;
   try {
@@ -229,7 +244,8 @@ function diffPathsBothSidesNul(range) {
     cwd: repoRoot,
     env: buildHermeticEnv(),
     encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: auditChildStdio("pipe", "pipe")
   });
   if (!raw) return [];
   const tokens = raw.split("\0").filter(Boolean);
@@ -290,7 +306,11 @@ const targetRef = args[0] || "main";
 let tempWorktree = null;
 
 try {
-  execFileSync("git", ["worktree", "prune"], { cwd: repoRoot, env: buildHermeticEnv(), stdio: "ignore" });
+  execFileSync("git", ["worktree", "prune"], {
+    cwd: repoRoot,
+    env: buildHermeticEnv(),
+    stdio: auditChildStdio("ignore", "ignore")
+  });
   const pinnedSha = git(["rev-parse", `${targetRef}^{commit}`]);
   const watermarks = readWatermarksStrict();
   const prevSha = typeof watermarks[targetRef]?.sha === "string" ? watermarks[targetRef].sha : "";
@@ -329,7 +349,7 @@ try {
   execFileSync("git", ["worktree", "add", "--detach", tempWorktree, pinnedSha], {
     cwd: repoRoot,
     env: buildHermeticEnv(),
-    stdio: auditChildStdio("inherit")
+    stdio: auditChildStdio("inherit", "inherit")
   });
 
   const cleanEnv = buildHermeticEnv({
@@ -341,7 +361,7 @@ try {
   execFileSync(process.execPath, [join(repoRoot, "scripts", "t3-worktree-setup.mjs")], {
     cwd: tempWorktree,
     env: cleanEnv,
-    stdio: auditChildStdio("inherit")
+    stdio: auditChildStdio("inherit", "inherit")
   });
 
   const v2LatestPath = join(tempWorktree, "data", "v2", "latest.json");
@@ -354,18 +374,26 @@ try {
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
       env: cleanEnv,
-      stdio: auditChildStdio("inherit")
+      stdio: auditChildStdio("inherit", "inherit")
     });
     if (mode === "short-circuit-data-only" && pinnedSha !== prevSha) {
       updateWatermarkLocked(targetRef, pinnedSha, { expectedPrev: prevSha });
     }
   } else {
-    execFileSync("npm", ["run", "check"], { cwd: tempWorktree, env: cleanEnv, stdio: auditChildStdio("inherit") });
-    execFileSync("npm", ["test"], { cwd: tempWorktree, env: cleanEnv, stdio: auditChildStdio("inherit") });
+    execFileSync("npm", ["run", "check"], {
+      cwd: tempWorktree,
+      env: cleanEnv,
+      stdio: auditChildStdio("inherit", "inherit")
+    });
+    execFileSync("npm", ["test"], {
+      cwd: tempWorktree,
+      env: cleanEnv,
+      stdio: auditChildStdio("inherit", "inherit")
+    });
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
       env: cleanEnv,
-      stdio: auditChildStdio("inherit")
+      stdio: auditChildStdio("inherit", "inherit")
     });
   }
 
@@ -388,13 +416,13 @@ try {
     spawnSync("git", ["worktree", "remove", "--force", tempWorktree], {
       cwd: repoRoot,
       env: buildHermeticEnv(),
-      stdio: auditChildStdio("ignore")
+      stdio: auditChildStdio("ignore", "ignore")
     });
     rmSync(tempWorktree, { recursive: true, force: true });
     spawnSync("git", ["worktree", "prune"], {
       cwd: repoRoot,
       env: buildHermeticEnv(),
-      stdio: auditChildStdio("ignore")
+      stdio: auditChildStdio("ignore", "ignore")
     });
   }
 }
