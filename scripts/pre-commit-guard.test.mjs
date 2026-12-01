@@ -133,17 +133,33 @@ test("t3-worktree-setup clears --worktree .githooks fallback without mutating ca
     if (existsSync(join(machineGlobalHooks, "pre-commit"))) {
       const hookEnv = {
         ...isolatedEnv,
+        ALLOW_TEST_SHRINK: "0",
+        GLOBAL_GIT_GUARD_VISITED: "",
         GIT_AUTHOR_NAME: "Test",
         GIT_AUTHOR_EMAIL: "test@example.com",
         GIT_COMMITTER_NAME: "Test",
         GIT_COMMITTER_EMAIL: "test@example.com"
       };
       execFileSync("git", ["config", "--global", "core.hooksPath", machineGlobalHooks], { cwd: fakeRepo, env: hookEnv });
-      execFileSync("git", ["add", ".githooks/pre-commit", ".githooks/pre-merge-commit"], { cwd: fakeRepo, env: hookEnv });
+      writeFileSync(join(fakeRepo, ".githooks", "README.md"), "Hook docs\n", "utf8");
+      execFileSync("git", ["add", ".githooks/pre-commit", ".githooks/pre-merge-commit", ".githooks/README.md"], {
+        cwd: fakeRepo,
+        env: hookEnv
+      });
       execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "seed hooks"], {
         cwd: fakeRepo,
         env: hookEnv
       });
+
+      writeFileSync(join(fakeRepo, ".githooks", "README.md"), "Updated hook docs\n", "utf8");
+      execFileSync("git", ["add", ".githooks/README.md"], { cwd: fakeRepo, env: hookEnv });
+      const docHookRes = spawnSync("git", ["hook", "run", "pre-commit"], {
+        cwd: fakeRepo,
+        env: hookEnv,
+        encoding: "utf8"
+      });
+      assert.equal(docHookRes.status, 0);
+
       execFileSync("git", ["mv", ".githooks/pre-commit", ".githooks/commit-check"], { cwd: fakeRepo, env: hookEnv });
       const hookRes = spawnSync("git", ["hook", "run", "pre-commit"], {
         cwd: fakeRepo,
