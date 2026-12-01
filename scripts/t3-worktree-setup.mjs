@@ -829,10 +829,25 @@ function ensureGitHooksConfigured() {
   const hasGlobalHooks = globalProbe.status === 0 && Boolean(globalProbe.stdout.trim());
 
   if (hasGlobalHooks) {
-    spawnSync("git", ["config", "--local", "--unset-all", "core.hooksPath"], {
+    const globalHooksVal = globalProbe.stdout.trim();
+    spawnSync("git", ["config", "--local", "--unset-all", "core.hooksPath", "^\\.githooks/?$"], {
       cwd,
       stdio: buildInheritedStdio("ignore")
     });
+    spawnSync("git", ["config", "--worktree", "--unset-all", "core.hooksPath", "^\\.githooks/?$"], {
+      cwd,
+      stdio: buildInheritedStdio("ignore")
+    });
+    const effectiveProbe = spawnSync("git", ["config", "--get", "core.hooksPath"], {
+      cwd,
+      encoding: "utf8",
+      stdio: buildInheritedStdio("pipe")
+    });
+    if (effectiveProbe.status !== 0 || effectiveProbe.stdout.trim() !== globalHooksVal) {
+      throw new Error(
+        `Effective git core.hooksPath ('${(effectiveProbe.stdout || "").trim()}') does not match global hooksPath ('${globalHooksVal}').`
+      );
+    }
   } else if (existsSync(join(cwd, ".githooks", "pre-commit"))) {
     execFileSync("git", ["config", "extensions.worktreeConfig", "true"], {
       cwd,

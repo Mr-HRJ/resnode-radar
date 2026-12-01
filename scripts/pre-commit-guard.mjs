@@ -23,6 +23,11 @@ const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 const LOCK_COMPARABLE_DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const VALID_NPM_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const GUARD_SELF_PATHS = new Set(["scripts/pre-commit-guard.mjs", ".githooks/pre-commit", ".githooks/pre-merge-commit"]);
+
+export function shouldRunGuardSelfTests(entries) {
+  return entries.some((e) => GUARD_SELF_PATHS.has(e.path) || Boolean(e.oldPath && GUARD_SELF_PATHS.has(e.oldPath)));
+}
 
 const GIT_LOCAL_ENV_KEYS = new Set([
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -704,12 +709,7 @@ async function runGuard() {
     const stagedNodeTests = [
       ...new Set(entries.filter((e) => e.code !== "D" && isNodeUnitTestPath(e.path)).map((e) => e.path))
     ];
-    const guardSelfTouched = entries.some(
-      (e) =>
-        e.path === "scripts/pre-commit-guard.mjs" ||
-        e.path === ".githooks/pre-commit" ||
-        e.path === ".githooks/pre-merge-commit"
-    );
+    const guardSelfTouched = shouldRunGuardSelfTests(entries);
     const guardTestRel = "scripts/pre-commit-guard.test.mjs";
     if (guardSelfTouched && !stagedNodeTests.includes(guardTestRel) && existsSync(join(tempStageDir, guardTestRel))) {
       stagedNodeTests.push(guardTestRel);

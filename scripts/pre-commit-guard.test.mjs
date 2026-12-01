@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { createSanitizedGitEnv, isForbiddenStagedPath } from "./pre-commit-guard.mjs";
+import { fileURLToPath } from "node:url";
+import { createSanitizedGitEnv, isForbiddenStagedPath, shouldRunGuardSelfTests } from "./pre-commit-guard.mjs";
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("isForbiddenStagedPath blocks sensitive files and local runtime state across subdirectories", () => {
   for (const blocked of [
@@ -66,5 +69,56 @@ test("createSanitizedGitEnv isolates child git init/add from outer GIT_INDEX_FIL
   } finally {
     rmSync(outerRepo, { recursive: true, force: true });
     rmSync(innerRepo, { recursive: true, force: true });
+  }
+});
+
+test("shouldRunGuardSelfTests detects both direct edits and renames of hook entrypoints", () => {
+  assert.equal(
+    shouldRunGuardSelfTests([{ code: "R", oldPath: ".githooks/pre-merge-commit", path: ".githooks/merge-check" }]),
+    true
+  );
+  assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "scripts/pre-commit-guard.mjs" }]), true);
+  assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "apps/web/src/main.js" }]), false);
+});
+
+test("t3-worktree-setup clears --worktree .githooks fallback when migrating to global core.hooksPath", () => {
+  const migRoot = mkdtempSync(join(tmpdir(), "resnode-hook-mig-"));
+  try {
+    const fakeHome = join(migRoot, "home");
+    const fakeRepo = join(migRoot, "repo");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(fakeRepo, ".githooks"), { recursive: true });
+    for (const h of ["pre-commit", "pre-merge-commit"]) {
+      const hp = join(fakeRepo, ".githooks", h);
+      writeFileSync(hp, "#!/bin/sh\nexit 0\n", "utf8");
+      chmodSync(hp, 0o755);
+    }
+    const isolatedEnv = createSanitizedGitEnv(process.env, {
+      HOME: fakeHome,
+      GIT_CONFIG_NOSYSTEM: "1",
+      T3_TARGET_WORKTREE: fakeRepo
+    });
+    execFileSync("git", ["init", "-q"], { cwd: fakeRepo, env: isolatedEnv });
+
+    const setupScript = join(repoRoot, "scripts", "t3-worktree-setup.mjs");
+    execFileSync(process.execPath, [setupScript, "--maps-only"], { cwd: fakeRepo, env: isolatedEnv, stdio: "ignore" });
+    const beforeScope = execFileSync("git", ["config", "--show-scope", "--get", "core.hooksPath"], {
+      cwd: fakeRepo,
+      env: isolatedEnv,
+      encoding: "utf8"
+    }).trim();
+    assert.equal(beforeScope, "worktree\t.githooks");
+
+    const globalHooksDir = join(migRoot, "global-hooks");
+    execFileSync("git", ["config", "--global", "core.hooksPath", globalHooksDir], { cwd: fakeRepo, env: isolatedEnv });
+    execFileSync(process.execPath, [setupScript, "--maps-only"], { cwd: fakeRepo, env: isolatedEnv, stdio: "ignore" });
+    const afterScope = execFileSync("git", ["config", "--show-scope", "--get", "core.hooksPath"], {
+      cwd: fakeRepo,
+      env: isolatedEnv,
+      encoding: "utf8"
+    }).trim();
+    assert.equal(afterScope, `global\t${globalHooksDir}`);
+  } finally {
+    rmSync(migRoot, { recursive: true, force: true });
   }
 });
