@@ -23,7 +23,13 @@ const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 const LOCK_COMPARABLE_DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const VALID_NPM_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const GUARD_SELF_PATHS = new Set(["scripts/pre-commit-guard.mjs", ".githooks/pre-commit", ".githooks/pre-merge-commit"]);
+const GUARD_SELF_PATHS = new Set([
+  "scripts/pre-commit-guard.mjs",
+  "scripts/t3-worktree-setup.mjs",
+  "scripts/nightly-audit.mjs",
+  ".githooks/pre-commit",
+  ".githooks/pre-merge-commit"
+]);
 
 export function shouldRunGuardSelfTests(entries) {
   return entries.some((e) => GUARD_SELF_PATHS.has(e.path) || Boolean(e.oldPath && GUARD_SELF_PATHS.has(e.oldPath)));
@@ -71,11 +77,54 @@ export function createSanitizedGitEnv(baseEnv = process.env, extra = {}) {
   return { ...clean, ...extra };
 }
 
+const VERIFY_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "SHELL",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "PNPM_HOME",
+  "NPM_CONFIG_CACHE",
+  "npm_config_cache",
+  "COREPACK_HOME",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "PLAYWRIGHT_BROWSERS_PATH"
+];
+
+export function createCleanVerifyEnv(baseEnv = process.env, extra = {}) {
+  const clean = { CI: "1" };
+  for (const key of VERIFY_ENV_ALLOWLIST) {
+    const val = baseEnv?.[key];
+    if (typeof val === "string" && !GIT_LOCAL_ENV_KEYS.has(key)) {
+      clean[key] = val;
+    }
+  }
+  return { ...clean, ...extra };
+}
+
 export function isForbiddenStagedPath(relPath) {
   if (!relPath) return false;
   const norm = relPath.replace(/\\/g, "/");
   const base = posix.basename(norm);
   if (/^\.env(?:$|\.(?!example$|sample$|template$).+)/i.test(base) || base === ".env.") return true;
+  if (/^\.dev\.vars(?:$|\.(?!example$|sample$|template$).+)/i.test(base) || base === ".dev.vars.") return true;
   if (/\.(?:pem|key)$/i.test(base) || /^id_(?:rsa|ed25519)(?:$|\.)/i.test(base)) return true;
   if (/^\.local(?:\/|$)/.test(norm) || norm === "docs/server-connection.md") return true;
   if (/^data\/.*\.(?:sqlite.*|lock)$/i.test(norm)) return true;
@@ -591,11 +640,20 @@ async function runGuard() {
         if (entry.code !== "D" && isForbiddenStagedPath(entry.path)) {
           fail(`Refusing to commit sensitive or local runtime file: ${entry.path}`);
         }
+        if (entry.oldPath && isForbiddenStagedPath(entry.oldPath)) {
+          fail(`Refusing to rename or copy sensitive or local runtime file: ${entry.oldPath} -> ${entry.path}`);
+        }
       }
 
-    const fullDiff = git(["diff", "--cached", "-U0", "--no-ext-diff"]);
+    const scannablePaths = [
+      ...new Set(entries.filter((e) => e.code !== "D" && !isForbiddenStagedPath(e.path)).map((e) => e.path))
+    ];
+    const fullDiff =
+      scannablePaths.length > 0
+        ? git(["diff", "--cached", "--no-renames", "-U0", "--no-ext-diff", "--", ...scannablePaths])
+        : "";
     const secretContentRe =
-      /^\+(?!\+\+).*(?:BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY|\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|AKIA[0-9A-Z]{16}|sk-(?:proj|live|svcacct)-[A-Za-z0-9_-]{24,}|sk-ant-(?:[A-Za-z0-9]+-)*[A-Za-z0-9_-]{24,}|sbp_[a-f0-9]{40})\b)/m;
+      /^\+(?!\+\+).*(?:BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY|\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|AKIA[0-9A-Z]{16}|sk-(?:proj|live|svcacct)-[A-Za-z0-9_-]{24,}|sk-ant-(?:[A-Za-z0-9]+-)*[A-Za-z0-9_-]{24,}|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{24,}|\d{8,10}:AA[A-Za-z0-9_-]{33})\b|postgres(?:ql)?:\/\/[^/\s:@]+:(?![^@\s]*(?:password|pass|placeholder|example|changeme|xxx|\$\{|<))[^@\s]{8,}@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal|postgres|db)\b)[^\s/"']+)/m;
     if (secretContentRe.test(fullDiff)) {
       fail("Private key or high-confidence API/cloud credential detected in staged diff.");
     }
@@ -690,7 +748,7 @@ async function runGuard() {
       }
     }
 
-    const safeEnv = createSanitizedGitEnv(process.env);
+    const safeEnv = createCleanVerifyEnv(process.env);
 
     if (!snapshotReady) {
       rmSync(stageModules, { recursive: true, force: true });

@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createSanitizedGitEnv, isForbiddenStagedPath, shouldRunGuardSelfTests } from "./pre-commit-guard.mjs";
+import {
+  createCleanVerifyEnv,
+  createSanitizedGitEnv,
+  isForbiddenStagedPath,
+  shouldRunGuardSelfTests
+} from "./pre-commit-guard.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -78,7 +83,23 @@ test("shouldRunGuardSelfTests detects both direct edits and renames of hook entr
     true
   );
   assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "scripts/pre-commit-guard.mjs" }]), true);
+  assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "scripts/t3-worktree-setup.mjs" }]), true);
+  assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "scripts/nightly-audit.mjs" }]), true);
   assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "apps/web/src/main.js" }]), false);
+  assert.equal(isForbiddenStagedPath(".dev.vars"), true);
+  assert.equal(isForbiddenStagedPath(".dev.vars.example"), false);
+
+  const cleanVerify = createCleanVerifyEnv({
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: process.env.HOME || "/tmp",
+    ADMIN_TOKEN: "fixture-admin-token-do-not-forward",
+    DATABASE_URL: "postgresql://user:example@example.com:5432/radar",
+    GIT_INDEX_FILE: "/tmp/outer-idx"
+  });
+  assert.equal("ADMIN_TOKEN" in cleanVerify, false);
+  assert.equal("DATABASE_URL" in cleanVerify, false);
+  assert.equal("GIT_INDEX_FILE" in cleanVerify, false);
+  assert.equal(cleanVerify.CI, "1");
 });
 
 test("t3-worktree-setup clears --worktree .githooks fallback without mutating caller XDG_CONFIG_HOME and global hook blocks pre-commit rename", () => {

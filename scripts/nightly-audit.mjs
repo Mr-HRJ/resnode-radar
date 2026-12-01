@@ -35,6 +35,33 @@ const ENV_ALLOWLIST = [
   "T3_AUDIT_LOCK_ID"
 ];
 
+const KNOWN_DATA_ONLY_PATHS = new Set(["data/products.json", "data/fx.json"]);
+
+function validateFxSnapshot(worktreeRoot) {
+  const fxPath = join(worktreeRoot, "data", "fx.json");
+  const fx = JSON.parse(readFileSync(fxPath, "utf8"));
+  const rates = fx?.rates;
+  const allPositiveFinite =
+    rates &&
+    typeof rates === "object" &&
+    !Array.isArray(rates) &&
+    Object.keys(rates).length > 0 &&
+    Object.values(rates).every((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
+  if (
+    !fx ||
+    typeof fx !== "object" ||
+    fx.base !== "CNY" ||
+    typeof fx.date !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(fx.date) ||
+    !allPositiveFinite ||
+    typeof rates.USD !== "number" ||
+    typeof rates.EUR !== "number" ||
+    rates.CNY !== 1
+  ) {
+    throw new Error(`Invalid data/fx.json schema in nightly audit: ${fxPath}`);
+  }
+}
+
 const FLOCK_EXEC_NB_PY = [
   "import fcntl, os, sys",
   "lock_path, *cmd = sys.argv[1:]",
@@ -334,7 +361,7 @@ try {
     mode = "short-circuit-unchanged";
   } else if (checkIsAncestorStrict(prevSha, pinnedSha)) {
     const allTouchedPaths = diffPathsBothSidesNul(`${prevSha}..${pinnedSha}`);
-    codeChangedFiles = allTouchedPaths.filter((f) => !f.startsWith("data/"));
+    codeChangedFiles = allTouchedPaths.filter((f) => !KNOWN_DATA_ONLY_PATHS.has(f));
     mode = codeChangedFiles.length === 0 ? "short-circuit-data-only" : "full-delta";
   } else if (checkIsAncestorStrict(pinnedSha, prevSha)) {
     throw new Error(
@@ -345,7 +372,7 @@ try {
     diverged = true;
     reviewBaseSha = mergeBaseSha;
     const allTouchedPaths = diffPathsBothSidesNul(`${reviewBaseSha}..${pinnedSha}`);
-    codeChangedFiles = allTouchedPaths.filter((f) => !f.startsWith("data/"));
+    codeChangedFiles = allTouchedPaths.filter((f) => !KNOWN_DATA_ONLY_PATHS.has(f));
     mode = "full-diverged";
   }
 
@@ -373,6 +400,8 @@ try {
   if (!v2Latest?.snapshotId || v2Latest?.fallback === "v1") {
     throw new Error(`Invalid v2 snapshot state in nightly audit: ${JSON.stringify(v2Latest)}`);
   }
+
+  validateFxSnapshot(tempWorktree);
 
   if (mode.startsWith("short-circuit")) {
     execFileSync("npm", ["run", "monitor:validate"], {

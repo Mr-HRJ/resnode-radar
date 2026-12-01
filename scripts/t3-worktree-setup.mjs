@@ -800,6 +800,9 @@ function ensureV2SeedData() {
   if (!needsSeed) {
     try {
       const parsed = JSON.parse(readFileSync(v2Latest, "utf8"));
+      if (parsed?.mode === "v1-fallback") {
+        return "preserved-explicit-v1-fallback";
+      }
       if (!parsed?.snapshotId || parsed?.fallback === "v1") needsSeed = true;
     } catch {
       needsSeed = true;
@@ -865,6 +868,7 @@ function ensureGitHooksConfigured() {
       accessSync(hookPath, constants.X_OK);
     }
   }
+  spawnSync("git", ["config", "--local", "t3.trustRepoHooks", "true"], { cwd, stdio: buildInheritedStdio("ignore") });
 }
 
 function isPortFree(port) {
