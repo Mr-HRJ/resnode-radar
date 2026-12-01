@@ -18,10 +18,64 @@ import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
+const selfPath = fileURLToPath(import.meta.url);
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const LOCK_STAMP_FILE = ".t3-lock-sha256";
 const LOCK_COMPARABLE_DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const VALID_NPM_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
+const GIT_LOCAL_ENV_KEYS = new Set([
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_DIR",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+  "GIT_GRAFT_FILE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_NAMESPACE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_PREFIX",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_SHALLOW_FILE",
+  "GIT_SUPER_PREFIX",
+  "GIT_WORK_TREE"
+]);
+try {
+  const localVars = execFileSync("git", ["rev-parse", "--local-env-vars"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  for (const k of localVars.split(/\r?\n/)) {
+    if (k.trim()) GIT_LOCAL_ENV_KEYS.add(k.trim());
+  }
+} catch {
+  // Static set above covers standard Git repository-local variables
+}
+
+export function createSanitizedGitEnv(baseEnv = process.env, extra = {}) {
+  const clean = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v === undefined || GIT_LOCAL_ENV_KEYS.has(k) || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)) continue;
+    clean[k] = v;
+  }
+  return { ...clean, ...extra };
+}
+
+export function isForbiddenStagedPath(relPath) {
+  if (!relPath) return false;
+  const norm = relPath.replace(/\\/g, "/");
+  const base = posix.basename(norm);
+  if (/^\.env(?:$|\.(?!example$|sample$|template$).+)/i.test(base) || base === ".env.") return true;
+  if (/\.(?:pem|key)$/i.test(base) || /^id_(?:rsa|ed25519)(?:$|\.)/i.test(base)) return true;
+  if (/^\.local(?:\/|$)/.test(norm) || norm === "docs/server-connection.md") return true;
+  if (/^data\/.*\.(?:sqlite.*|lock)$/i.test(norm)) return true;
+  return false;
+}
 
 const ATOMIC_SH_SNAPSHOT_PY = [
   "import fcntl, os, shutil, subprocess, sys, uuid",
@@ -507,33 +561,32 @@ function collectHeadWorkspaceLinks() {
   return wsLinks;
 }
 
-let tempStageDir = null;
+async function runGuard() {
+  let tempStageDir = null;
 
-try {
-  const rawNameStatus = git(["diff", "--cached", "--name-status", "-z"]);
-  if (rawNameStatus) {
-    const tokens = rawNameStatus.split("\0").filter(Boolean);
-    const entries = [];
-    for (let i = 0; i < tokens.length; i += 1) {
-      const status = tokens[i];
-      const code = status[0];
-      if (code === "R" || code === "C") {
-        const oldPath = tokens[++i];
-        const newPath = tokens[++i];
-        entries.push({ code, path: newPath, oldPath });
-      } else {
-        const filePath = tokens[++i];
-        entries.push({ code, path: filePath, oldPath: null });
+  try {
+    const rawNameStatus = git(["diff", "--cached", "--name-status", "-z"]);
+    if (rawNameStatus) {
+      const tokens = rawNameStatus.split("\0").filter(Boolean);
+      const entries = [];
+      for (let i = 0; i < tokens.length; i += 1) {
+        const status = tokens[i];
+        const code = status[0];
+        if (code === "R" || code === "C") {
+          const oldPath = tokens[++i];
+          const newPath = tokens[++i];
+          entries.push({ code, path: newPath, oldPath });
+        } else {
+          const filePath = tokens[++i];
+          entries.push({ code, path: filePath, oldPath: null });
+        }
       }
-    }
 
-    const forbiddenPathRe =
-      /^(\.local\/|docs\/server-connection\.md$|.*\.pem$|.*\.key$|\.env($|\.(?!example$|sample$|template$))|data\/.*\.sqlite|data\/.*\.lock$)/;
-    for (const entry of entries) {
-      if (entry.code !== "D" && forbiddenPathRe.test(entry.path)) {
-        fail(`Refusing to commit sensitive or local runtime file: ${entry.path}`);
+      for (const entry of entries) {
+        if (entry.code !== "D" && isForbiddenStagedPath(entry.path)) {
+          fail(`Refusing to commit sensitive or local runtime file: ${entry.path}`);
+        }
       }
-    }
 
     const fullDiff = git(["diff", "--cached", "-U0", "--no-ext-diff"]);
     const secretContentRe =
@@ -632,26 +685,40 @@ try {
       }
     }
 
+    const safeEnv = createSanitizedGitEnv(process.env);
+
     if (!snapshotReady) {
       rmSync(stageModules, { recursive: true, force: true });
       console.log("[git-guard] Running isolated npm ci for staged lockfile...");
       execFileSync("npm", ["ci", "--prefer-offline", "--no-audit", "--no-fund"], {
         cwd: tempStageDir,
+        env: safeEnv,
         stdio: "inherit"
       });
       linkDeclaredWorkspaces(stageModules, tempStageDir, workspaceItems, retiredWorkspaceMap);
     }
 
     console.log("[git-guard] Verifying materialized staged index tree (npm run check)...");
-    execFileSync("npm", ["run", "check"], { cwd: tempStageDir, stdio: "inherit" });
+    execFileSync("npm", ["run", "check"], { cwd: tempStageDir, env: safeEnv, stdio: "inherit" });
 
-    const stagedNodeTests = entries
-      .filter((e) => e.code !== "D" && isNodeUnitTestPath(e.path))
-      .map((e) => e.path);
+    const stagedNodeTests = [
+      ...new Set(entries.filter((e) => e.code !== "D" && isNodeUnitTestPath(e.path)).map((e) => e.path))
+    ];
+    const guardSelfTouched = entries.some(
+      (e) =>
+        e.path === "scripts/pre-commit-guard.mjs" ||
+        e.path === ".githooks/pre-commit" ||
+        e.path === ".githooks/pre-merge-commit"
+    );
+    const guardTestRel = "scripts/pre-commit-guard.test.mjs";
+    if (guardSelfTouched && !stagedNodeTests.includes(guardTestRel) && existsSync(join(tempStageDir, guardTestRel))) {
+      stagedNodeTests.push(guardTestRel);
+    }
     if (stagedNodeTests.length > 0) {
       console.log(`[git-guard] Running ${stagedNodeTests.length} staged Node test file(s)...`);
       execFileSync(process.execPath, ["--test", ...stagedNodeTests], {
         cwd: tempStageDir,
+        env: safeEnv,
         stdio: "inherit"
       });
     }
@@ -663,19 +730,35 @@ try {
       console.log("[git-guard] Running apps/web Vitest suite...");
       execFileSync("npm", ["--workspace", "@resnode-radar/web", "run", "test"], {
         cwd: tempStageDir,
+        env: safeEnv,
         stdio: "inherit"
       });
     }
+    }
+  } catch (err) {
+    if (err instanceof GuardBlockedError) {
+      console.error(`BLOCKED [git-guard]: ${err.message}`);
+    } else {
+      console.error(`BLOCKED [git-guard]: Verification failed — ${err?.message || err}`);
+    }
+    process.exitCode = 1;
+  } finally {
+    if (tempStageDir) {
+      rmSync(tempStageDir, { recursive: true, force: true });
+    }
   }
-} catch (err) {
-  if (err instanceof GuardBlockedError) {
-    console.error(`BLOCKED [git-guard]: ${err.message}`);
-  } else {
-    console.error(`BLOCKED [git-guard]: Verification failed — ${err?.message || err}`);
-  }
-  process.exitCode = 1;
-} finally {
-  if (tempStageDir) {
-    rmSync(tempStageDir, { recursive: true, force: true });
-  }
+}
+
+const isDirectCli =
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return realpathSync(process.argv[1]) === realpathSync(selfPath);
+    } catch {
+      return resolve(process.argv[1]) === selfPath;
+    }
+  })();
+
+if (isDirectCli) {
+  await runGuard();
 }
