@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -81,12 +81,19 @@ test("shouldRunGuardSelfTests detects both direct edits and renames of hook entr
   assert.equal(shouldRunGuardSelfTests([{ code: "M", oldPath: null, path: "apps/web/src/main.js" }]), false);
 });
 
-test("t3-worktree-setup clears --worktree .githooks fallback when migrating to global core.hooksPath", () => {
+test("t3-worktree-setup clears --worktree .githooks fallback without mutating caller XDG_CONFIG_HOME and global hook blocks pre-commit rename", () => {
   const migRoot = mkdtempSync(join(tmpdir(), "resnode-hook-mig-"));
   try {
     const fakeHome = join(migRoot, "home");
+    const fakeGlobalCfg = join(fakeHome, ".gitconfig");
+    const callerXdgHome = join(migRoot, "caller-xdg");
+    const callerXdgGitCfg = join(callerXdgHome, "git", "config");
     const fakeRepo = join(migRoot, "repo");
     mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(dirname(callerXdgGitCfg), { recursive: true });
+    writeFileSync(callerXdgGitCfg, "[user]\n\tname = Caller\n", "utf8");
+    const callerXdgBefore = readFileSync(callerXdgGitCfg);
+
     mkdirSync(join(fakeRepo, ".githooks"), { recursive: true });
     for (const h of ["pre-commit", "pre-merge-commit"]) {
       const hp = join(fakeRepo, ".githooks", h);
@@ -95,6 +102,8 @@ test("t3-worktree-setup clears --worktree .githooks fallback when migrating to g
     }
     const isolatedEnv = createSanitizedGitEnv(process.env, {
       HOME: fakeHome,
+      XDG_CONFIG_HOME: callerXdgHome,
+      GIT_CONFIG_GLOBAL: fakeGlobalCfg,
       GIT_CONFIG_NOSYSTEM: "1",
       T3_TARGET_WORKTREE: fakeRepo
     });
@@ -118,6 +127,32 @@ test("t3-worktree-setup clears --worktree .githooks fallback when migrating to g
       encoding: "utf8"
     }).trim();
     assert.equal(afterScope, `global\t${globalHooksDir}`);
+    assert.equal(Buffer.compare(callerXdgBefore, readFileSync(callerXdgGitCfg)), 0);
+
+    const machineGlobalHooks = "/Users/haorenjie/.config/git/hooks";
+    if (existsSync(join(machineGlobalHooks, "pre-commit"))) {
+      const hookEnv = {
+        ...isolatedEnv,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com"
+      };
+      execFileSync("git", ["config", "--global", "core.hooksPath", machineGlobalHooks], { cwd: fakeRepo, env: hookEnv });
+      execFileSync("git", ["add", ".githooks/pre-commit", ".githooks/pre-merge-commit"], { cwd: fakeRepo, env: hookEnv });
+      execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "seed hooks"], {
+        cwd: fakeRepo,
+        env: hookEnv
+      });
+      execFileSync("git", ["mv", ".githooks/pre-commit", ".githooks/commit-check"], { cwd: fakeRepo, env: hookEnv });
+      const hookRes = spawnSync("git", ["hook", "run", "pre-commit"], {
+        cwd: fakeRepo,
+        env: hookEnv,
+        encoding: "utf8"
+      });
+      assert.notEqual(hookRes.status, 0);
+      assert.match(hookRes.stderr, /BLOCKED \[global-git-guard\]/);
+    }
   } finally {
     rmSync(migRoot, { recursive: true, force: true });
   }
