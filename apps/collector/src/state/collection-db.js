@@ -24,16 +24,21 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, pid TEXT,
     record TEXT NOT NULL, last_seen TEXT NOT NULL, last_attempt TEXT, last_verified TEXT, last_known_status TEXT);
   CREATE INDEX IF NOT EXISTS products_source ON products(source_id);
+  CREATE INDEX IF NOT EXISTS products_source_last_seen ON products(source_id, last_seen);
+  CREATE INDEX IF NOT EXISTS products_last_seen ON products(last_seen);
   CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, state TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS feeds (id TEXT PRIMARY KEY, state TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS announcements (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, item_key TEXT NOT NULL,
     content_hash TEXT NOT NULL, record TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
     UNIQUE(source_id,item_key));
+  CREATE INDEX IF NOT EXISTS announcements_last_seen ON announcements(last_seen);
   CREATE TABLE IF NOT EXISTS jobs (url TEXT PRIMARY KEY, source_id TEXT NOT NULL, created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', result TEXT);
+  CREATE INDEX IF NOT EXISTS jobs_source_state_updated ON jobs(source_id, state, updated_at);
   CREATE TABLE IF NOT EXISTS runs (started_at TEXT PRIMARY KEY, finished_at TEXT, summary TEXT);
   CREATE TABLE IF NOT EXISTS observations (product_id TEXT NOT NULL, at TEXT NOT NULL, record TEXT NOT NULL,
     source_id TEXT, UNIQUE(product_id,at,record));
+  CREATE INDEX IF NOT EXISTS observations_at ON observations(at);
 `;
 
 function migrateObservationsSchema(db) {
@@ -47,10 +52,22 @@ function migrateObservationsSchema(db) {
       }
     }
   }
+  const indexes = db.prepare("PRAGMA index_list(observations)").all();
+  if (!indexes.some((idx) => idx.name === "observations_product_source")) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS observations_product_source ON observations(product_id, source_id, at DESC);"
+    );
+  }
+  if (!indexes.some((idx) => idx.name === "observations_null_source")) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS observations_null_source ON observations(product_id) WHERE source_id IS NULL;"
+    );
+  }
   // Never blindly backfill observations.source_id from products.source_id, because a
   // pre-upgrade ownership transfer would falsely attribute the prior owner's observations
   // to the new owner. Only backfill rows whose own observation JSON explicitly carries a
   // sourceId; leave unattributed legacy rows with source_id = NULL so readers exclude them.
+  // Because `observations_null_source` is a partial index, normal migrated DBs hit 0 rows in O(1).
   const nullRows = db
     .prepare("SELECT rowid, record FROM observations WHERE source_id IS NULL")
     .all();
@@ -71,12 +88,6 @@ function migrateObservationsSchema(db) {
       }
     }
   }
-  const indexes = db.prepare("PRAGMA index_list(observations)").all();
-  if (!indexes.some((idx) => idx.name === "observations_product_source")) {
-    db.exec(
-      "CREATE INDEX IF NOT EXISTS observations_product_source ON observations(product_id, source_id, at DESC);"
-    );
-  }
 }
 
 function openCollectionDatabase(path, maxAttempts = 20) {
@@ -89,6 +100,8 @@ function openCollectionDatabase(path, maxAttempts = 20) {
       // workers opening a brand-new database wait cleanly instead of failing with SQLITE_BUSY.
       db.exec("PRAGMA busy_timeout = 5000;");
       db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec("PRAGMA temp_store = MEMORY;");
       db.exec(SCHEMA_SQL);
       migrateObservationsSchema(db);
       return db;
@@ -113,8 +126,106 @@ export class CollectionState {
     this.path = path === ":memory:" ? ":memory:" : resolve(path);
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = openCollectionDatabase(path);
+    this.stmts = {
+      getMeta: this.db.prepare("SELECT value FROM meta WHERE key=?"),
+      setMeta: this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"),
+      insertMetaIgnore: this.db.prepare("INSERT OR IGNORE INTO meta VALUES(?,?)"),
+      getProductById: this.db.prepare("SELECT * FROM products WHERE id=?"),
+      getAllProductsLite: this.db.prepare("SELECT id, source_id, record FROM products"),
+      getProductsForSourceSince: this.db.prepare(
+        "SELECT * FROM products WHERE source_id=? AND last_seen>=?"
+      ),
+      getProductsForSourceExactLastSeen: this.db.prepare(
+        "SELECT * FROM products WHERE source_id=? AND last_seen=?"
+      ),
+      getProductPidsForSource: this.db.prepare(
+        "SELECT id, pid, last_attempt FROM products WHERE source_id=? AND pid IS NOT NULL"
+      ),
+      upsertProduct: this.db.prepare(
+        `INSERT INTO products VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      source_id=excluded.source_id,pid=excluded.pid,record=excluded.record,last_seen=excluded.last_seen,
+      last_attempt=CASE WHEN products.source_id=excluded.source_id THEN coalesce(excluded.last_attempt,products.last_attempt) ELSE excluded.last_attempt END,
+      last_verified=excluded.last_verified,last_known_status=excluded.last_known_status`
+      ),
+      hasAttributedObs: this.db.prepare(
+        "SELECT 1 FROM observations WHERE product_id=? AND source_id=? LIMIT 1"
+      ),
+      deleteOtherOwnerObs: this.db.prepare(
+        "DELETE FROM observations WHERE product_id=? AND (source_id IS NULL OR source_id!=?)"
+      ),
+      insertObs: this.db.prepare(
+        "INSERT OR IGNORE INTO observations (product_id, at, record, source_id) VALUES(?,?,?,?)"
+      ),
+      recentObsTopK: this.db.prepare(
+        `SELECT product_id, at, record FROM (
+           SELECT o.product_id, o.at, o.record, o.rowid AS rid,
+                  ROW_NUMBER() OVER (PARTITION BY o.product_id ORDER BY o.at DESC, o.rowid DESC) AS rn
+           FROM observations o
+           INNER JOIN products p ON p.id = o.product_id
+           WHERE o.source_id IS NOT NULL AND o.source_id = p.source_id
+         ) WHERE rn <= ?
+         ORDER BY product_id, at DESC, rid DESC`
+      ),
+      previewObsTopK: this.db.prepare(
+        `SELECT product_id, source_id, at, record, current_owner FROM (
+           SELECT o.product_id, o.source_id, o.at, o.record, o.rowid AS rid, p.source_id AS current_owner,
+                  ROW_NUMBER() OVER (PARTITION BY o.product_id, o.source_id ORDER BY o.at DESC, o.rowid DESC) AS rn
+           FROM observations o
+           LEFT JOIN products p ON p.id = o.product_id
+           WHERE o.source_id IS NOT NULL
+         ) WHERE rn <= ?
+         ORDER BY product_id, at DESC, rid DESC`
+      ),
+      getObsForProductSource: this.db.prepare(
+        `SELECT at, record FROM observations
+         WHERE product_id = ? AND source_id = ?
+         ORDER BY at DESC, rowid DESC`
+      ),
+      getSourceState: this.db.prepare("SELECT state FROM sources WHERE id=?"),
+      getAllSources: this.db.prepare("SELECT id, state FROM sources ORDER BY id"),
+      upsertSourceState: this.db.prepare(
+        "INSERT INTO sources VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state"
+      ),
+      getJobsForSource: this.db.prepare("SELECT * FROM jobs WHERE source_id=?"),
+      getAllJobs: this.db.prepare("SELECT * FROM jobs"),
+      getAllJobResults: this.db.prepare("SELECT url, result FROM jobs"),
+      getPendingJobs: this.db.prepare(
+        "SELECT * FROM jobs WHERE source_id=? AND state IN ('pending','blocked','unmatched') ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, updated_at LIMIT 30"
+      ),
+      upsertJob: this.db.prepare(
+        `INSERT INTO jobs(url,source_id,created_at,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(url) DO UPDATE SET source_id=excluded.source_id,updated_at=excluded.updated_at,state='pending',result=NULL`
+      ),
+      updateJobResult: this.db.prepare("UPDATE jobs SET state=?,updated_at=?,result=? WHERE url=?"),
+      getFeedState: this.db.prepare("SELECT state FROM feeds WHERE id=?"),
+      getAllFeeds: this.db.prepare("SELECT id,state FROM feeds ORDER BY id"),
+      upsertFeedState: this.db.prepare(
+        "INSERT INTO feeds VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state"
+      ),
+      getAnnouncement: this.db.prepare(
+        "SELECT * FROM announcements WHERE source_id=? AND item_key=?"
+      ),
+      getAnnouncementsSince: this.db.prepare(
+        "SELECT source_id, item_key, record, first_seen, last_seen FROM announcements WHERE last_seen>=?"
+      ),
+      upsertAnnouncement: this.db.prepare(
+        `INSERT INTO announcements VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id,item_key) DO UPDATE SET
+      content_hash=excluded.content_hash,record=excluded.record,last_seen=excluded.last_seen`
+      ),
+      upsertRun: this.db.prepare("INSERT OR REPLACE INTO runs VALUES(?,?,?)"),
+      deleteRunsBefore: this.db.prepare("DELETE FROM runs WHERE started_at<?"),
+      deleteAnnouncementsBefore: this.db.prepare("DELETE FROM announcements WHERE last_seen<?"),
+      deleteJobsBefore: this.db.prepare("DELETE FROM jobs WHERE updated_at<?"),
+      deleteObservationsBefore: this.db.prepare("DELETE FROM observations WHERE at<?"),
+      deleteProductsBefore: this.db.prepare("DELETE FROM products WHERE last_seen<?")
+    };
   }
   close() {
+    try {
+      this.db.exec("PRAGMA optimize;");
+    } catch {
+      // ignore optimize failure on read-only or closed handles
+    }
     this.db.close();
   }
   transaction(action) {
@@ -133,7 +244,7 @@ export class CollectionState {
     }
   }
   isSeeded() {
-    return Boolean(this.db.prepare("SELECT value FROM meta WHERE key='seeded'").get());
+    return Boolean(this.stmts.getMeta.get("seeded"));
   }
   activeSeedOverlay(seedPlan = null) {
     return seedPlan && !this.isSeeded() ? seedPlan : null;
@@ -143,7 +254,7 @@ export class CollectionState {
     if (overlay?.productsById?.has(id)) {
       return overlay.productsById.get(id);
     }
-    return this.db.prepare("SELECT * FROM products WHERE id=?").get(id) ?? null;
+    return this.stmts.getProductById.get(id) ?? null;
   }
   hasAttributedObservation(productId, sourceId, seedPlan = null) {
     if (!productId || !sourceId) return false;
@@ -152,17 +263,11 @@ export class CollectionState {
     if (seedObs?.some((obs) => obs.source_id === sourceId)) {
       return true;
     }
-    return Boolean(
-      this.db
-        .prepare("SELECT 1 FROM observations WHERE product_id=? AND source_id=? LIMIT 1")
-        .get(productId, sourceId)
-    );
+    return Boolean(this.stmts.hasAttributedObs.get(productId, sourceId));
   }
   getProductsForSourceSince(sourceId, cutoff, seedPlan = null) {
     const byId = new Map();
-    for (const row of this.db
-      .prepare("SELECT * FROM products WHERE source_id=? AND last_seen>=?")
-      .all(sourceId, cutoff)) {
+    for (const row of this.stmts.getProductsForSourceSince.all(sourceId, cutoff)) {
       byId.set(row.id, row);
     }
     const overlay = this.activeSeedOverlay(seedPlan);
@@ -186,8 +291,7 @@ export class CollectionState {
       if (!product(row)) continue;
       const plan = this.planProduct(row, row.fetchedAt, true, virtualSeed);
       const w = plan.write;
-      const existing =
-        productsById.get(w.id) ?? this.db.prepare("SELECT * FROM products WHERE id=?").get(w.id);
+      const existing = productsById.get(w.id) ?? this.stmts.getProductById.get(w.id);
       const lastAttempt =
         existing && existing.source_id === w.sourceId
           ? (w.lastAttempt ?? existing.last_attempt)
@@ -226,9 +330,13 @@ export class CollectionState {
   seedUnlocked(payload) {
     if (this.isSeeded()) return;
     for (const row of payload?.products ?? []) {
-      if (product(row)) this.saveProduct(row, row.fetchedAt, true);
+      if (!product(row)) continue;
+      // Preserve rows already committed by a real crawl so their exact last_seen
+      // timestamp is never overwritten with an older v1 fetchedAt from seedPayload.
+      if (this.stmts.getProductById.get(row.id)) continue;
+      this.saveProduct(row, row.fetchedAt, true);
     }
-    this.db.prepare("INSERT OR IGNORE INTO meta VALUES('seeded','1')").run();
+    this.stmts.insertMetaIgnore.run("seeded", "1");
   }
   seed(payload) {
     if (this.isSeeded()) return;
@@ -308,36 +416,25 @@ export class CollectionState {
     const w = plan.write;
     // Always purge observations owned by a different source (or untagged legacy rows)
     // when writing a product so ownership transfers never bleed prior-owner history.
-    this.db
-      .prepare("DELETE FROM observations WHERE product_id=? AND (source_id IS NULL OR source_id!=?)")
-      .run(w.id, w.sourceId);
+    this.stmts.deleteOtherOwnerObs.run(w.id, w.sourceId);
     if (plan.observation) {
-      this.db
-        .prepare("INSERT OR IGNORE INTO observations (product_id, at, record, source_id) VALUES(?,?,?,?)")
-        .run(
-          plan.observation.productId,
-          plan.observation.at,
-          plan.observation.summaryJson,
-          plan.observation.sourceId ?? w.sourceId
-        );
-    }
-    this.db
-      .prepare(
-        `INSERT INTO products VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-      source_id=excluded.source_id,pid=excluded.pid,record=excluded.record,last_seen=excluded.last_seen,
-      last_attempt=CASE WHEN products.source_id=excluded.source_id THEN coalesce(excluded.last_attempt,products.last_attempt) ELSE excluded.last_attempt END,
-      last_verified=excluded.last_verified,last_known_status=excluded.last_known_status`
-      )
-      .run(
-        w.id,
-        w.sourceId,
-        w.pid,
-        w.recordJson,
-        w.seenAt,
-        w.lastAttempt,
-        w.verifiedAt,
-        w.lastKnownStatus
+      this.stmts.insertObs.run(
+        plan.observation.productId,
+        plan.observation.at,
+        plan.observation.summaryJson,
+        plan.observation.sourceId ?? w.sourceId
       );
+    }
+    this.stmts.upsertProduct.run(
+      w.id,
+      w.sourceId,
+      w.pid,
+      w.recordJson,
+      w.seenAt,
+      w.lastAttempt,
+      w.verifiedAt,
+      w.lastKnownStatus
+    );
     return plan.record;
   }
   saveProduct(row, seenAt, seed = false) {
@@ -345,7 +442,7 @@ export class CollectionState {
   }
   knownOrderUrlsBySource(seedPlan = null) {
     const rowsById = new Map();
-    for (const row of this.db.prepare("SELECT id, source_id, record FROM products").all()) {
+    for (const row of this.stmts.getAllProductsLite.all()) {
       rowsById.set(row.id, row);
     }
     const overlay = this.activeSeedOverlay(seedPlan);
@@ -365,19 +462,78 @@ export class CollectionState {
     return out;
   }
   sourceState(id) {
-    return parse(this.db.prepare("SELECT state FROM sources WHERE id=?").get(id)?.state);
+    return parse(this.stmts.getSourceState.get(id)?.state);
   }
   due(id, at) {
     return !(Date.parse(this.sourceState(id)?.cooldownUntil) > Date.parse(at));
+  }
+  getProductsForSourceExactLastSeen(sourceId, exactLastSeen, seedPlan = null) {
+    const byId = new Map();
+    for (const row of this.stmts.getProductsForSourceExactLastSeen.all(sourceId, exactLastSeen)) {
+      byId.set(row.id, row);
+    }
+    const overlay = this.activeSeedOverlay(seedPlan);
+    if (overlay?.productsById) {
+      for (const row of overlay.productsById.values()) {
+        if (row.source_id === sourceId && row.last_seen === exactLastSeen) {
+          byId.set(row.id, row);
+        } else if (byId.has(row.id) && (row.source_id !== sourceId || row.last_seen !== exactLastSeen)) {
+          byId.delete(row.id);
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+  reusableProductsForSource(source, cycleAt, { announcementPlan = null, seedPlan = null } = {}) {
+    const intervalMin = Number(source?.pollIntervalMinutes);
+    if (!Number.isFinite(intervalMin) || intervalMin <= 20) return null;
+    const prior = this.sourceState(source.id);
+    if (!prior || prior.status !== "ok" || !prior.lastSuccessAt) return null;
+    const expectedIds = Array.isArray(prior._lastSuccessProductIds)
+      ? prior._lastSuccessProductIds.filter((id) => typeof id === "string" && id.length > 0)
+      : null;
+    if (!expectedIds || expectedIds.length === 0) return null;
+    const lastOkMs = Date.parse(prior.lastSuccessAt);
+    const cycleMs = Date.parse(cycleAt);
+    if (!Number.isFinite(lastOkMs) || !Number.isFinite(cycleMs)) return null;
+    const intervalMs = Math.round(intervalMin * 60_000);
+    // Allow a 60s jitter grace so a source due at the current 20m boundary crawls on time.
+    if (cycleMs < lastOkMs || cycleMs - lastOkMs >= intervalMs - 60_000) return null;
+    if (this.pendingJobs(source.id, announcementPlan).length > 0) return null;
+    // Match the exact committed batch membership (_lastSuccessProductIds + last_seen === lastSuccessAt)
+    // directly from SQLite so even same-millisecond overlapping runs can NEVER resurrect dropped plans.
+    const expectedIdSet = new Set(expectedIds);
+    const cachedRows = this.stmts.getProductsForSourceExactLastSeen
+      .all(source.id, prior.lastSuccessAt)
+      .filter((row) => expectedIdSet.has(row.id));
+    if (cachedRows.length !== expectedIdSet.size) return null;
+    const records = [];
+    let hasVerifiedRecord = false;
+    for (const old of cachedRows) {
+      const parsed = parse(old.record);
+      if (!parsed || !product(parsed) || parsed.raw?.historical) continue;
+      if (parsed.verification?.state === "verified" && known(parsed)) {
+        hasVerifiedRecord = true;
+      }
+      records.push({
+        ...parsed,
+        fetchedAt: cycleAt,
+        observedAt: parsed.observedAt || old.last_seen,
+        raw: {
+          ...(parsed.raw && typeof parsed.raw === "object" ? parsed.raw : {}),
+          reusedFromCache: true
+        }
+      });
+    }
+    if (!hasVerifiedRecord || records.length !== expectedIdSet.size) return null;
+    return { records, prior, nextDueAt: iso(lastOkMs + intervalMs) };
   }
   priorityPids(id, announcementPlan = null, seedPlan = null) {
     const queued = this.pendingJobs(id, announcementPlan)
       .map((job) => new URL(job.url).searchParams.get("pid"))
       .filter(Boolean);
     const byId = new Map();
-    for (const row of this.db
-      .prepare("SELECT id, pid, last_attempt FROM products WHERE source_id=? AND pid IS NOT NULL")
-      .all(id)) {
+    for (const row of this.stmts.getProductPidsForSource.all(id)) {
       byId.set(row.id, row);
     }
     const overlay = this.activeSeedOverlay(seedPlan);
@@ -401,32 +557,33 @@ export class CollectionState {
   }
   jobsForSource(id, announcementPlan = null) {
     if (!announcementPlan?.enqueuedJobs?.length) {
-      return this.db.prepare("SELECT * FROM jobs WHERE source_id=?").all(id);
+      return this.stmts.getJobsForSource.all(id);
     }
     const byUrl = new Map();
-    for (const row of this.db.prepare("SELECT * FROM jobs").all()) {
+    for (const row of this.stmts.getJobsForSource.all(id)) {
       byUrl.set(row.url, row);
     }
     for (const job of announcementPlan.enqueuedJobs) {
-      const existing = byUrl.get(job.url);
-      byUrl.set(job.url, {
-        url: job.url,
-        source_id: job.sourceId,
-        created_at: existing?.created_at ?? job.at,
-        updated_at: job.at,
-        state: "pending",
-        result: null
-      });
+      if (job.sourceId === id) {
+        const existing = byUrl.get(job.url);
+        byUrl.set(job.url, {
+          url: job.url,
+          source_id: job.sourceId,
+          created_at: existing?.created_at ?? job.at,
+          updated_at: job.at,
+          state: "pending",
+          result: null
+        });
+      } else {
+        // Job ownership reassigned to a different source in this announcement plan.
+        byUrl.delete(job.url);
+      }
     }
-    return [...byUrl.values()].filter((row) => row.source_id === id);
+    return [...byUrl.values()];
   }
   pendingJobs(id, announcementPlan = null) {
     if (!announcementPlan?.enqueuedJobs?.length) {
-      return this.db
-        .prepare(
-          "SELECT * FROM jobs WHERE source_id=? AND state IN ('pending','blocked','unmatched') ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, updated_at LIMIT 30"
-        )
-        .all(id);
+      return this.stmts.getPendingJobs.all(id);
     }
     return this.jobsForSource(id, announcementPlan)
       .filter((job) => ["pending", "blocked", "unmatched"].includes(job.state))
@@ -439,20 +596,86 @@ export class CollectionState {
       .slice(0, 30);
   }
   enqueue(url, sourceId, at) {
-    this.db
-      .prepare(
-        `INSERT INTO jobs(url,source_id,created_at,updated_at) VALUES(?,?,?,?)
-      ON CONFLICT(url) DO UPDATE SET source_id=excluded.source_id,updated_at=excluded.updated_at,state='pending',result=NULL`
-      )
-      .run(url, sourceId, at, at);
+    this.stmts.upsertJob.run(url, sourceId, at, at);
   }
   planSource(
     source,
     records,
     attemptedAt,
     cycleAt,
-    { skipped = false, includeHistory = true, announcementPlan = null, seedPlan = null } = {}
+    {
+      skipped = false,
+      reusedFromCache = false,
+      durationMs = null,
+      includeHistory = true,
+      announcementPlan = null,
+      seedPlan = null
+    } = {}
   ) {
+    if (reusedFromCache) {
+      const prior = this.sourceState(source.id);
+      const intervalMin = Number(source?.pollIntervalMinutes);
+      const lastOkMs = Date.parse(prior?.lastSuccessAt || attemptedAt);
+      const nextMs =
+        Number.isFinite(intervalMin) && intervalMin > 20 && Number.isFinite(lastOkMs)
+          ? lastOkMs + Math.round(intervalMin * 60_000)
+          : Date.parse(cycleAt) + 20 * 60_000;
+      const health = prior
+        ? { ...prior, nextAttemptAt: iso(nextMs), cooldownUntil: null }
+        : {
+            id: source.id,
+            provider: source.provider,
+            status: "ok",
+            lastAttemptAt: attemptedAt,
+            lastSuccessAt: attemptedAt,
+            nextAttemptAt: iso(nextMs),
+            cooldownUntil: null,
+            failureStreak: 0,
+            error: null,
+            products: records.filter(product).length,
+            collection: records.find((p) => p.collection)?.collection ?? null
+          };
+      const current = [...records];
+      if (includeHistory) {
+        const ids = new Set(current.map((r) => r.id));
+        const cutoff = iso(Date.parse(attemptedAt) - 7 * 86_400_000);
+        for (const old of this.getProductsForSourceSince(source.id, cutoff, seedPlan)) {
+          if (ids.has(old.id)) continue;
+          const row = parse(old.record);
+          current.push({
+            ...row,
+            fetchedAt: cycleAt,
+            status: "unknown",
+            statusLabel: "历史资料·本轮未核验",
+            stockCount: null,
+            evidence: "保留历史套餐资料；本轮未取得有效结果，当前库存无法确认。",
+            error: null,
+            verification: {
+              ...row.verification,
+              state: "historical",
+              priceKind: "historical",
+              observedAt: old.last_seen,
+              attemptedAt: row.verification?.attemptedAt ?? null
+            },
+            raw: { ...row.raw, historical: true, referencePrice: true, inventoryChecked: false },
+            collection: {
+              ...row.collection,
+              failedPages: Math.max(1, row.collection?.failedPages || 0),
+              retainedHistory: true
+            }
+          });
+        }
+      }
+      return {
+        sourceId: source.id,
+        skipped: true,
+        reusedFromCache: true,
+        health,
+        records: current,
+        productPlans: [],
+        jobWrites: []
+      };
+    }
     records = records.map((row) =>
       !product(row) && this.getProductRow(row.id, seedPlan)
         ? { ...row, id: `${row.id}:diagnostic`, diagnostic: true }
@@ -465,6 +688,10 @@ export class CollectionState {
     const failure = failures[0];
     const streak = skipped ? (prior?.failureStreak ?? 0) : failure ? (prior?.failureStreak ?? 0) + 1 : 0;
     const limited = failure && (failure.status === "blocked" || failure.httpStatus === 429);
+    const pollIntervalMin =
+      Number.isFinite(Number(source?.pollIntervalMinutes)) && Number(source?.pollIntervalMinutes) > 20
+        ? Math.round(Number(source.pollIntervalMinutes))
+        : 20;
     let nextMs = Date.parse(attemptedAt) + 20 * 60_000;
     if (limited) {
       nextMs = Date.parse(attemptedAt) + Math.min(120, 20 * 2 ** Math.min(streak - 1, 3)) * 60_000;
@@ -474,6 +701,11 @@ export class CollectionState {
         nextMs = Math.max(nextMs, Date.parse(attempt.retryAfterAt));
       }
     }
+    const measuredDurationMs =
+      Number.isFinite(durationMs) && durationMs >= 0
+        ? Math.round(durationMs)
+        : prior?.lastDurationMs ?? null;
+    const successProductIds = !skipped && !failure ? records.filter(product).map((r) => r.id) : null;
     const health = skipped
       ? prior
       : {
@@ -482,12 +714,20 @@ export class CollectionState {
           status: failure ? (records.some(product) ? "partial" : failure.status) : "ok",
           lastAttemptAt: attemptedAt,
           lastSuccessAt: failure ? (prior?.lastSuccessAt ?? null) : attemptedAt,
-          nextAttemptAt: limited ? iso(nextMs) : iso(Date.parse(cycleAt) + 20 * 60_000),
+          nextAttemptAt: limited
+            ? iso(nextMs)
+            : iso(Date.parse(cycleAt) + (failure ? 20 : pollIntervalMin) * 60_000),
           cooldownUntil: limited ? iso(nextMs) : null,
           failureStreak: streak,
           error: failure?.error || failure?.evidence || null,
           products: records.filter(product).length,
-          collection: records.find((p) => p.collection)?.collection ?? null
+          collection: records.find((p) => p.collection)?.collection ?? null,
+          ...(measuredDurationMs !== null ? { lastDurationMs: measuredDurationMs } : {}),
+          ...(successProductIds !== null
+            ? { _lastSuccessProductIds: successProductIds }
+            : Array.isArray(prior?._lastSuccessProductIds)
+              ? { _lastSuccessProductIds: prior._lastSuccessProductIds }
+              : {})
         };
 
     const productPlans = [];
@@ -571,19 +811,18 @@ export class CollectionState {
   applySourcePlan(plan) {
     if (!plan) return;
     if (!plan.skipped && plan.health) {
-      this.db
-        .prepare(
-          "INSERT INTO sources VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state"
-        )
-        .run(plan.sourceId, JSON.stringify(plan.health));
+      this.stmts.upsertSourceState.run(plan.sourceId, JSON.stringify(plan.health));
     }
     for (const productPlan of plan.productPlans ?? []) {
       this.writeProductPlan(productPlan);
     }
     for (const jobWrite of plan.jobWrites ?? []) {
-      this.db
-        .prepare("UPDATE jobs SET state=?,updated_at=?,result=? WHERE url=?")
-        .run(jobWrite.state, jobWrite.updatedAt, JSON.stringify(jobWrite.result), jobWrite.url);
+      this.stmts.updateJobResult.run(
+        jobWrite.state,
+        jobWrite.updatedAt,
+        JSON.stringify(jobWrite.result),
+        jobWrite.url
+      );
     }
   }
   saveSource(source, records, attemptedAt, cycleAt, { skipped = false } = {}) {
@@ -595,82 +834,108 @@ export class CollectionState {
   }
   recordCommittedPublishUnlocked(publishMeta) {
     if (!publishMeta?.snapshotId || !publishMeta?.v1Sha256) return;
-    this.db
-      .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-      .run(
-        "last_committed_publish",
-        JSON.stringify({
-          snapshotId: publishMeta.snapshotId,
-          v1Sha256: publishMeta.v1Sha256,
-          snapshotSha256: publishMeta.snapshotSha256 ?? null,
-          generatedAt: publishMeta.generatedAt ?? null,
-          committedAt: new Date().toISOString()
-        })
-      );
+    this.stmts.setMeta.run(
+      "last_committed_publish",
+      JSON.stringify({
+        snapshotId: publishMeta.snapshotId,
+        v1Sha256: publishMeta.v1Sha256,
+        snapshotSha256: publishMeta.snapshotSha256 ?? null,
+        generatedAt: publishMeta.generatedAt ?? null,
+        committedAt: new Date().toISOString()
+      })
+    );
   }
   lastCommittedPublish() {
-    return parse(
-      this.db.prepare("SELECT value FROM meta WHERE key='last_committed_publish'").get()?.value
-    );
+    return parse(this.stmts.getMeta.get("last_committed_publish")?.value);
   }
   commitBatch(
     plans,
-    { startedAt = null, summary = null, announcementPlan = null, seedPayload = null, publishMeta = null } = {}
+    {
+      startedAt = null,
+      summary = null,
+      announcementPlan = null,
+      seedPayload = null,
+      publishMeta = null,
+      onInsideTransaction = null
+    } = {}
   ) {
-    return this.transaction(() => {
-      const seenProductIds = new Set();
-      for (const plan of plans ?? []) {
-        for (const p of plan?.productPlans ?? []) {
-          const id = p.write.id;
-          if (seenProductIds.has(id)) {
-            throw new Error(`Refusing to commit duplicate product id across sources: ${id}`);
+    const effectivePublishMeta =
+      publishMeta && publishMeta.snapshotId && publishMeta.v1Sha256
+        ? publishMeta
+        : summary && typeof summary === "object" && summary.snapshotId && summary.v1Sha256
+          ? {
+              snapshotId: summary.snapshotId,
+              v1Sha256: summary.v1Sha256,
+              snapshotSha256: summary.snapshotSha256 ?? null,
+              generatedAt: startedAt ?? null
+            }
+          : null;
+    // Enforce crash/power-loss durability (PRAGMA synchronous = FULL) whenever committing
+    // a 2PC publish batch linked to `.pending-commit.json` (`state_committed`), then restore NORMAL.
+    const needsFullSync = Boolean(effectivePublishMeta);
+    if (needsFullSync) {
+      this.db.exec("PRAGMA synchronous = FULL;");
+    }
+    try {
+      return this.transaction(() => {
+        if (typeof onInsideTransaction === "function") {
+          onInsideTransaction(this.db);
+        }
+        const seenProductIds = new Set();
+        for (const plan of plans ?? []) {
+          for (const p of plan?.productPlans ?? []) {
+            const id = p.write.id;
+            if (seenProductIds.has(id)) {
+              throw new Error(`Refusing to commit duplicate product id across sources: ${id}`);
+            }
+            seenProductIds.add(id);
           }
-          seenProductIds.add(id);
+        }
+        if (seedPayload?.products?.length) {
+          this.seedUnlocked(seedPayload);
+        }
+        if (announcementPlan) {
+          this.applyAnnouncementPlanUnlocked(announcementPlan);
+        }
+        for (const plan of plans ?? []) {
+          this.applySourcePlan(plan);
+        }
+        if (effectivePublishMeta) {
+          this.recordCommittedPublishUnlocked(effectivePublishMeta);
+        }
+        if (startedAt && summary) {
+          const runSummary = effectivePublishMeta
+            ? {
+                ...summary,
+                snapshotId: effectivePublishMeta.snapshotId,
+                v1Sha256: effectivePublishMeta.v1Sha256
+              }
+            : summary;
+          this.finishRunUnlocked(startedAt, runSummary);
+        }
+      });
+    } finally {
+      if (needsFullSync) {
+        try {
+          this.db.exec("PRAGMA synchronous = NORMAL;");
+        } catch {
+          // ignore restore failure if handle closed
         }
       }
-      if (seedPayload?.products?.length) {
-        this.seedUnlocked(seedPayload);
-      }
-      if (announcementPlan) {
-        this.applyAnnouncementPlanUnlocked(announcementPlan);
-      }
-      for (const plan of plans ?? []) {
-        this.applySourcePlan(plan);
-      }
-      const effectivePublishMeta =
-        publishMeta && publishMeta.snapshotId && publishMeta.v1Sha256
-          ? publishMeta
-          : summary && typeof summary === "object" && summary.snapshotId && summary.v1Sha256
-            ? {
-                snapshotId: summary.snapshotId,
-                v1Sha256: summary.v1Sha256,
-                snapshotSha256: summary.snapshotSha256 ?? null,
-                generatedAt: startedAt ?? null
-              }
-            : null;
-      if (effectivePublishMeta) {
-        this.recordCommittedPublishUnlocked(effectivePublishMeta);
-      }
-      if (startedAt && summary) {
-        const runSummary = effectivePublishMeta
-          ? {
-              ...summary,
-              snapshotId: effectivePublishMeta.snapshotId,
-              v1Sha256: effectivePublishMeta.v1Sha256
-            }
-          : summary;
-        this.finishRunUnlocked(startedAt, runSummary);
-      }
-    });
+    }
   }
   sourceHealth(activeSourceIds = null) {
     const allowed = activeSourceIds ? new Set(activeSourceIds) : null;
-    return this.db
-      .prepare("SELECT id, state FROM sources ORDER BY id")
+    return this.stmts.getAllSources
       .all()
       .filter((r) => !allowed || allowed.has(r.id))
       .map((r) => parse(r.state))
-      .filter((state) => state && (!allowed || allowed.has(state.id)));
+      .filter((state) => state && (!allowed || allowed.has(state.id)))
+      .map((state) => {
+        if (!Object.hasOwn(state, "_lastSuccessProductIds")) return state;
+        const { _lastSuccessProductIds: _internal, ...publicState } = state;
+        return publicState;
+      });
   }
   previewSourceHealth(plans = [], activeSourceIds = null) {
     const allowed = activeSourceIds ? new Set(activeSourceIds) : null;
@@ -679,36 +944,74 @@ export class CollectionState {
       byId.set(state.id, state);
     }
     for (const plan of plans) {
-      if (!plan || plan.skipped || !plan.health) continue;
+      if (!plan || (plan.skipped && !plan.reusedFromCache) || !plan.health) continue;
       if (allowed && !allowed.has(plan.sourceId)) continue;
-      byId.set(plan.sourceId, plan.health);
+      const { _lastSuccessProductIds: _internal, ...publicHealth } = plan.health;
+      byId.set(plan.sourceId, publicHealth);
     }
     return [...byId.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([, state]) => state);
   }
   recentObservationsByProduct(limitPerProduct = 10) {
+    const safeLimit = Math.max(1, Math.floor(Number(limitPerProduct) || 10));
+    const windowLimit = Math.max(safeLimit * 4, safeLimit + 16);
     const out = new Map();
-    const rows = this.db
-      .prepare(
-        `SELECT o.product_id, o.at, o.record
-         FROM observations o
-         INNER JOIN products p ON p.id = o.product_id
-         WHERE o.source_id IS NOT NULL AND o.source_id = p.source_id
-         ORDER BY o.at DESC`
-      )
-      .all();
+    const seenByProduct = new Map();
+    const rawCountByProduct = new Map();
+    const ownerByProduct = new Map();
+    const rows = this.stmts.recentObsTopK.all(windowLimit);
     for (const r of rows) {
-      const list = out.get(r.product_id) || [];
-      if (list.length < limitPerProduct) {
-        const parsed = parse(r.record);
-        if (parsed) list.push({ at: r.at, ...parsed });
+      rawCountByProduct.set(r.product_id, (rawCountByProduct.get(r.product_id) || 0) + 1);
+      const parsed = parse(r.record);
+      if (!parsed) continue;
+      let list = out.get(r.product_id);
+      if (list && list.length >= safeLimit) continue;
+      const entry = { at: r.at, ...parsed };
+      const key = JSON.stringify(entry);
+      let seen = seenByProduct.get(r.product_id);
+      if (!seen) {
+        seen = new Set();
+        seenByProduct.set(r.product_id, seen);
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!list) {
+        list = [];
         out.set(r.product_id, list);
+      }
+      list.push(entry);
+    }
+    // If a product filled the SQL window with whitespace-duplicate JSON rows and still has < safeLimit
+    // unique entries, refill cleanly using the (product_id, source_id, at DESC) index.
+    for (const [productId, rawCount] of rawCountByProduct.entries()) {
+      const list = out.get(productId) || [];
+      if (rawCount < windowLimit || list.length >= safeLimit) continue;
+      let owner = ownerByProduct.get(productId);
+      if (owner === undefined) {
+        owner = this.stmts.getProductById.get(productId)?.source_id ?? null;
+        ownerByProduct.set(productId, owner);
+      }
+      if (!owner) continue;
+      const seen = seenByProduct.get(productId) || new Set();
+      seenByProduct.set(productId, seen);
+      if (!out.has(productId)) out.set(productId, list);
+      for (const extra of this.stmts.getObsForProductSource.all(productId, owner)) {
+        if (list.length >= safeLimit) break;
+        const parsed = parse(extra.record);
+        if (!parsed) continue;
+        const entry = { at: extra.at, ...parsed };
+        const key = JSON.stringify(entry);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push(entry);
       }
     }
     return out;
   }
   previewRecentObservationsByProduct(plans = [], limitPerProduct = 10, seedPlan = null) {
+    const safeLimit = Math.max(1, Math.floor(Number(limitPerProduct) || 10));
+    const windowLimit = Math.max(safeLimit * 4, safeLimit + 16);
     const plannedOwnerByProduct = new Map();
     for (const plan of plans ?? []) {
       for (const productPlan of plan?.productPlans ?? []) {
@@ -720,32 +1023,65 @@ export class CollectionState {
 
     const overlay = this.activeSeedOverlay(seedPlan);
     const out = new Map();
-    const addEntry = (productId, entry) => {
-      const existing = out.get(productId) || [];
-      const dup = existing.some(
-        (item) => item.at === entry.at && JSON.stringify(item) === JSON.stringify(entry)
-      );
-      if (dup) return;
-      const merged = [entry, ...existing]
+    const seenKeysByProduct = new Map();
+    const rawCountByOwnerGroup = new Map();
+    const addEntry = (productId, entry, { preferIncomingOnTie = true } = {}) => {
+      const dedupeKey = JSON.stringify(entry);
+      let seenKeys = seenKeysByProduct.get(productId);
+      if (!seenKeys) {
+        seenKeys = new Set();
+        seenKeysByProduct.set(productId, seenKeys);
+      }
+      if (seenKeys.has(dedupeKey)) return;
+      seenKeys.add(dedupeKey);
+      const existing = out.get(productId);
+      if (!existing) {
+        out.set(productId, [entry]);
+        return;
+      }
+      // Rows from indexed SQLite query arrive in (at DESC, rowid DESC) order: append older ties cleanly.
+      if (
+        !preferIncomingOnTie &&
+        existing.length < safeLimit &&
+        String(existing[existing.length - 1].at) >= String(entry.at)
+      ) {
+        existing.push(entry);
+        return;
+      }
+      if (!preferIncomingOnTie && existing.length >= safeLimit && String(existing[existing.length - 1].at) >= String(entry.at)) {
+        return;
+      }
+      const combined = preferIncomingOnTie ? [entry, ...existing] : [...existing, entry];
+      const merged = combined
         .sort((a, b) => String(b.at).localeCompare(String(a.at)))
-        .slice(0, limitPerProduct);
+        .slice(0, safeLimit);
       out.set(productId, merged);
     };
 
-    const rows = this.db
-      .prepare(
-        `SELECT o.product_id, o.source_id, o.at, o.record, p.source_id AS current_owner
-         FROM observations o
-         LEFT JOIN products p ON p.id = o.product_id
-         ORDER BY o.at DESC`
-      )
-      .all();
+    // Bounded top-K per (product_id, source_id) ordered by (at DESC, rowid DESC), with automatic
+    // per-product indexed refill whenever whitespace-equivalent JSON duplicates fill the window.
+    const rows = this.stmts.previewObsTopK.all(windowLimit);
     for (const r of rows) {
       const seedOwner = overlay?.productsById?.get(r.product_id)?.source_id ?? null;
       const effectiveOwner = plannedOwnerByProduct.get(r.product_id) ?? seedOwner ?? r.current_owner;
       if (!effectiveOwner || !r.source_id || r.source_id !== effectiveOwner) continue;
+      const groupKey = `${r.product_id}\0${r.source_id}`;
+      rawCountByOwnerGroup.set(groupKey, (rawCountByOwnerGroup.get(groupKey) || 0) + 1);
       const parsed = parse(r.record);
-      if (parsed) addEntry(r.product_id, { at: r.at, ...parsed });
+      if (parsed) addEntry(r.product_id, { at: r.at, ...parsed }, { preferIncomingOnTie: false });
+    }
+
+    for (const [groupKey, rawCount] of rawCountByOwnerGroup.entries()) {
+      if (rawCount < windowLimit) continue;
+      const sepIdx = groupKey.indexOf("\0");
+      const productId = groupKey.slice(0, sepIdx);
+      const sourceId = groupKey.slice(sepIdx + 1);
+      if ((out.get(productId)?.length || 0) >= safeLimit) continue;
+      for (const extra of this.stmts.getObsForProductSource.all(productId, sourceId)) {
+        if ((out.get(productId)?.length || 0) >= safeLimit) break;
+        const parsed = parse(extra.record);
+        if (parsed) addEntry(productId, { at: extra.at, ...parsed }, { preferIncomingOnTie: false });
+      }
     }
 
     if (overlay?.observationsByProduct) {
@@ -756,7 +1092,7 @@ export class CollectionState {
         for (const r of seedObsList) {
           if (!r.source_id || r.source_id !== effectiveOwner) continue;
           const parsed = parse(r.record);
-          if (parsed) addEntry(productId, { at: r.at, ...parsed });
+          if (parsed) addEntry(productId, { at: r.at, ...parsed }, { preferIncomingOnTie: true });
         }
       }
     }
@@ -768,18 +1104,16 @@ export class CollectionState {
         const effectiveOwner = plannedOwnerByProduct.get(obs.productId);
         const obsSourceId = obs.sourceId ?? productPlan?.write?.sourceId ?? plan?.sourceId ?? null;
         if (effectiveOwner && obsSourceId && obsSourceId !== effectiveOwner) continue;
-        addEntry(obs.productId, { at: obs.at, ...obs.parsedSummary });
+        addEntry(obs.productId, { at: obs.at, ...obs.parsedSummary }, { preferIncomingOnTie: true });
       }
     }
     return out;
   }
   feedState(id) {
-    return parse(this.db.prepare("SELECT state FROM feeds WHERE id=?").get(id)?.state);
+    return parse(this.stmts.getFeedState.get(id)?.state);
   }
   saveFeed(id, state) {
-    this.db
-      .prepare("INSERT INTO feeds VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state")
-      .run(id, JSON.stringify(state));
+    this.stmts.upsertFeedState.run(id, JSON.stringify(state));
   }
   planAnnouncement(
     source,
@@ -790,9 +1124,7 @@ export class CollectionState {
     const old =
       previousAnnouncement !== undefined
         ? previousAnnouncement
-        : this.db
-            .prepare("SELECT * FROM announcements WHERE source_id=? AND item_key=?")
-            .get(source.id, item.key);
+        : this.stmts.getAnnouncement.get(source.id, item.key);
     const oldRecord = old
       ? typeof old.record === "string"
         ? parse(old.record)
@@ -829,20 +1161,15 @@ export class CollectionState {
     };
   }
   writeAnnouncementPlan(write) {
-    this.db
-      .prepare(
-        `INSERT INTO announcements VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id,item_key) DO UPDATE SET
-      content_hash=excluded.content_hash,record=excluded.record,last_seen=excluded.last_seen`
-      )
-      .run(
-        write.id,
-        write.sourceId,
-        write.itemKey,
-        write.contentHash,
-        typeof write.record === "string" ? write.record : JSON.stringify(write.record),
-        write.firstSeenAt,
-        write.lastSeenAt
-      );
+    this.stmts.upsertAnnouncement.run(
+      write.id,
+      write.sourceId,
+      write.itemKey,
+      write.contentHash,
+      typeof write.record === "string" ? write.record : JSON.stringify(write.record),
+      write.firstSeenAt,
+      write.lastSeenAt
+    );
   }
   applyAnnouncementPlanUnlocked(announcementPlan) {
     if (!announcementPlan) return;
@@ -874,9 +1201,7 @@ export class CollectionState {
     const allowed = activeSourceIds ? new Set(activeSourceIds) : null;
     const cutoff = iso(Date.parse(at) - 30 * 86_400_000);
     const byKey = new Map();
-    for (const row of this.db
-      .prepare("SELECT source_id, item_key, record, first_seen, last_seen FROM announcements WHERE last_seen>=?")
-      .all(cutoff)) {
+    for (const row of this.stmts.getAnnouncementsSince.all(cutoff)) {
       byKey.set(`${row.source_id}\0${row.item_key}`, {
         record: parse(row.record),
         firstSeen: row.first_seen,
@@ -892,6 +1217,11 @@ export class CollectionState {
         firstSeen: existing?.firstSeen ?? write.firstSeenAt,
         lastSeen: write.lastSeenAt
       });
+    }
+    // Preload job results once to eliminate N+1 per-candidate queries.
+    const jobsByUrl = new Map();
+    for (const job of this.stmts.getAllJobResults.all()) {
+      jobsByUrl.set(job.url, job);
     }
     const plannedEnqueued = new Set((announcementPlan?.enqueuedJobs ?? []).map((j) => j.url));
     const items = [...byKey.values()]
@@ -910,7 +1240,7 @@ export class CollectionState {
               if (plannedEnqueued.has(c.url)) {
                 return { state: "pending", message: "等待目录及 SKU 核验" };
               }
-              const job = this.db.prepare("SELECT result FROM jobs WHERE url=?").get(c.url);
+              const job = jobsByUrl.get(c.url);
               return (
                 parse(job?.result) ||
                 (job
@@ -927,7 +1257,7 @@ export class CollectionState {
       );
 
     const feedsById = new Map();
-    for (const { id, state } of this.db.prepare("SELECT id,state FROM feeds ORDER BY id").all()) {
+    for (const { id, state } of this.stmts.getAllFeeds.all()) {
       feedsById.set(id, parse(state));
     }
     for (const feed of announcementPlan?.feeds ?? []) {
@@ -954,17 +1284,13 @@ export class CollectionState {
     return this.announcementPayload(at, activeSourceIds, pendingJobResults, announcementPlan);
   }
   finishRunUnlocked(startedAt, summary) {
-    this.db
-      .prepare("INSERT OR REPLACE INTO runs VALUES(?,?,?)")
-      .run(startedAt, new Date().toISOString(), JSON.stringify(summary));
+    this.stmts.upsertRun.run(startedAt, new Date().toISOString(), JSON.stringify(summary));
     const cutoff = iso(Date.parse(startedAt) - 30 * 86_400_000);
-    this.db.prepare("DELETE FROM runs WHERE started_at<?").run(cutoff);
-    this.db.prepare("DELETE FROM announcements WHERE last_seen<?").run(cutoff);
-    this.db.prepare("DELETE FROM jobs WHERE updated_at<?").run(cutoff);
-    this.db.prepare("DELETE FROM observations WHERE at<?").run(cutoff);
-    this.db
-      .prepare("DELETE FROM products WHERE last_seen<?")
-      .run(iso(Date.parse(startedAt) - 7 * 86_400_000));
+    this.stmts.deleteRunsBefore.run(cutoff);
+    this.stmts.deleteAnnouncementsBefore.run(cutoff);
+    this.stmts.deleteJobsBefore.run(cutoff);
+    this.stmts.deleteObservationsBefore.run(cutoff);
+    this.stmts.deleteProductsBefore.run(iso(Date.parse(startedAt) - 7 * 86_400_000));
   }
   finishRun(startedAt, summary) {
     this.transaction(() => this.finishRunUnlocked(startedAt, summary));

@@ -1608,6 +1608,17 @@ function preflightCommitTargets(outDir, stagedFiles) {
   }
 }
 
+function isUnchangedRegularFile(targetPath, expectedContent) {
+  try {
+    const st = lstatSync(targetPath);
+    if (!st.isFile() || (st.mode & 0o7777) !== 0o644) return false;
+    if (st.size !== Buffer.byteLength(expectedContent, "utf8")) return false;
+    return readFileSync(targetPath, "utf8") === expectedContent;
+  } catch {
+    return false;
+  }
+}
+
 function prepareStagedSeoCommit(
   outDir,
   stagedFiles,
@@ -1631,6 +1642,7 @@ function prepareStagedSeoCommit(
   let pinnedOutDir = null;
   const committed = [];
   const createdDirs = [];
+  const changedFiles = new Map();
   let state = "prepared"; // "prepared" | "committed" | "finalized" | "aborted"
 
   const isPinnedOutDirIntact = () => {
@@ -1738,15 +1750,24 @@ function prepareStagedSeoCommit(
     preflightCommitTargets(resolvedOutDir, stagedFiles);
     assertPinnedOutDir("before staging");
 
-    stageDir = mkdtempSync(join(resolvedOutDir, ".seo-staging-"));
-    stageDirStat = lstatSync(stageDir);
-    backupDir = mkdtempSync(join(resolvedOutDir, ".seo-backup-"));
-    backupDirStat = lstatSync(backupDir);
-
-    // Phase 1: Materialize all staged files in temp staging dir before touching any target in outDir.
+    // Diff-write optimization: skip staging & swapping files whose on-disk content is already byte-identical.
     for (const [relPath, content] of stagedFiles.entries()) {
-      assertPinnedOutDir("during staging");
-      writePageFile(stageDir, relPath, content);
+      if (!isUnchangedRegularFile(join(resolvedOutDir, relPath), content)) {
+        changedFiles.set(relPath, content);
+      }
+    }
+
+    if (changedFiles.size > 0) {
+      stageDir = mkdtempSync(join(resolvedOutDir, ".seo-staging-"));
+      stageDirStat = lstatSync(stageDir);
+      backupDir = mkdtempSync(join(resolvedOutDir, ".seo-backup-"));
+      backupDirStat = lstatSync(backupDir);
+
+      // Phase 1: Materialize only changed staged files in temp staging dir before touching any target in outDir.
+      for (const [relPath, content] of changedFiles.entries()) {
+        assertPinnedOutDir("during staging");
+        writePageFile(stageDir, relPath, content);
+      }
     }
     assertPinnedOutDir("after staging");
   } catch (err) {
@@ -1818,7 +1839,7 @@ function prepareStagedSeoCommit(
     // any mid-swap or cross-target error can restore every previously swapped file losslessly.
     try {
       assertPinnedOutDir("before commit");
-      for (const relPath of stagedFiles.keys()) {
+      for (const relPath of changedFiles.keys()) {
         assertPinnedOutDir("during commit");
         if (typeof beforeEachSwap === "function") {
           beforeEachSwap();
@@ -3908,6 +3929,9 @@ export function refreshLiveGeoFiles(
       preflightTargetFile(dest);
     }
     for (const { dest, body } of geoTargets) {
+      if (isUnchangedRegularFile(dest, body)) {
+        continue;
+      }
       const tmp = `${dest}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, body, "utf8");
       chmodSync(tmp, 0o644);

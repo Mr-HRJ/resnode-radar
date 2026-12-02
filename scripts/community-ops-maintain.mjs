@@ -24,7 +24,9 @@ import {
   acquireStateLock,
   beijingDayKey,
   broadcastSnapshotEvents,
-  formatTelegramPublicDailyDigest
+  formatTelegramPublicDailyDigest,
+  mergeLegacyTelegramStateIfNeeded,
+  resolveDaemonStateDir
 } from "../apps/collector/src/notify/telegram-broadcaster.js";
 import { validateMonitorPayload } from "../apps/collector/src/validate.js";
 import { estimateXWeightedLength, generateSocialDigest } from "./generate-social-digest.mjs";
@@ -169,7 +171,7 @@ function isPathInsideDir(baseDir, candidatePath) {
   return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-function resolveEffectiveQrFilePath(rawUrl, { rootDir, qrDir }) {
+function resolveEffectiveQrFilePath(rawUrl, { rootDir, qrDir, dataDir = null }) {
   const val = String(rawUrl || "").trim();
   if (!val) return { kind: "invalid", path: null };
   if (/^https?:\/\//i.test(val)) return { kind: "remote", path: val };
@@ -212,7 +214,8 @@ function resolveEffectiveQrFilePath(rawUrl, { rootDir, qrDir }) {
   if (decodedPathname.startsWith("/data/community/")) {
     const rel = decodedPathname.slice("/data/community/".length);
     if (!rel || rel.endsWith("/")) return { kind: "invalid", path: null };
-    const baseDir = resolve(rootDir, "data/community");
+    const effectiveDataDir = dataDir ? resolve(dataDir) : resolve(rootDir, "data");
+    const baseDir = resolve(effectiveDataDir, "community");
     const candidate = resolve(baseDir, rel);
     if (!isPathInsideDir(baseDir, candidate)) return { kind: "invalid", path: null };
     return { kind: "local", path: candidate };
@@ -230,13 +233,18 @@ function resolveEffectiveQrFilePath(rawUrl, { rootDir, qrDir }) {
 
 export function auditEffectiveCommunityQrs({
   rootDir = projectRoot,
+  dataDir = null,
   qrDir = join(rootDir, "apps/web/public/community"),
-  communityConfigPath = join(rootDir, "data/community/config.json"),
+  communityConfigPath = null,
   qrWarnAgeDays = 5.5,
   qrMaxAgeDays = 7.0,
   nowMs = Date.now(),
   decodeQr = null
 } = {}) {
+  const effectiveDataDir = dataDir ? resolve(dataDir) : resolve(rootDir, "data");
+  communityConfigPath = communityConfigPath
+    ? resolve(communityConfigPath)
+    : join(effectiveDataDir, "community/config.json");
   const errors = [];
   const warnings = [];
   const wechatQrs = [];
@@ -315,7 +323,7 @@ export function auditEffectiveCommunityQrs({
   };
 
   for (const slot of activeSlots) {
-    const resolved = resolveEffectiveQrFilePath(slot.url, { rootDir, qrDir });
+    const resolved = resolveEffectiveQrFilePath(slot.url, { rootDir, qrDir, dataDir: effectiveDataDir });
     if (resolved.kind === "remote") {
       const redactedQrUrl = redactUrlForDiagnostics(slot.url);
       errors.push(`Remote WeChat QR URL cannot be offline-verified for slot ${slot.slotKey}: ${redactedQrUrl}`);
@@ -519,6 +527,10 @@ function readBroadcasterStateForForce(stateFilePath) {
         typeof raw?.lastDailyBriefDay === "string" ? raw.lastDailyBriefDay : null,
       lastPublicDigestDay:
         typeof raw?.lastPublicDigestDay === "string" ? raw.lastPublicDigestDay : null,
+      legacyScalarPublicDigestDay:
+        typeof raw?.legacyScalarPublicDigestDay === "string"
+          ? raw.legacyScalarPublicDigestDay
+          : null,
       lastPublicDigestDays: perTarget
     };
   } catch {
@@ -527,6 +539,7 @@ function readBroadcasterStateForForce(stateFilePath) {
       pushedEventIds: [],
       lastDailyBriefDay: null,
       lastPublicDigestDay: null,
+      legacyScalarPublicDigestDay: null,
       lastPublicDigestDays: {}
     };
   }
@@ -626,7 +639,7 @@ async function forceSendPublicTelegramDigest(
     const lastPublicDigestDays = { ...priorState.lastPublicDigestDays };
     const persistProgress = () => {
       lock.assertOwned();
-      writeAtomicBroadcasterState(stateFilePath, {
+      const stateRecord = {
         schemaVersion: 1,
         updatedAt: new Date(liveNowMs).toISOString(),
         eventBaselineInitialized: priorState.eventBaselineInitialized,
@@ -634,7 +647,11 @@ async function forceSendPublicTelegramDigest(
         lastDailyBriefDay: priorState.lastDailyBriefDay,
         lastPublicDigestDay,
         lastPublicDigestDays
-      });
+      };
+      if (priorState.legacyScalarPublicDigestDay) {
+        stateRecord.legacyScalarPublicDigestDay = priorState.legacyScalarPublicDigestDay;
+      }
+      writeAtomicBroadcasterState(stateFilePath, stateRecord);
     };
 
     let publicDigestSent = false;
@@ -710,6 +727,7 @@ async function forceSendPublicTelegramDigest(
 
 function loadRuntimeAffiliateOverridesForOps({
   rootDir = projectRoot,
+  dataDir = null,
   affiliateOverrides = null,
   affiliateOverridesPath = null,
   env = process.env
@@ -733,11 +751,13 @@ function loadRuntimeAffiliateOverridesForOps({
   }
   const envPath = String(env?.AFFILIATE_OVERRIDES_PATH || "").trim();
   const affiliateOverridesExplicit = Boolean(trimmedOptionPath || envPath);
-  const candidatePath = trimmedOptionPath
+  const effectiveDataDir = dataDir ? resolve(dataDir) : resolve(rootDir, "data");
+  const legacyRootCandidatePath = join(resolve(rootDir), DEFAULT_RUNTIME_OVERRIDES_REL);
+  let candidatePath = trimmedOptionPath
     ? resolve(trimmedOptionPath)
     : envPath
       ? resolve(envPath)
-      : join(rootDir, DEFAULT_RUNTIME_OVERRIDES_REL);
+      : join(effectiveDataDir, "community/affiliate-overrides.json");
 
   if (affiliateOverridesExplicit) {
     let st;
@@ -769,19 +789,38 @@ function loadRuntimeAffiliateOverridesForOps({
     raw = readFileSync(candidatePath, "utf8");
   } catch (err) {
     if (!affiliateOverridesExplicit && err?.code === "ENOENT") {
-      return { overrides: null, error: null };
-    }
-    if (affiliateOverridesExplicit && (err?.code === "ENOENT" || err?.code === "ENOTDIR")) {
+      if (candidatePath !== legacyRootCandidatePath) {
+        candidatePath = legacyRootCandidatePath;
+        try {
+          raw = readFileSync(candidatePath, "utf8");
+        } catch (fallbackErr) {
+          if (fallbackErr?.code === "ENOENT") {
+            return { overrides: null, error: null };
+          }
+          const errClass =
+            typeof fallbackErr?.code === "string"
+              ? fallbackErr.code
+              : fallbackErr?.name || "ReadError";
+          return {
+            overrides: null,
+            error: `Failed to read runtime affiliate overrides at ${candidatePath} (${errClass})`
+          };
+        }
+      } else {
+        return { overrides: null, error: null };
+      }
+    } else if (affiliateOverridesExplicit && (err?.code === "ENOENT" || err?.code === "ENOTDIR")) {
       return {
         overrides: null,
         error: `Configured runtime affiliate overrides file not found: ${candidatePath}`
       };
+    } else {
+      const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
+      return {
+        overrides: null,
+        error: `Failed to read runtime affiliate overrides at ${candidatePath} (${errClass})`
+      };
     }
-    const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
-    return {
-      overrides: null,
-      error: `Failed to read runtime affiliate overrides at ${candidatePath} (${errClass})`
-    };
   }
   let parsed;
   try {
@@ -804,10 +843,11 @@ function loadRuntimeAffiliateOverridesForOps({
 
 export async function runCommunityOpsMaintenance({
   rootDir = projectRoot,
-  inputPath = join(rootDir, "data/products.json"),
-  socialOutDir = join(rootDir, "data/social"),
+  dataDir = null,
+  inputPath = null,
+  socialOutDir = null,
   qrDir = join(rootDir, "apps/web/public/community"),
-  communityConfigPath = join(rootDir, "data/community/config.json"),
+  communityConfigPath = null,
   affiliateOverrides = null,
   affiliateOverridesPath = null,
   siteOrigin = process.env.SITE_ORIGIN || "https://vpsld.com",
@@ -823,9 +863,49 @@ export async function runCommunityOpsMaintenance({
   adminChatId = process.env.TG_ADMIN_CHAT_ID || "",
   jsonOnly = false,
   nowMs = Date.now(),
+  env = process.env,
+  stateDir = null,
   decodeQr = null,
   fetchImpl = globalThis.fetch
 } = {}) {
+  const configuredDataDir =
+    typeof dataDir === "string" && dataDir.trim()
+      ? dataDir.trim()
+      : typeof env?.MONITOR_DATA_DIR === "string" && env.MONITOR_DATA_DIR.trim()
+        ? env.MONITOR_DATA_DIR.trim()
+        : null;
+  const resolvedOpsDataDir = configuredDataDir
+    ? resolve(rootDir, configuredDataDir)
+    : join(resolve(rootDir), "data");
+  const isSubsetMode = Boolean(String(env?.MONITOR_ONLY || "").trim());
+  inputPath = inputPath ? resolve(inputPath) : join(resolvedOpsDataDir, "products.json");
+  socialOutDir = socialOutDir ? resolve(socialOutDir) : join(resolvedOpsDataDir, "social");
+  communityConfigPath = communityConfigPath
+    ? resolve(communityConfigPath)
+    : join(resolvedOpsDataDir, "community/config.json");
+
+  if (pushTgDigest && isSubsetMode) {
+    return {
+      ok: false,
+      date: null,
+      snapshotGeneratedAt: null,
+      snapshotAgeMs: null,
+      activeAffiliates: 0,
+      wechatQrCount: 0,
+      expectedQrCount: 0,
+      wechatQrs: [],
+      xPostZhWeight: null,
+      xPostEnWeight: null,
+      socialFiles: null,
+      telegramResult: null,
+      broadcastSkippedReason: "subset_mode",
+      warnings: [],
+      errors: [
+        "Refusing to push Telegram daily digest while MONITOR_ONLY subset mode is configured"
+      ]
+    };
+  }
+
   const warnings = [];
   const errors = [];
 
@@ -833,8 +913,10 @@ export async function runCommunityOpsMaintenance({
   const { overrides: effectiveAffiliateOverrides, error: overridesError } =
     loadRuntimeAffiliateOverridesForOps({
       rootDir,
+      dataDir: resolvedOpsDataDir,
       affiliateOverrides,
-      affiliateOverridesPath
+      affiliateOverridesPath,
+      env
     });
   let affiliateOverridesValid = !overridesError;
   if (overridesError) {
@@ -922,6 +1004,7 @@ export async function runCommunityOpsMaintenance({
   // 2. Audit effective runtime/bundled WeChat QR assets, duplicate detection, and manifest integrity/expiry
   const qrAudit = auditEffectiveCommunityQrs({
     rootDir,
+    dataDir: resolvedOpsDataDir,
     qrDir,
     communityConfigPath,
     qrWarnAgeDays,
@@ -1068,7 +1151,12 @@ export async function runCommunityOpsMaintenance({
       String(channelId || "").trim() || String(groupId || "").trim()
     );
     const hasAdminOnly = Boolean(String(adminChatId || "").trim()) && !hasPublicDestination;
-    if (!String(botToken || "").trim()) {
+    if (isSubsetMode) {
+      broadcastSkippedReason = "subset_mode";
+      errors.push(
+        "Refusing to push Telegram daily digest while MONITOR_ONLY subset mode is configured"
+      );
+    } else if (!String(botToken || "").trim()) {
       broadcastSkippedReason = "missing_bot_token";
       errors.push("Missing TG_BOT_TOKEN for --push-tg-digest");
     } else if (!hasPublicDestination) {
@@ -1082,34 +1170,51 @@ export async function runCommunityOpsMaintenance({
       const broadcastLogger = jsonOnly
         ? { log() {}, warn() {}, error: (...args) => console.error(...args) }
         : console;
-      const broadcastStateDir = join(resolve(rootDir), "data/state");
-      telegramResult = forcePublicDigest
-        ? await forceSendPublicTelegramDigest(payload, {
-            stateDir: broadcastStateDir,
-            botToken,
-            channelId,
-            groupId,
-            siteOrigin,
-            nowMs: commonSnapshotNowMs,
-            affiliateOverrides: effectiveAffiliateOverrides,
-            logger: broadcastLogger,
-            fetchImpl
-          })
-        : await broadcastSnapshotEvents(payload, {
-            stateDir: broadcastStateDir,
-            botToken,
-            channelId,
-            groupId,
-            adminChatId,
-            publicDailyDigest: true,
-            digestOnly: true,
-            forcePublicDigest: false,
-            siteOrigin,
-            nowMs: commonSnapshotNowMs,
-            affiliateOverrides: effectiveAffiliateOverrides,
-            logger: broadcastLogger,
-            fetchImpl
-          });
+      const broadcastStateDir = stateDir
+        ? resolve(rootDir, stateDir)
+        : resolveDaemonStateDir(rootDir, resolvedOpsDataDir, env);
+      if (!stateDir) {
+        try {
+          await mergeLegacyTelegramStateIfNeeded(
+            [join(resolvedOpsDataDir, "state"), join(resolve(rootDir), "data", "state")],
+            broadcastStateDir
+          );
+        } catch (migErr) {
+          broadcastSkippedReason = "state_migration_error";
+          errors.push(
+            `Failed to migrate legacy Telegram dedupe state into ${broadcastStateDir}: ${migErr?.message || migErr}`
+          );
+        }
+      }
+      if (!broadcastSkippedReason) {
+        telegramResult = forcePublicDigest
+          ? await forceSendPublicTelegramDigest(payload, {
+              stateDir: broadcastStateDir,
+              botToken,
+              channelId,
+              groupId,
+              siteOrigin,
+              nowMs: commonSnapshotNowMs,
+              affiliateOverrides: effectiveAffiliateOverrides,
+              logger: broadcastLogger,
+              fetchImpl
+            })
+          : await broadcastSnapshotEvents(payload, {
+              stateDir: broadcastStateDir,
+              botToken,
+              channelId,
+              groupId,
+              adminChatId,
+              publicDailyDigest: true,
+              digestOnly: true,
+              forcePublicDigest: false,
+              siteOrigin,
+              nowMs: commonSnapshotNowMs,
+              affiliateOverrides: effectiveAffiliateOverrides,
+              logger: broadcastLogger,
+              fetchImpl
+            });
+      }
     }
   }
 

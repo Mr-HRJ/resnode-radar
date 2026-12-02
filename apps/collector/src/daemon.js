@@ -20,9 +20,17 @@ import {
   assertNotSymlinkFile,
   assertSafeMonitorOutputPath,
   isSameDirectoryEntryPath,
-  reconcilePublishedState
+  reconcilePublishedState,
+  resolveSnapshotRetentionOptions
 } from "./publisher/index.js";
-import { acquireStateLock, broadcastSnapshotEvents } from "./notify/telegram-broadcaster.js";
+import {
+  acquireStateLock,
+  broadcastSnapshotEvents,
+  mergeLegacyTelegramStateIfNeeded,
+  migrateLegacyStateFilesIfNeeded,
+  resolveDaemonStateDir
+} from "./notify/telegram-broadcaster.js";
+export { mergeLegacyTelegramStateIfNeeded, migrateLegacyStateFilesIfNeeded, resolveDaemonStateDir };
 import { publishSnapshot } from "../../../scripts/publish-snapshot.mjs";
 import {
   RESERVED_INDEXNOW_KEYS,
@@ -866,10 +874,12 @@ export async function startMonitorDaemon(
       return null;
     }
     const rawStateDb = typeof env?.MONITOR_STATE_DB === "string" ? env.MONITOR_STATE_DB.trim() : "";
+    const snapshotRetention = resolveSnapshotRetentionOptions(env);
     return reconcilePublished({
       dataDir: resolvedDataDir,
       v1OutputPath: canonicalProductsPath,
       ...(rawStateDb && rawStateDb !== ":memory:" ? { stateDbPath: resolve(cwd, rawStateDb) } : {}),
+      ...snapshotRetention,
       logger
     });
   }
@@ -1091,6 +1101,7 @@ export async function startMonitorDaemon(
           refreshGeo(resolvedDataDir, {
             siteUrl: normalizedSiteUrl,
             productsPath: effectiveProductsPath,
+            inventory: payload,
             liveSeoDir,
             ...(discoveredSeoDistDir ? { seoDistDir: discoveredSeoDistDir } : {}),
             ...(explicitSeoDistStat ? { expectedSeoDistStat: explicitSeoDistStat } : {}),
@@ -1108,12 +1119,35 @@ export async function startMonitorDaemon(
         }
       }
 
-      // 1b) Daily IndexNow ping in its own isolated try/catch with shutdown-linked 15s timeout
-      if (!stopped && isProductionRun && env?.INDEXNOW_KEY) {
+      const daemonStateDir = resolveDaemonStateDir(cwd, resolvedDataDir, env);
+      let stateMigrationOk = true;
+      const needsProductionNotificationState = Boolean(
+        !stopped &&
+          isProductionRun &&
+          (env?.INDEXNOW_KEY ||
+            (env?.TG_BOT_TOKEN &&
+              (env?.TG_CHANNEL_ID || env?.TG_GROUP_ID || env?.TG_ADMIN_CHAT_ID)))
+      );
+      if (needsProductionNotificationState) {
         try {
-          const stateDir = join(resolvedDataDir, "state");
-          mkdirSync(stateDir, { recursive: true });
-          const indexNowStampPath = join(stateDir, "indexnow-last-day.txt");
+          await mergeLegacyTelegramStateIfNeeded(
+            [join(resolvedDataDir, "state"), join(resolve(cwd), "data", "state")],
+            daemonStateDir
+          );
+        } catch (migErr) {
+          stateMigrationOk = false;
+          const msg = migErr instanceof Error ? migErr.message : String(migErr);
+          logger.error?.(
+            `[daemon] Legacy notification state migration failed; skipping IndexNow/Telegram notifications for this cycle: ${msg}`
+          );
+        }
+      }
+
+      // 1b) Daily IndexNow ping in its own isolated try/catch with shutdown-linked 15s timeout
+      if (!stopped && isProductionRun && stateMigrationOk && env?.INDEXNOW_KEY) {
+        try {
+          mkdirSync(daemonStateDir, { recursive: true });
+          const indexNowStampPath = join(daemonStateDir, "indexnow-last-day.txt");
           const todayKey = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
           const lastDay = existsSync(indexNowStampPath)
             ? readFileSync(indexNowStampPath, "utf8").trim()
@@ -1166,17 +1200,19 @@ export async function startMonitorDaemon(
       if (
         !stopped &&
         isProductionRun &&
+        stateMigrationOk &&
         env?.TG_BOT_TOKEN &&
         (env?.TG_CHANNEL_ID || env?.TG_GROUP_ID || env?.TG_ADMIN_CHAT_ID)
       ) {
         const siteOrigin = env?.SITE_ORIGIN || "https://vpsld.com";
-        const stateDir = join(resolvedDataDir, "state");
+        const stateDir = daemonStateDir;
         try {
-          const broadcastPayload = JSON.parse(readFileSync(effectiveProductsPath, "utf8"));
+          const broadcastPayload = payload;
           let allowPublicDailyDigest = env?.TG_PUBLIC_DAILY_DIGEST === "1";
           if (allowPublicDailyDigest) {
             const qrAudit = auditEffectiveCommunityQrs({
               rootDir: cwd,
+              dataDir: resolvedDataDir,
               qrDir: join(cwd, "apps/web/public/community"),
               communityConfigPath: join(resolvedDataDir, "community/config.json")
             });
@@ -1222,6 +1258,7 @@ export async function startMonitorDaemon(
               cardLock.assertOwned();
               const socialRes = await generateSocialDigest({
                 inputPath: effectiveProductsPath,
+                payload,
                 outDir: join(resolvedDataDir, "social"),
                 siteOrigin,
                 pushTg: true,

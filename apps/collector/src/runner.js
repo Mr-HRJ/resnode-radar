@@ -52,6 +52,7 @@ import {
   publishBatch,
   readBaselineJsonFailClosed,
   reconcilePublishedState,
+  resolveSnapshotRetentionOptions,
   seedV2FromV1,
   writeV1FallbackPointer
 } from "./publisher/index.js";
@@ -242,6 +243,39 @@ function resolveConfigFile(cwd, relPath, fallbackPath) {
   return existsSync(local) ? local : fallbackPath;
 }
 
+export function estimateSourceDurationMs(source, sourceHealthMap = null, defaultBudgetMs = 150_000) {
+  const historical = Number(sourceHealthMap?.get?.(source?.id)?.lastDurationMs);
+  if (Number.isFinite(historical) && historical > 0) return historical;
+  const explicitBudget = Number(source?.timeBudgetMs);
+  if (Number.isFinite(explicitBudget) && explicitBudget > 0) return explicitBudget;
+  const fallback = Number(defaultBudgetMs);
+  return Number.isFinite(fallback) && fallback > 0 ? Math.min(fallback, 15_000) : 15_000;
+}
+
+export function buildSourceLanes(items, { sourceHealthMap = null, defaultBudgetMs = 150_000 } = {}) {
+  const lanes = new Map();
+  items.forEach((source, index) => {
+    let key = source.id;
+    try {
+      key = new URL(source.url).hostname.replace(/^www\./, "");
+    } catch {
+      key = source.id;
+    }
+    if (!lanes.has(key)) lanes.set(key, []);
+    lanes.get(key).push({ source, index });
+  });
+  return [...lanes.values()]
+    .map((lane) => {
+      const estimatedMs = lane.reduce(
+        (sum, item) => sum + estimateSourceDurationMs(item.source, sourceHealthMap, defaultBudgetMs),
+        0
+      );
+      return { lane, estimatedMs, firstIndex: lane[0]?.index ?? 0 };
+    })
+    .sort((a, b) => b.estimatedMs - a.estimatedMs || b.lane.length - a.lane.length || a.firstIndex - b.firstIndex)
+    .map((entry) => entry.lane);
+}
+
 export async function runCollection({
   cwd = process.cwd(),
   env = process.env,
@@ -350,12 +384,15 @@ export async function runCollection({
     }
   }
 
+  const snapshotRetention = resolveSnapshotRetentionOptions(env);
+
   // Step 0: On full production runs, reconcile any interrupted prior publish BEFORE freezing baseline
   if (!onlySourceIds.size && isDefaultProdOutput) {
     await reconcilePublishedState({
       dataDir,
       v1OutputPath: outputPath,
       stateDbPath: resolvedStateDbPath,
+      ...snapshotRetention,
       logger
     });
   }
@@ -1588,26 +1625,15 @@ export async function runCollection({
     return out;
   }
 
-  function sourceLaneKey(source) {
-    try {
-      return new URL(source.url).hostname.replace(/^www\./, "");
-    } catch {
-      return source.id;
-    }
-  }
-
-  function buildSourceLanes(items) {
-    const lanes = new Map();
-    items.forEach((source, index) => {
-      const key = sourceLaneKey(source);
-      if (!lanes.has(key)) lanes.set(key, []);
-      lanes.get(key).push({ source, index });
-    });
-    return [...lanes.values()].sort((a, b) => b.length - a.length);
-  }
-
   let announcementPlan = null;
   let seedPlan = null;
+  const ignorePollInterval = env.MONITOR_IGNORE_POLL_INTERVAL === "1";
+  const isSqliteAlignedWithV1Sha = (expectedV1Sha256) => {
+    if (!collectionState) return false;
+    if (!expectedV1Sha256) return true;
+    const lastPub = collectionState.lastCommittedPublish();
+    return Boolean(lastPub?.v1Sha256 && lastPub.v1Sha256 === expectedV1Sha256);
+  };
 
   async function timedMonitorSource(source) {
     const startedMs = Date.now();
@@ -1638,8 +1664,30 @@ export async function runCollection({
         ),
         attemptedAt,
         skipped: true,
+        reusedFromCache: false,
         durationMs: 0
       };
+    }
+    if (collectionState && !ignorePollInterval && isSqliteAlignedWithV1Sha(baselineV1Sha256)) {
+      const reusable = collectionState.reusableProductsForSource(source, generatedAt, {
+        announcementPlan,
+        seedPlan
+      });
+      if (reusable?.records?.length) {
+        return {
+          records: validateSourceRecords(
+            source,
+            reusable.records,
+            enrichProductSignals,
+            errorRecord,
+            { expectedFetchedAt: generatedAt }
+          ),
+          attemptedAt: generatedAt,
+          skipped: true,
+          reusedFromCache: true,
+          durationMs: 0
+        };
+      }
     }
     if (collectionState) {
       source = {
@@ -1698,6 +1746,7 @@ export async function runCollection({
       records: validatedBeforePersist,
       attemptedAt: new Date().toISOString(),
       skipped: false,
+      reusedFromCache: false,
       durationMs: Date.now() - startedMs
     };
   }
@@ -1729,15 +1778,22 @@ export async function runCollection({
       );
     }
 
+    const sourceHealthMap = collectionState
+      ? new Map(collectionState.sourceHealth().map((h) => [h.id, h]))
+      : null;
     const timings = [];
     const crawledBySource = [];
-    await mapWithConcurrency(buildSourceLanes(sources), monitorConcurrency, async (lane) => {
-      for (const { source, index } of lane) {
-        const result = await timedMonitorSource(source);
-        crawledBySource[index] = result;
-        timings.push({ id: source.id, durationMs: result.durationMs });
+    await mapWithConcurrency(
+      buildSourceLanes(sources, { sourceHealthMap, defaultBudgetMs: sourceTimeBudgetMs }),
+      monitorConcurrency,
+      async (lane) => {
+        for (const { source, index } of lane) {
+          const result = await timedMonitorSource(source);
+          crawledBySource[index] = result;
+          timings.push({ id: source.id, durationMs: result.durationMs });
+        }
       }
-    });
+    );
 
     const expectedSourceIds = sources.map((source) => source.id);
 
@@ -1757,7 +1813,13 @@ export async function runCollection({
             crawled.records,
             crawled.attemptedAt,
             generatedAt,
-            { skipped: crawled.skipped, announcementPlan, seedPlan }
+            {
+              skipped: crawled.skipped,
+              reusedFromCache: Boolean(crawled.reusedFromCache),
+              durationMs: crawled.durationMs,
+              announcementPlan,
+              seedPlan
+            }
           );
           let validated = validateSourceRecords(
             source,
@@ -1915,14 +1977,51 @@ export async function runCollection({
         observationsByProduct: currentBatch.observationsByProduct,
         baselineGeneratedAt,
         baselineV1Sha256,
+        ...snapshotRetention,
         stateDbPath: resolvedStateDbPath,
         logger,
         hooks: {
-          rebuildOnBaselineChange(committedV1Payload) {
+          rebuildOnBaselineChange(committedV1Payload, committedV1Sha256) {
             seedPlan =
               collectionState && committedV1Payload?.products?.length
                 ? collectionState.planSeed(committedV1Payload)
                 : null;
+            // Re-validate any cached sources inside the publish lock against the latest committed
+            // SQLite state AND verify SQLite's lastCommittedPublish matches the committed v1 digest
+            // so a DB-less external publish or stale pre-lock cache can NEVER emit false restock events.
+            const hasCachedSources = crawledBySource.some((entry) => entry?.reusedFromCache);
+            if (hasCachedSources && !isSqliteAlignedWithV1Sha(committedV1Sha256)) {
+              throw new Error(
+                "SQLite state lags committed v1 baseline after concurrent publish; aborting cached batch for fresh crawl"
+              );
+            }
+            for (let i = 0; i < sources.length; i += 1) {
+              const crawled = crawledBySource[i];
+              if (!crawled?.reusedFromCache) continue;
+              const source = sources[i];
+              const freshReusable =
+                collectionState && !ignorePollInterval
+                  ? collectionState.reusableProductsForSource(source, generatedAt, {
+                      announcementPlan,
+                      seedPlan
+                    })
+                  : null;
+              if (!freshReusable?.records?.length) {
+                throw new Error(
+                  `Cached source ${source.id} invalidated by concurrent baseline change; aborting batch for fresh crawl`
+                );
+              }
+              crawledBySource[i] = {
+                ...crawled,
+                records: validateSourceRecords(
+                  source,
+                  freshReusable.records,
+                  enrichProductSignals,
+                  errorRecord,
+                  { expectedFetchedAt: generatedAt }
+                )
+              };
+            }
             currentBatch = buildBatchForBaseline(committedV1Payload);
             return {
               payload: currentBatch.payload,

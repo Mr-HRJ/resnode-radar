@@ -3024,7 +3024,11 @@ async function runBrowserE2E() {
 
     // Scenario A.4: Expired 404 audit recovery -> publish newer v2 snapshot, remove old snapshot dir, click uncached row
     const livePayload = JSON.parse(readFileSync(join(dataDir, "products.json"), "utf8"));
-    const nextGen = new Date(Date.parse(livePayload.generatedAt) + 60_000).toISOString();
+    const liveAnchorMs = Math.max(
+      Date.parse(livePayload.generatedAt) || 0,
+      Date.parse(livePayload.publishedAt || livePayload.generatedAt) || 0
+    );
+    const nextGen = new Date(liveAnchorMs + 60_000).toISOString();
     const nextPayload = {
       ...livePayload,
       generatedAt: nextGen,

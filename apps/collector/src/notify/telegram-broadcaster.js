@@ -1,6 +1,12 @@
-import {
+import { randomBytes } from "node:crypto";
+import fs, {
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -70,6 +76,48 @@ export function beijingHour(nowMs = Date.now()) {
   return new Date(ts + SHANGHAI_OFFSET_MS).getUTCHours();
 }
 
+function normalizeBroadcasterStateObject(raw) {
+  const perTarget = {};
+  if (raw?.lastPublicDigestDays && typeof raw.lastPublicDigestDays === "object" && !Array.isArray(raw.lastPublicDigestDays)) {
+    for (const [k, v] of Object.entries(raw.lastPublicDigestDays)) {
+      if (typeof k === "string" && k && typeof v === "string" && v) {
+        perTarget[k] = v;
+      }
+    }
+  }
+  return {
+    exists: true,
+    eventBaselineInitialized: raw?.eventBaselineInitialized !== false,
+    pushedEventIds: Array.isArray(raw?.pushedEventIds)
+      ? raw.pushedEventIds.filter((id) => typeof id === "string" && id.length > 0)
+      : [],
+    lastDailyBriefDay:
+      typeof raw?.lastDailyBriefDay === "string" ? raw.lastDailyBriefDay : null,
+    lastPublicDigestDay:
+      typeof raw?.lastPublicDigestDay === "string" ? raw.lastPublicDigestDay : null,
+    legacyScalarPublicDigestDay:
+      typeof raw?.legacyScalarPublicDigestDay === "string" ? raw.legacyScalarPublicDigestDay : null,
+    lastPublicDigestDays: perTarget
+  };
+}
+
+function parseStrictTelegramStateJson(filePath, rawInput) {
+  const text = Buffer.isBuffer(rawInput) ? rawInput.toString("utf8") : String(rawInput ?? "");
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Corrupt Telegram broadcaster state ${filePath}: malformed JSON (${err?.message || err})`,
+      { cause: err }
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Corrupt Telegram broadcaster state ${filePath}: expected a JSON object`);
+  }
+  return normalizeBroadcasterStateObject(parsed);
+}
+
 function loadBroadcasterState(stateFilePath) {
   let rawText;
   try {
@@ -82,6 +130,7 @@ function loadBroadcasterState(stateFilePath) {
         pushedEventIds: [],
         lastDailyBriefDay: null,
         lastPublicDigestDay: null,
+        legacyScalarPublicDigestDay: null,
         lastPublicDigestDays: {}
       };
     }
@@ -92,26 +141,10 @@ function loadBroadcasterState(stateFilePath) {
   }
   try {
     const raw = JSON.parse(rawText);
-    const perTarget = {};
-    if (raw?.lastPublicDigestDays && typeof raw.lastPublicDigestDays === "object") {
-      for (const [k, v] of Object.entries(raw.lastPublicDigestDays)) {
-        if (typeof k === "string" && k && typeof v === "string" && v) {
-          perTarget[k] = v;
-        }
-      }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Expected JSON object");
     }
-    return {
-      exists: true,
-      eventBaselineInitialized: raw?.eventBaselineInitialized !== false,
-      pushedEventIds: Array.isArray(raw?.pushedEventIds)
-        ? raw.pushedEventIds.filter((id) => typeof id === "string" && id.length > 0)
-        : [],
-      lastDailyBriefDay:
-        typeof raw?.lastDailyBriefDay === "string" ? raw.lastDailyBriefDay : null,
-      lastPublicDigestDay:
-        typeof raw?.lastPublicDigestDay === "string" ? raw.lastPublicDigestDay : null,
-      lastPublicDigestDays: perTarget
-    };
+    return normalizeBroadcasterStateObject(raw);
   } catch {
     return {
       exists: false,
@@ -119,6 +152,7 @@ function loadBroadcasterState(stateFilePath) {
       pushedEventIds: [],
       lastDailyBriefDay: null,
       lastPublicDigestDay: null,
+      legacyScalarPublicDigestDay: null,
       lastPublicDigestDays: {}
     };
   }
@@ -1517,12 +1551,13 @@ export async function broadcastSnapshotEvents(payload, options = {}) {
 
     let lastDailyBriefDay = priorState.lastDailyBriefDay;
     let lastPublicDigestDay = priorState.lastPublicDigestDay;
+    const legacyScalarPublicDigestDay = priorState.legacyScalarPublicDigestDay || null;
     const lastPublicDigestDays = { ...priorState.lastPublicDigestDays };
     const hadPerTargetDays = Object.keys(priorState.lastPublicDigestDays).length > 0;
 
     const persistProgress = () => {
       lock.assertOwned();
-      writeAtomicStateJson(stateFilePath, {
+      const stateRecord = {
         schemaVersion: 1,
         updatedAt: new Date(liveNowMs).toISOString(),
         eventBaselineInitialized,
@@ -1530,7 +1565,11 @@ export async function broadcastSnapshotEvents(payload, options = {}) {
         lastDailyBriefDay,
         lastPublicDigestDay,
         lastPublicDigestDays
-      });
+      };
+      if (legacyScalarPublicDigestDay) {
+        stateRecord.legacyScalarPublicDigestDay = legacyScalarPublicDigestDay;
+      }
+      writeAtomicStateJson(stateFilePath, stateRecord);
     };
 
     if (isInitialEventBaseline) {
@@ -1656,6 +1695,7 @@ export async function broadcastSnapshotEvents(payload, options = {}) {
 
     const isTargetSentToday = (targetId) => {
       if (lastPublicDigestDays[targetId] === todayKey) return true;
+      if (legacyScalarPublicDigestDay && legacyScalarPublicDigestDay >= todayKey) return true;
       if (!hadPerTargetDays && lastPublicDigestDay === todayKey) return true;
       return false;
     };
@@ -1731,6 +1771,363 @@ export async function broadcastSnapshotEvents(payload, options = {}) {
       publicDigestSent,
       stateFilePath
     };
+  } finally {
+    lock.release();
+  }
+}
+
+const LEGACY_STATE_MIGRATION_FILES = [
+  "tg-pushed-events.json",
+  "indexnow-last-day.txt",
+  "social-card-last-day.txt"
+];
+
+export function resolveDaemonStateDir(cwd, resolvedDataDir, env = process.env) {
+  const rawStateDir = typeof env?.MONITOR_STATE_DIR === "string" ? env.MONITOR_STATE_DIR.trim() : "";
+  if (rawStateDir) {
+    return resolve(cwd, rawStateDir);
+  }
+  return join(resolvedDataDir, "state");
+}
+
+function writeAllBytesAndSync(fd, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+    if (written <= 0) {
+      throw new Error("Short write while migrating state file");
+    }
+    offset += written;
+  }
+  fs.fsyncSync(fd);
+}
+
+function fsyncDirectoryBestEffort(dirPath) {
+  let dirFd = null;
+  try {
+    dirFd = openSync(dirPath, "r");
+    fsyncSync(dirFd);
+  } catch {
+    // Some platforms/filesystems do not support fsync on directory fds
+  } finally {
+    if (dirFd !== null) {
+      try {
+        closeSync(dirFd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+/**
+ * Atomically copies existing legacy deduplication state files from `<dataDir>/state`
+ * into an isolated `MONITOR_STATE_DIR` via temp-file + fsync + non-overwriting hard-link
+ * installation, so interrupted writes NEVER leave empty target files and existing target
+ * files are NEVER overwritten.
+ */
+export function migrateLegacyStateFilesIfNeeded(legacyStateDir, targetStateDir) {
+  const srcRoot = resolve(legacyStateDir);
+  const dstRoot = resolve(targetStateDir);
+  let sameRoot = srcRoot === dstRoot;
+  if (!sameRoot && existsSync(srcRoot) && existsSync(dstRoot)) {
+    try {
+      sameRoot = realpathSync(srcRoot) === realpathSync(dstRoot);
+    } catch {
+      sameRoot = false;
+    }
+  }
+  if (sameRoot) {
+    return { migrated: [] };
+  }
+  let srcRootStat;
+  try {
+    srcRootStat = lstatSync(srcRoot);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { migrated: [] };
+    }
+    throw err;
+  }
+  if (!srcRootStat.isDirectory()) {
+    return { migrated: [] };
+  }
+  const migrated = [];
+  for (const name of LEGACY_STATE_MIGRATION_FILES) {
+    const srcPath = join(srcRoot, name);
+    const dstPath = join(dstRoot, name);
+    let srcStat;
+    try {
+      srcStat = lstatSync(srcPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    if (!srcStat.isFile() || existsSync(dstPath)) continue;
+    const bytes = readFileSync(srcPath);
+    if (name === "tg-pushed-events.json") {
+      parseStrictTelegramStateJson(srcPath, bytes);
+    }
+    mkdirSync(dstRoot, { recursive: true });
+    const tmpPath = join(
+      dstRoot,
+      `.${name}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.mig.tmp`
+    );
+    let fd = null;
+    try {
+      fd = openSync(tmpPath, "wx", 0o600);
+      writeAllBytesAndSync(fd, bytes);
+      closeSync(fd);
+      fd = null;
+      try {
+        linkSync(tmpPath, dstPath);
+        migrated.push(name);
+      } catch (linkErr) {
+        if (linkErr?.code !== "EEXIST") {
+          throw linkErr;
+        }
+      }
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close failure
+        }
+      }
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+  if (migrated.length > 0) {
+    fsyncDirectoryBestEffort(dstRoot);
+  }
+  return { migrated };
+}
+
+function maxIsoDayKey(a, b) {
+  const validA = typeof a === "string" && /^\d{4}-\d{2}-\d{2}$/.test(a) ? a : null;
+  const validB = typeof b === "string" && /^\d{4}-\d{2}-\d{2}$/.test(b) ? b : null;
+  if (validA && validB) return validA >= validB ? validA : validB;
+  return validA || validB || null;
+}
+
+function writeSyncedAtomicStateJson(filePath, data) {
+  const dstDir = dirname(resolve(filePath));
+  mkdirSync(dstDir, { recursive: true });
+  const bytes = Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8");
+  const tmpPath = join(
+    dstDir,
+    `.${basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.merge.tmp`
+  );
+  let fd = null;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeAllBytesAndSync(fd, bytes);
+    closeSync(fd);
+    fd = null;
+    renameSync(tmpPath, filePath);
+    fsyncDirectoryBestEffort(dstDir);
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // already renamed or cleaned up
+    }
+  }
+}
+
+/**
+ * Migrates legacy notification state files from one or more legacy directories into
+ * `targetStateDir`, and when `tg-pushed-events.json` already exists in both a distinct
+ * legacy directory and `targetStateDir`, merges sent dates and event IDs under
+ * `acquireStateLock(targetStateDir)` so upgrades from `<rootDir>/data/state` never
+ * re-send same-day digests or lose dedupe history.
+ */
+export async function mergeLegacyTelegramStateIfNeeded(legacyStateDirs, targetStateDir) {
+  const rawDirs = Array.isArray(legacyStateDirs) ? legacyStateDirs : [legacyStateDirs];
+  const dstRoot = resolve(targetStateDir);
+  const uniqueSrcRoots = [];
+  const seenResolved = new Set();
+  for (const dir of rawDirs) {
+    if (typeof dir !== "string" || !dir.trim()) continue;
+    const resolvedSrc = resolve(dir);
+    if (seenResolved.has(resolvedSrc)) continue;
+    seenResolved.add(resolvedSrc);
+    uniqueSrcRoots.push(resolvedSrc);
+  }
+
+  const dstPath = join(dstRoot, "tg-pushed-events.json");
+  let dstExists = false;
+  try {
+    const existingDstBytes = readFileSync(dstPath);
+    parseStrictTelegramStateJson(dstPath, existingDstBytes);
+    dstExists = true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const migrated = [];
+  for (const srcRoot of uniqueSrcRoots) {
+    const res = migrateLegacyStateFilesIfNeeded(srcRoot, dstRoot);
+    migrated.push(...res.migrated);
+  }
+
+  if (!dstExists && !existsSync(dstPath)) {
+    return { migrated, merged: false };
+  }
+
+  const candidateSrcPaths = [];
+  for (const srcRoot of uniqueSrcRoots) {
+    let sameRoot = srcRoot === dstRoot;
+    if (!sameRoot && existsSync(srcRoot) && existsSync(dstRoot)) {
+      try {
+        sameRoot = realpathSync(srcRoot) === realpathSync(dstRoot);
+      } catch {
+        sameRoot = false;
+      }
+    }
+    if (sameRoot) continue;
+    const srcPath = join(srcRoot, "tg-pushed-events.json");
+    let srcStat;
+    try {
+      srcStat = lstatSync(srcPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    if (!srcStat.isFile()) continue;
+    candidateSrcPaths.push(srcPath);
+  }
+
+  if (candidateSrcPaths.length === 0) {
+    parseStrictTelegramStateJson(dstPath, readFileSync(dstPath));
+    return { migrated, merged: false };
+  }
+
+  const lock = await acquireStateLock(dstRoot);
+  try {
+    const dstState = parseStrictTelegramStateJson(dstPath, readFileSync(dstPath));
+    const parsedSrcStates = candidateSrcPaths.map((srcPath) =>
+      parseStrictTelegramStateJson(srcPath, readFileSync(srcPath))
+    );
+
+    let changed = false;
+    let eventBaselineInitialized = dstState.eventBaselineInitialized;
+    let lastDailyBriefDay = dstState.lastDailyBriefDay;
+    let lastPublicDigestDay = dstState.lastPublicDigestDay;
+    const lastPublicDigestDays = { ...dstState.lastPublicDigestDays };
+
+    const scalarFloorForState = (st) => {
+      const explicitFloor = maxIsoDayKey(st.legacyScalarPublicDigestDay, null);
+      const scalarOnlyFloor =
+        Object.keys(st.lastPublicDigestDays).length === 0
+          ? maxIsoDayKey(st.lastPublicDigestDay, null)
+          : null;
+      return maxIsoDayKey(explicitFloor, scalarOnlyFloor);
+    };
+
+    let legacyScalarPublicDigestDay = scalarFloorForState(dstState);
+
+    for (const srcState of parsedSrcStates) {
+      if (srcState.eventBaselineInitialized && !eventBaselineInitialized) {
+        eventBaselineInitialized = true;
+        changed = true;
+      }
+      const nextDailyBrief = maxIsoDayKey(lastDailyBriefDay, srcState.lastDailyBriefDay);
+      if (nextDailyBrief !== lastDailyBriefDay) {
+        lastDailyBriefDay = nextDailyBrief;
+        changed = true;
+      }
+      const nextPublicDay = maxIsoDayKey(lastPublicDigestDay, srcState.lastPublicDigestDay);
+      if (nextPublicDay !== lastPublicDigestDay) {
+        lastPublicDigestDay = nextPublicDay;
+        changed = true;
+      }
+      const nextScalarFloor = maxIsoDayKey(
+        legacyScalarPublicDigestDay,
+        scalarFloorForState(srcState)
+      );
+      if (nextScalarFloor !== legacyScalarPublicDigestDay) {
+        legacyScalarPublicDigestDay = nextScalarFloor;
+        changed = true;
+      }
+      for (const [targetId, day] of Object.entries(srcState.lastPublicDigestDays)) {
+        const nextTargetDay = maxIsoDayKey(lastPublicDigestDays[targetId], day);
+        if (nextTargetDay && nextTargetDay !== lastPublicDigestDays[targetId]) {
+          lastPublicDigestDays[targetId] = nextTargetDay;
+          changed = true;
+        }
+      }
+    }
+
+    if (legacyScalarPublicDigestDay && Object.keys(lastPublicDigestDays).length > 0) {
+      if (dstState.legacyScalarPublicDigestDay !== legacyScalarPublicDigestDay) {
+        changed = true;
+      }
+      for (const targetId of Object.keys(lastPublicDigestDays)) {
+        const raised = maxIsoDayKey(lastPublicDigestDays[targetId], legacyScalarPublicDigestDay);
+        if (raised && raised !== lastPublicDigestDays[targetId]) {
+          lastPublicDigestDays[targetId] = raised;
+          changed = true;
+        }
+      }
+    }
+
+    // Preserve destination's current pushedEventIds with highest priority, filling only
+    // remaining capacity up to MAX_PUSHED_IDS from the newest tail of unique legacy IDs.
+    const dstIds = [];
+    const dstSet = new Set();
+    for (const id of dstState.pushedEventIds.slice(-MAX_PUSHED_IDS)) {
+      if (!id || dstSet.has(id)) continue;
+      dstSet.add(id);
+      dstIds.push(id);
+    }
+    const legacyExtraIds = [];
+    const legacyExtraSet = new Set();
+    for (const srcState of parsedSrcStates) {
+      for (const id of srcState.pushedEventIds) {
+        if (!id || dstSet.has(id) || legacyExtraSet.has(id)) continue;
+        legacyExtraSet.add(id);
+        legacyExtraIds.push(id);
+      }
+    }
+    const remainingCapacity = Math.max(0, MAX_PUSHED_IDS - dstIds.length);
+    const keptLegacyIds = remainingCapacity > 0 ? legacyExtraIds.slice(-remainingCapacity) : [];
+    const mergedPushedIds = [...keptLegacyIds, ...dstIds];
+    if (keptLegacyIds.length > 0) {
+      changed = true;
+    }
+
+    if (changed) {
+      lock.assertOwned();
+      const nextRecord = {
+        schemaVersion: 1,
+        updatedAt: new Date().toISOString(),
+        eventBaselineInitialized,
+        pushedEventIds: mergedPushedIds,
+        lastDailyBriefDay,
+        lastPublicDigestDay,
+        lastPublicDigestDays
+      };
+      if (legacyScalarPublicDigestDay && Object.keys(lastPublicDigestDays).length > 0) {
+        nextRecord.legacyScalarPublicDigestDay = legacyScalarPublicDigestDay;
+      }
+      writeSyncedAtomicStateJson(dstPath, nextRecord);
+    }
+    return { migrated, merged: changed };
   } finally {
     lock.release();
   }

@@ -35,7 +35,8 @@ const RAW_SEMANTIC_KEYS = [
   "egress",
   "pid",
   "productId",
-  "stockLabel"
+  "stockLabel",
+  "reusedFromCache"
 ];
 
 export function formatSnapshotId(generatedAt, v1Sha256) {

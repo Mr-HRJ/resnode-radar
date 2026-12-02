@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import {
+import fs, {
   closeSync,
   existsSync,
   fsyncSync,
@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeSync
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
@@ -27,6 +27,7 @@ import {
   PublishJournalSchema,
   SourceAuditSchema,
   assertLosslessParity,
+  decodeCompactSnapshot,
   formatSnapshotId,
   projectToCompact
 } from "@resnode-radar/contracts";
@@ -38,6 +39,23 @@ export const SNAPSHOT_HARD_CEILING_BYTES = 20 * 1024 * 1024;
 export const AUDIT_HARD_CEILING_BYTES = 5 * 1024 * 1024;
 export const SNAPSHOT_SOFT_WARN_GZIP_BYTES = 700 * 1024;
 export const AUDIT_SOFT_WARN_GZIP_BYTES = 48 * 1024;
+export const DEFAULT_SNAPSHOT_RETAIN_HOURS = 6;
+export const DEFAULT_MAX_SNAPSHOTS = 24;
+
+export function resolveSnapshotRetentionOptions(env = process.env) {
+  const envRetainHours = Number(env?.MONITOR_SNAPSHOT_RETAIN_HOURS);
+  const envMaxSnapshots = Number(env?.MONITOR_MAX_SNAPSHOTS);
+  return {
+    retainHours:
+      Number.isFinite(envRetainHours) && envRetainHours > 0
+        ? envRetainHours
+        : DEFAULT_SNAPSHOT_RETAIN_HOURS,
+    maxSnapshots:
+      Number.isInteger(envMaxSnapshots) && envMaxSnapshots >= 2
+        ? envMaxSnapshots
+        : DEFAULT_MAX_SNAPSHOTS
+  };
+}
 
 export function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -542,8 +560,35 @@ export function assertNotSymlinkFile(filePath, label = "output file") {
     });
   }
   if (st.isSymbolicLink()) {
-    throw new Error(`Refusing to write through symlinked ${label} ${resolved}`);
+    const err = new Error(`Refusing to write through symlinked ${label} ${resolved}`);
+    err.code = "RESNODE_SYMLINK_FORBIDDEN";
+    throw err;
   }
+}
+
+function assertNoSymlinkSegmentsUnderRoot(rootDir, relativeSegments, label = "data path") {
+  let cursor = resolve(rootDir);
+  for (const segment of relativeSegments) {
+    if (!segment || segment === "." || segment === ".." || segment.includes("/") || segment.includes("\\")) {
+      const err = new Error(`Invalid relative segment "${segment}" for ${label}`);
+      err.code = "RESNODE_SYMLINK_FORBIDDEN";
+      throw err;
+    }
+    cursor = join(cursor, segment);
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch (err) {
+      if (err?.code === "ENOENT") return cursor;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      const err = new Error(`Refusing to traverse symlinked ${label} ${cursor}`);
+      err.code = "RESNODE_SYMLINK_FORBIDDEN";
+      throw err;
+    }
+  }
+  return cursor;
 }
 
 function hasProductionPublishRecordInSqlite(dbPath, busyTimeoutMs = 2_000) {
@@ -886,24 +931,31 @@ function writeVerifiedGzipSidecar(targetPath, rawBytes, mtimeDate = new Date()) 
   return gzBytes;
 }
 
-function writeSyncedJsonAndGzip(jsonPath, data, mtimeDate = new Date()) {
+function writeSyncedJsonAndGzip(
+  jsonPath,
+  data,
+  mtimeDate = new Date(),
+  { fsyncFile = true, fsyncJson = fsyncFile, fsyncGz = fsyncFile } = {}
+) {
   const jsonBytes = Buffer.from(`${JSON.stringify(data)}\n`, "utf8");
   const gzBytes = createVerifiedGzip(jsonBytes, jsonPath);
 
   const gzPath = `${jsonPath}.gz`;
   const created = [];
   try {
-    for (const [path, buf] of [
-      [jsonPath, jsonBytes],
-      [gzPath, gzBytes]
+    for (const [path, buf, shouldFsync] of [
+      [jsonPath, jsonBytes, fsyncJson],
+      [gzPath, gzBytes, fsyncGz]
     ]) {
-      const fd = openSync(path, "wx", 0o644);
+      const fd = fs.openSync(path, "wx", 0o644);
       created.push(path);
       try {
         writeAllSync(fd, buf);
-        fsyncSync(fd);
+        if (shouldFsync) {
+          fs.fsyncSync(fd);
+        }
       } finally {
-        closeSync(fd);
+        fs.closeSync(fd);
       }
       utimesSync(path, mtimeDate, mtimeDate);
     }
@@ -1594,10 +1646,13 @@ function buildStagingDirectory(
     assertLosslessParity(fullPayload, snapBytes);
 
     for (const [sourceId, auditPayload] of audits.entries()) {
+      // Keep fsync on the compact `.json.gz` sidecar (which holds the exact snapshot observations
+      // harvested by reconcilePublishedState) while skipping redundant fsync on the plain `.json` copy.
       const { jsonBytes: aBytes, gzBytes: aGz } = writeSyncedJsonAndGzip(
         join(auditDir, `${sourceId}.json`),
         auditPayload,
-        mtimeDate
+        mtimeDate,
+        { fsyncJson: false, fsyncGz: true }
       );
       if (aBytes.length > AUDIT_HARD_CEILING_BYTES) {
         throw new Error(`Audit shard ${sourceId} exceeded hard safety ceiling (${aBytes.length})`);
@@ -1712,7 +1767,7 @@ function writeLatestPointer(dataDir, { snapId, v1Sha256, generatedAt, publishedA
 }
 
 /**
- * Garbage-collects expired immutable snapshots (>24h or beyond maxSnapshots),
+ * Garbage-collects expired immutable snapshots (>retainHours or beyond maxSnapshots),
  * stale .staging (>30m), and .quarantine (>10m) ONLY while journal is completed.
  * Must be called inside `.publish.lock`.
  */
@@ -1721,8 +1776,8 @@ export function collectGarbageUnlocked(
   {
     activeSnapId,
     protectedSnapIds = [],
-    retainHours = 24,
-    maxSnapshots = 96,
+    retainHours = DEFAULT_SNAPSHOT_RETAIN_HOURS,
+    maxSnapshots = DEFAULT_MAX_SNAPSHOTS,
     nowMs = Date.now(),
     quarantineMaxAgeMs = 10 * 60_000,
     stagingMaxAgeMs = 30 * 60_000
@@ -2057,6 +2112,8 @@ export async function reconcilePublishedState({
   isStateCommitted = null,
   observationsByProduct = null,
   sqliteBusyTimeoutMs = 5_000,
+  retainHours = DEFAULT_SNAPSHOT_RETAIN_HOURS,
+  maxSnapshots = DEFAULT_MAX_SNAPSHOTS,
   logger = console,
   hooks = {}
 } = {}) {
@@ -2219,7 +2276,11 @@ export async function reconcilePublishedState({
           state: "completed"
         });
       }
-      collectGarbageUnlocked(activeDataDir, { activeSnapId: expectedSnapId });
+      collectGarbageUnlocked(activeDataDir, {
+        activeSnapId: expectedSnapId,
+        retainHours,
+        maxSnapshots
+      });
       return {
         action: journalValid && !repairedV1Gzip && !rolledForwardPending ? "clean" : "repaired",
         snapshotId: expectedSnapId,
@@ -2307,7 +2368,11 @@ export async function reconcilePublishedState({
       snapshotSha256: committedSnapshotSha256,
       state: "completed"
     });
-    collectGarbageUnlocked(activeDataDir, { activeSnapId: expectedSnapId });
+    collectGarbageUnlocked(activeDataDir, {
+      activeSnapId: expectedSnapId,
+      retainHours,
+      maxSnapshots
+    });
     logger.log?.(`[reconcile] Repaired v2 state -> ${expectedSnapId}`);
 
     return {
@@ -2332,8 +2397,8 @@ export async function publishBatch({
   observationsByProduct = new Map(),
   baselineGeneratedAt = undefined,
   baselineV1Sha256 = undefined,
-  retainHours = 24,
-  maxSnapshots = 96,
+  retainHours = DEFAULT_SNAPSHOT_RETAIN_HOURS,
+  maxSnapshots = DEFAULT_MAX_SNAPSHOTS,
   logger = console,
   commitState = null,
   stateDbPath = null,
@@ -2439,7 +2504,7 @@ export async function publishBatch({
 
     if (baselineChanged) {
       if (typeof hooks.rebuildOnBaselineChange === "function") {
-        const rebuilt = await hooks.rebuildOnBaselineChange(committedV1Payload);
+        const rebuilt = await hooks.rebuildOnBaselineChange(committedV1Payload, committedV1Sha256);
         if (rebuilt?.payload) effectivePayload = rebuilt.payload;
         if (rebuilt?.observationsByProduct) effectiveObservations = rebuilt.observationsByProduct;
       } else {
@@ -2463,7 +2528,7 @@ export async function publishBatch({
       throw new Error(`Monitor data validation failed: ${errors.slice(0, 5).join("; ")}`);
     }
 
-    const v1Bytes = Buffer.from(`${JSON.stringify(effectivePayload, null, 2)}\n`, "utf8");
+    const v1Bytes = Buffer.from(`${JSON.stringify(effectivePayload)}\n`, "utf8");
     const v1Sha256 = sha256Hex(v1Bytes);
     const snapId = formatSnapshotId(effectivePayload.generatedAt, v1Sha256);
 
@@ -2791,4 +2856,111 @@ export function clearFallbackPointerPath(dataDir = "data") {
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
+}
+
+/**
+ * Reads the latest inventory snapshot from `dataDir`, preferring the compact v2 snapshot
+ * (`v2/latest.json` -> `snapshots/<id>/snapshot.json` decoded via `decodeCompactSnapshot`)
+ * when active and consistent, and falling back to v1 `products.json` otherwise.
+ * Rejects symlinks on every read path.
+ */
+function assertV1PathContainedAndNoSymlinks(resolvedDataDir, resolvedV1, trustedV1Root = null) {
+  const relFromDataDir = relative(resolvedDataDir, resolvedV1);
+  if (relFromDataDir && !relFromDataDir.startsWith("..") && !isAbsolute(relFromDataDir)) {
+    assertNoSymlinkSegmentsUnderRoot(
+      resolvedDataDir,
+      relFromDataDir.split(sep).filter(Boolean),
+      "v1 inventory snapshot"
+    );
+    return;
+  }
+  if (trustedV1Root) {
+    const resolvedTrustedRoot = resolve(trustedV1Root);
+    const relFromTrusted = relative(resolvedTrustedRoot, resolvedV1);
+    if (!relFromTrusted || relFromTrusted.startsWith("..") || isAbsolute(relFromTrusted)) {
+      const err = new Error(
+        `Refusing to read v1 inventory outside trustedV1Root ${resolvedTrustedRoot}: ${resolvedV1}`
+      );
+      err.code = "RESNODE_SYMLINK_FORBIDDEN";
+      throw err;
+    }
+    assertNoSymlinkSegmentsUnderRoot(
+      resolvedTrustedRoot,
+      relFromTrusted.split(sep).filter(Boolean),
+      "v1 inventory snapshot"
+    );
+    return;
+  }
+  const err = new Error(
+    `Refusing to read v1 inventory outside trusted dataDir ${resolvedDataDir} without trustedV1Root: ${resolvedV1}`
+  );
+  err.code = "RESNODE_SYMLINK_FORBIDDEN";
+  throw err;
+}
+
+export function readInventorySnapshotFromDir(
+  dataDir = "data",
+  { v1Path = join(dataDir, "products.json"), preferV2 = true, trustedV1Root = null } = {}
+) {
+  const resolvedDataDir = resolve(dataDir);
+  const resolvedV1 = resolve(v1Path);
+  // Always validate v1Path containment & symlinks upfront so misconfigured external paths
+  // fail closed immediately even while v2 is active.
+  assertV1PathContainedAndNoSymlinks(resolvedDataDir, resolvedV1, trustedV1Root);
+
+  if (preferV2) {
+    try {
+      const latestPath = assertNoSymlinkSegmentsUnderRoot(
+        resolvedDataDir,
+        ["v2", "latest.json"],
+        "v2 latest pointer"
+      );
+      const rawLatest = readOptionalFileSync(latestPath, "utf8", "v2 latest pointer");
+      if (rawLatest !== null) {
+        const ptr = LatestPointerSchema.parse(JSON.parse(rawLatest));
+        if (ptr.mode === "v2") {
+          const expectedSnapshotPath = `data/snapshots/${ptr.snapshotId}/snapshot.json`;
+          const expectedAuditDirPath = `data/snapshots/${ptr.snapshotId}/audit`;
+          const pointerPathsValid =
+            ptr.dictVersion === DICT_VERSION &&
+            ptr.snapshotPath === expectedSnapshotPath &&
+            ptr.auditDirPath === expectedAuditDirPath;
+          if (pointerPathsValid) {
+            const snapPath = assertNoSymlinkSegmentsUnderRoot(
+              resolvedDataDir,
+              ["snapshots", ptr.snapshotId, "snapshot.json"],
+              "v2 snapshot"
+            );
+            const rawSnap = readOptionalFileSync(snapPath, "utf8", "v2 snapshot");
+            if (rawSnap !== null) {
+              const compact = JSON.parse(rawSnap);
+              const metadataConsistent =
+                compact?.snapshotId === ptr.snapshotId &&
+                compact?.v1Sha256 === ptr.v1Sha256 &&
+                compact?.generatedAt === ptr.generatedAt &&
+                compact?.publishedAt === ptr.publishedAt;
+              if (metadataConsistent) {
+                return {
+                  source: "v2",
+                  snapshotId: ptr.snapshotId,
+                  payload: decodeCompactSnapshot(compact)
+                };
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (err?.code === "RESNODE_SYMLINK_FORBIDDEN") {
+        throw err;
+      }
+      // Fall back to authoritative v1 products.json if v2 pointer or snapshot is unavailable/inconsistent
+    }
+  }
+  const v1Raw = readFileSync(resolvedV1, "utf8");
+  return {
+    source: "v1",
+    snapshotId: null,
+    payload: JSON.parse(v1Raw)
+  };
 }
