@@ -10,18 +10,14 @@
 - **Browser runtime verification checklist:** `.claude/skills/verify/SKILL.md`
 - **Multi-file / cross-workspace changes (>3 files):** draft `PLANS.md` first before editing source.
 
-## 2. T3 Dual-Model Cross-Play Protocol (Gemini × Codex)
-1. **Model, Tiered Effort & Isolation:** Call `orchestrator_capabilities` once per thread, then target Codex `gpt-6.2-astra` (`providerInstanceId: "codex"`): use `options: { reasoningEffort: "xhigh" }` for plan critiques, initial code reviews, release gates & nightly audits, and `options: { reasoningEffort: "high" }` for routine re-reviews (`v2/v3` fix checks). Use `isolation: "shared"` for all read-only reviews (`worktree` omits uncommitted edits); use `isolation: "worktree"` only for parallel write tasks from a committed base.
-2. **5-Field Handoff & 3-Round Hard Cap:** Delegate to Codex ONLY when the **current user message** asks for review/release (never inherit stale review goals). Inline: (a) goal & acceptance criteria, (b) `base_sha` + owned file allowlist (excluding unrelated dirty files), (c) trade-offs or prior `P0–P2` fix/objection map, (d) executed check outputs, (e) `PASS | NEEDS_FIX` verdict request. Plan critiques take 1 round; code reviews cap at **max 3 `delegate_task` rounds** (if `P0=0, P1=0` and only trivial `P2` <=20 lines remain, fix & test locally without another delegate; pause at 3 rounds, >200-line tooling growth, or repeated error).
-3. **Implementation Split by Strength:**
-   - **Frontend / UI / Interactions (`apps/web/`):** Gemini implements + verifies on-demand in T3 `preview_*` when browser checks are requested (`390px` / `768px` / `1440px`, light & `html.dark`, confirming bound URL matches current worktree) → Codex reviews XSS, focus traps & state bugs.
-   - **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Codex implements with strict edge-case tests; a single integrator owns shared contract/lockfile merges → Gemini audits cross-workspace consistency.
+## 2. Module Split (When Delegating; Top-Level Thread Handles Full-Stack Directly)
+- **Frontend / UI / Interactions (`apps/web/`):** Verify `390px` / `768px` / `1440px` (light & `html.dark`) in T3 `preview_*` only when browser checks are requested in the current turn; audit XSS, focus traps & state bugs.
+- **Backend / Contracts / Collector / Scripts (`packages/contracts/`, `apps/collector/`, `apps/server/`, `scripts/`):** Enforce strict edge-case tests; keep a single integrator for shared contract/lockfile merges.
 
-## 3. Canonical Verification Commands (Node >= 24, Pure ESM)
-- **Fast Gate (~8s, run before every commit):** `npm run check`
-- **Full Suite (Node unit + Vitest + Playwright E2E):** `npm test`
-- **Snapshot v1 ↔ v2 Lossless Equivalence:** `npm run monitor:validate`
-- **Local Static + Pulse Preview (port 0 = OS free port):** `node scripts/serve-static.mjs --port "${PORT:-0}"`
+## 3. Read-Only Verification Commands (Node >= 24, Pure ESM — Safe for Pre-Review)
+- **Fast Gate (~8s, run before every commit/review):** `npm run check`
+- **Full Suite (Node unit + Vitest + Playwright E2E) & Snapshot Equivalence:** `npm test && npm run monitor:validate`
+- **Manual Preview Daemon (do NOT auto-run in finite CLI checks):** `node scripts/serve-static.mjs --port "${PORT:-0}"`
 
 ## 4. Non-Negotiable Invariants
 1. **Strictly Zero TypeScript:** `0` `.ts`/`.tsx`/`.mts`/`.cts` or `tsconfig*.json` anywhere (`npm run check` fails immediately). Pure JS/MJS + Vue 3 SFCs + Zod contracts only.
