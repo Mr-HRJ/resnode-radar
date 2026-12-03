@@ -1,4 +1,9 @@
 import { parse } from "node-html-parser";
+import {
+  extractRouteClausesFromText,
+  hasExplicitNonResidential,
+  hasExplicitUnoptimizedReturn
+} from "@resnode-radar/contracts";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 function parseStrictInt(value) {
@@ -88,16 +93,24 @@ export function parseCatalogApi(source, result, { baseRecord }) {
       const name = (typeof item.name_zh_cn === "string" && clean(item.name_zh_cn)) || clean(item.name);
       const detailText = detail.join(" ");
       const isPhysicalDedicated = /物理机|独立服务器|裸金属|\bMac\s*mini\b/i.test(`${name} ${detailText}`);
-      const miraiRoute = /softbank|软银|軟銀/i.test(`${name} ${detailText}`)
-        ? "SoftBank 住宅网络"
-        : /住宅|家宽/i.test(`${name} ${detailText}`)
-          ? "日本住宅网络"
-          : null;
+      const detailExtractedRoute = extractRouteClausesFromText(detailText);
+      const unoptDetail = hasExplicitUnoptimizedReturn(detailText);
+      const nonResDetail = hasExplicitNonResidential(detailText);
+      const miraiRoute = nonResDetail || unoptDetail
+        ? detailExtractedRoute || null
+        : /softbank|软银|軟銀/i.test(`${name} ${detailText}`)
+          ? "SoftBank 住宅网络"
+          : /住宅|家宽/i.test(`${name} ${detailText}`)
+            ? "日本住宅网络"
+            : null;
+      const apiRouteLine = unoptDetail || nonResDetail
+        ? detailExtractedRoute || "No direct route to mainland China"
+        : detailExtractedRoute || detail.find((s) => /china\s*access|cn2|9929|4837|cmin2|cug|\bcmi\b|三网|回国|直连/i.test(s)) || null;
       records.push(baseRecord(source, result, {
         id: `${source.id}:plan:${itemId}:${planId}`, name,
-        category: !isPhysicalDedicated && /住宅|家宽|residential/i.test(`${name} ${item.category?.name}`) ? "home" : "vps",
+        category: !isPhysicalDedicated && !nonResDetail && /住宅|家宽|residential/i.test(`${name} ${item.category?.name}`) ? "home" : "vps",
         region: source.catalogFormat === "miraigrid" ? "日本" : item.regions?.map((r) => regionNames[r] || r).join(" / ") || null,
-        route: source.catalogFormat === "miraigrid" ? miraiRoute : null,
+        route: source.catalogFormat === "miraigrid" ? miraiRoute : apiRouteLine,
         hardware: hardware || null, bandwidth: bandwidth || null,
         price: `${currency} ${amount}/${plan.name}${configurable ? "起（基础价）" : ""}`, priceValue: amount, currency,
         status, statusLabel: status === "available" ? (count === null ? "官方标注可用" : `库存 ${count}`) : status === "unavailable" ? "不可订购" : "库存未公开",
@@ -121,10 +134,15 @@ export function parseNodeMach(source, result, { baseRecord }) {
     const productId = parseStrictScalarId(p?.id);
     if (!productId || typeof p.name !== "string" || !clean(p.name) || typeof p.in_stock !== "boolean" || typeof p.payable !== "boolean" || !Number.isFinite(p.display)) throw new Error("NodeMach product schema changed");
     const spec = Object.fromEntries((p.description ?? []).map((s) => [s.key, s.value]));
+    const specText = Object.entries(spec).map(([k, v]) => `${k}: ${v}`).join(" ");
+    const specRoute = extractRouteClausesFromText(specText);
     const status = p.in_stock && p.payable ? "available" : "unavailable";
     return baseRecord(source, result, {
       id: `${source.id}:plan:${productId}`, name: clean(p.name), category: p.type === "premium" ? "vps" : "unclassified",
-      region: "美国", route: p.type === "premium" ? "CN2 GIA" : null,
+      region: "美国",
+      route: hasExplicitUnoptimizedReturn(specText)
+        ? (specRoute || "No direct route to mainland China")
+        : [...new Set([p.type === "premium" ? "CN2 GIA" : "", specRoute].filter(Boolean).flatMap((s) => s.split(" / ")))].join(" / ") || null,
       hardware: [spec.CPU, spec["内存"], spec["硬盘"]].filter(Boolean).join(" / "),
       bandwidth: [spec["带宽"], spec["流量"], spec.IP].filter(Boolean).join(" / "),
       price: `USD ${p.display}/月起`, priceValue: p.display, currency: "USD",
@@ -163,7 +181,7 @@ function jdidcRegion(text) {
     ["越南", /越南/i],
     ["泰国", /泰国/i],
     ["马来西亚", /马来/i],
-    ["中国内地", /大陆|宁波|十堰|西安|内蒙|德阳|成都|广州|深圳|上海|北京|浙江|江苏|湖北|宿迁|枣庄|镇江|泉州|福州|厦门|佛山|重庆|四川|辽宁|青岛/]
+    ["中国内地", /中国内地|中国大陆|大陆|宁波|十堰|西安|内蒙|德阳|成都|广州|深圳|上海|北京|济南|山东|浙江|江苏|湖北|宿迁|枣庄|镇江|泉州|福州|厦门|佛山|重庆|四川|辽宁|青岛|河北|河南|湖南|安徽|江西|广西|贵州|云南|陕西/]
   ];
   return choices.find(([, re]) => re.test(text))?.[0] || null;
 }
@@ -222,9 +240,10 @@ export function parseJdidcApi(source, result, { baseRecord }) {
           features["流量"]
         ].filter(Boolean).join(" / ") || descLines.filter((l) => /带宽|流量|Mbps|Gbps/i.test(l)).slice(0, 2).join(" / ") || null;
         const blob = `${fgName} ${groupName} ${item.name} ${descLines.join(" ")}`;
-        const routes = [...new Set(blob.match(/CN2\s*GIA|CN2\s*GT|CN2|CMIN2|9929|4837|BGP|IIJ|HiNet/gi) || [])].join(" / ");
-        const route = features["路线"] || features["线路"] || routes || null;
-        const isHome = /双\s*ISP|家宽|住宅/i.test(blob);
+        const routes = extractRouteClausesFromText(blob);
+        const explicitLine = features["路线"] || features["线路"] || "";
+        const route = explicitLine || routes || null;
+        const isHome = !hasExplicitNonResidential(blob) && /双\s*ISP|家宽|住宅/i.test(blob);
         const orderUrl = `${baseOrigin}/user/product-config.php?id=${encodeURIComponent(productId)}`;
         records.push(baseRecord(source, result, {
           id: `${source.id}:plan:${productId}`,

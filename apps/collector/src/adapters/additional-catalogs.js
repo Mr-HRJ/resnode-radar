@@ -1,4 +1,5 @@
 import { parse } from "node-html-parser";
+import { extractRouteClausesFromText, hasExplicitNoCnOpt, hasExplicitUnoptimizedReturn } from "@resnode-radar/contracts";
 import { parseCatalogPage } from "./catalog-pages.js";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
@@ -72,7 +73,13 @@ function parseZgo(source, result, { baseRecord }) {
         id: `${source.id}:plan:${location.key}:${productId}:${cycle}`,
         sourceUrl: pageUrl, name: label ? `${label} · ${name}` : name,
         category: "vps", region: location.label?.split(" · ")[0] || source.regionHint || null,
-        route: [...new Set(text.match(/CN2\s*GIA|CMIN2|9929|4837/gi) || [])].join(" / ") || null,
+        route: (() => {
+          const zgoExtracted = extractRouteClausesFromText(text);
+          if (hasExplicitNoCnOpt(text)) {
+            return [zgoExtracted, !hasExplicitNoCnOpt(zgoExtracted) && "No direct route to mainland China"].filter(Boolean).join(" / ");
+          }
+          return zgoExtracted || null;
+        })(),
         hardware: [cores, ram, disk].filter(Boolean).join(" / ") || null,
         bandwidth: [traffic, ip].filter(Boolean).join(" / ") || null,
         price: `${currency} ${amount} / ${period}`, priceValue: amount, currency,
@@ -192,7 +199,7 @@ function parseNosla(source, result, { baseRecord }) {
         : /法兰克福|德国/i.test(regionRaw) ? "德国"
           : /香港/i.test(regionRaw) ? "香港"
             : /新加坡/i.test(regionRaw) ? "新加坡" : null;
-    const routes = [...new Set(routeText.match(/CN2\s*GIA|CN2|CMIN2|CMI2|9929|4837|BGP/gi) || [])].join(" / ") || null;
+    const routes = extractRouteClausesFromText(routeText) || null;
 
     for (const option of select.querySelectorAll("option")) {
       const pricingId = option.getAttribute("value");
@@ -287,7 +294,10 @@ function parseBwh(source, result, { baseRecord }) {
           : /LOS ANGELES|ECOMMERCE/i.test(blob) && !/DUBAI/i.test(blob) ? "美国"
             : /DUBAI/i.test(blob) ? "阿联酋"
               : /Multiple datacenter locations/i.test(text) ? "多地区（下单选择）" : null;
-    const routes = [...new Set(blob.match(/CN2\s*GIA|CN2\s*GT|CN2|CMIN2|9929|4837/gi) || [])].join(" / ") || null;
+    const bwhTextRoute = extractRouteClausesFromText(text);
+    const routes = hasExplicitUnoptimizedReturn(text)
+      ? bwhTextRoute || "No direct route to mainland China"
+      : bwhTextRoute || [...new Set(blob.match(/CN2\s*GIA|CN2\s*GT|CN2|CMIN2|9929|4837/gi) || [])].join(" / ") || null;
     const annual = quotes.find((q) => /^Annually$/i.test(q.period));
     const altNote = quotes.length > 1 && annual && annual !== primary ? `；年付 ${annual.currency} ${annual.amount}` : "";
 

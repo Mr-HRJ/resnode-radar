@@ -3,6 +3,16 @@ import { comparePrices } from "./pricing.js";
 import { savedKey } from "./identity.js";
 import { hasSharedIpEvidence } from "./network.js";
 import {
+  NON_NATIVE_IP_NEGATION_SOURCE,
+  NON_RESIDENTIAL_NEGATION_SOURCE,
+  hasExplicitNonNativeIp,
+  hasExplicitNonResidential,
+  hasUrlNatEvidence,
+  inferVerifiedSeriesRoute,
+  isExcludedNonVpsRecord,
+  sanitizeDeclaredRoute
+} from "./route-profiles.js";
+import {
   BANDWIDTH_OPTIONS,
   BUDGET_OPTIONS,
   CPU_OPTIONS,
@@ -276,6 +286,8 @@ export const EDITORIAL_SHOP_PROFILES = Object.freeze({
 
 const SHARED_PORT_GUARD_RE = /住宅共享|共享\s*ipv4|ipv4\s*入站[^/,\n]*端口|包含\s*\d+\s*个端口/i;
 const SPECIAL_ADMIN_CHINA_PREFIX_RE = /(?:中国|中國|china)\s*[·\-/]?\s*(?=香港|澳门|澳門|台湾|台灣|臺灣|hong\s*kong|macau|macao|taiwan)/gi;
+const CHINA_CROSSBORDER_ROUTE_RE =
+  /\b(?:(?:standard|premium|direct|optimi[sz]ed)\s+)*china\s*(?:mainland\s*)?(?:standard\s*|premium\s*|direct\s*)?(?:optimi[sz]ed|route|direct|access|bandwidth|network|transit)\b/gi;
 const MAINLAND_DOMESTIC_RE =
   /中国内地|中国大陆|大陆机房|国内机房|中国机房|华北|华东|华南|华中|西南|西北|东北|北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|广西|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙|宁夏|新疆|西藏|广州|深圳|东莞|佛山|珠海|中山|惠州|江门|汕头|湛江|肇庆|清远|韶关|杭州|宁波|温州|嘉兴|湖州|绍兴|金华|台州|丽水|衢州|舟山|南京|苏州|无锡|常州|镇江|南通|扬州|徐州|宿迁|泰州|盐城|连云港|淮安|济南|青岛|烟台|威海|潍坊|淄博|枣庄|临沂|济宁|东营|德州|日照|郑州|洛阳|开封|许昌|新乡|焦作|南阳|信阳|武汉|襄阳|十堰|宜昌|荆州|黄石|孝感|长沙|株洲|湘潭|衡阳|岳阳|常德|成都|绵阳|德阳|宜宾|泸州|南充|乐山|眉山|西安|咸阳|宝鸡|渭南|延安|石家庄|廊坊|保定|唐山|秦皇岛|张家口|邯郸|沧州|太原|大同|长治|沈阳|大连|鞍山|抚顺|营口|长春|哈尔滨|大庆|齐齐哈尔|合肥|芜湖|蚌埠|宿州|淮南|马鞍山|滁州|福州|厦门|泉州|漳州|莆田|龙岩|宁德|南昌|九江|赣州|上饶|南宁|柳州|桂林|北海|海口|三亚|贵阳|遵义|贵安|昆明|曲靖|大理|兰州|西宁|银川|中卫|乌鲁木齐|克拉玛依|拉萨|呼和浩特|包头|鄂尔多斯|乌兰察布|(?:^|[\s·\-/,()[\]])(?:中国|中國)(?:$|[\s·\-/,()[\]])|\b(?:mainland\s*china|china|beijing|shanghai|tianjin|chongqing|guangzhou|shenzhen|dongguan|foshan|zhuhai|guangdong|hangzhou|ningbo|wenzhou|jiaxing|shaoxing|taizhou|zhejiang|nanjing|suzhou|wuxi|changzhou|zhenjiang|nantong|yangzhou|xuzhou|suqian|jiangsu|jinan|qingdao|yantai|weihai|zaozhuang|shandong|zhengzhou|luoyang|henan|wuhan|xiangyang|shiyan|hubei|changsha|hunan|chengdu|sichuan|xi'?an|shaanxi|shijiazhuang|langfang|baoding|hebei|taiyuan|shanxi|shenyang|dalian|liaoning|changchun|jilin|harbin|heilongjiang|hefei|wuhu|anhui|fuzhou|xiamen|quanzhou|fujian|nanchang|jiangxi|nanning|guangxi|haikou|sanya|hainan|guiyang|guizhou|kunming|yunnan|lanzhou|gansu|xining|qinghai|yinchuan|zhongwei|ningxia|urumqi|xinjiang|lhasa|tibet|hohhot|inner\s*mongolia)\b/i;
 
@@ -289,7 +301,9 @@ const mainlandProviderIds = new Set(
 );
 
 function stripSpecialAdminChina(text) {
-  return String(text || "").replace(SPECIAL_ADMIN_CHINA_PREFIX_RE, "");
+  return String(text || "")
+    .replace(SPECIAL_ADMIN_CHINA_PREFIX_RE, "")
+    .replace(CHINA_CROSSBORDER_ROUTE_RE, " ");
 }
 
 function isMainlandDomesticPlan(plan) {
@@ -330,7 +344,7 @@ export function evaluateProviderTags(provider, providerPlans = []) {
     if (SHARED_PORT_GUARD_RE.test(rawBlob)) continue;
     if (!isVerifiedCrossBorderPlan(p)) continue;
 
-    const isBaremetal = /\b(dual\s+xeon|e5-\d{4})\b|物理机|独立服务器|裸金属|dedicated\s+server|254个ip/i.test(rawBlob);
+    const isBaremetal = BARE_METAL_RE.test(rawBlob);
     if (isBaremetal) continue;
 
     // Unified live eligibility gate: require valid <=7d ECB FX snapshot across ALL currencies (including CNY), fixed cycles, and non-teaser quotes
@@ -363,7 +377,7 @@ export function evaluateProviderTags(provider, providerPlans = []) {
   const pricedCoverage = shopDenom > 0 ? catalogCount / shopDenom : 0;
   const canFallbackSpecialist = rawAvailCount === 0 || pricedCoverage >= 0.5;
 
-  const explicitResShopRe = /家宽|家寬|住宅|民宅|residential|dual[-\s]*isp|duo\s*isp|双\s*isp|雙\s*isp|本土\s*isp|本土宽带|本土寬頻|商宽|商寬|商业宽带|at\s*&\s*t|\batt\b|verizon|comcast|xfinity|frontier|spectrum|charter|cox|rcn|sprint|hinet|hkt|hkbn|hgc|i-?cable|kddi|vnpt|viettel/i;
+  const explicitResShopRe = /家宽|家寬|住宅|民宅|residential|dual[-\s]*isp|duo\s*isp|双\s*isp|雙\s*isp|本土\s*isp|本土宽带|本土寬頻|商宽|商寬|商业宽带|at\s*&\s*t|\batt\b|verizon|comcast|xfinity|frontier|spectrum|charter|cox|rcn|sprint|windstream|pavlov|hinet|seednet|apol|aptg|kbro|hkt|hkbn|hgc|i-?cable|wtt|cmhk|kddi|so-?net|asahinet|biglobe|docomo|rakuten|j:?com|telus|beanfield|starhub|glbb|dito|vnpt|viettel/i;
   let liveNonSmallCount = 0;
   let liveResCount = 0;
   let liveOptCount = 0;
@@ -373,10 +387,10 @@ export function evaluateProviderTags(provider, providerPlans = []) {
     const bw = p._numSpecs?.bandwidthMbps;
     if (Number.isFinite(bw) && bw < 50) continue;
     liveNonSmallCount += 1;
-    const resBlob = [p.name, p.route, p.ipType, p.bandwidth, p.note].map(plain).join(" ");
+    const resBlob = [p.name, sanitizeDeclaredRoute(p.route, p), inferVerifiedSeriesRoute(p), p.ipType, p.bandwidth, p.note].map(plain).join(" ");
     if (p._classify?.isResidential && explicitResShopRe.test(resBlob)) liveResCount += 1;
     if (p._classify?.hasCnOpt) liveOptCount += 1;
-    if ((p._classify?.routeProfile?.netCount || 0) >= 3 || /cn2\s*gia/i.test(`${plain(p.route)} ${plain(p.name)}`)) {
+    if ((p._classify?.routeProfile?.netCount || 0) >= 3 || /cn2\s*gia/i.test(p._declaredRouteText || `${plain(p.route)} ${plain(p.name)}`)) {
       liveTriGiaCount += 1;
     }
     const rawCpu = [p.name, p.hardware].map(plain).join(" ");
@@ -684,8 +698,8 @@ const VPS_SIGNATURE_RE = /\b(mini|starter|voyager)\b/i;
 const PREMIUM_OPT_RE = /\b(cn2\s*gia|9929|cmin2)\b/i;
 const FLAGSHIP_CPU_RE = /\b(amd\s+ryzen(?:\s*[579]?\s*\d{4}\w*)?|ryzen(?:\s*[579]?\s*\d{4}\w*)?|amd\s+epyc(?:\s*(?:7|9)\w+|\s*(?:genoa|milan|rome|turin))?|epyc\s*(?:7|9)\w+|xeon\s*(?:platinum|gold)(?:\s*\d{4}\w*)?)\b/i;
 const EXPLICIT_MULTI_VCPU_RE = /\b([2-9]|\d{2})\s*x\s*[\d.]+\s*ghz\s*vcpu/i;
-const HOME_SIGNAL_RE = /家宽|家寬|住宅|商宽|商寬|商业宽带|双\s*isp|雙\s*isp|dual[-\s]*isp|duo\s*isp|\batt\b|at\s*&\s*t|verizon|frontier|spectrum|comcast|xfinity|cox|rcn|hkt|hkbn|hgc|i-?cable|hinet|softbank|软银|軟銀|kddi|vnpt/i;
-const BARE_METAL_RE = /\b(?:dual\s+xeon|e5-\d{4}\s*v?\d*|mac\s*mini(?:\s*m\d+)?)\b|物理机|独享物理机|独立服务器|獨立伺服器|独服|獨服|裸金属|dedicated\s+server|254\s*个\s*ip/i;
+const HOME_SIGNAL_RE = /家宽|家寬|住宅|商宽|商寬|商业宽带|双\s*isp|雙\s*isp|dual[-\s]*isp|duo\s*isp|\batt\b|at\s*&\s*t|verizon|frontier|spectrum|comcast|xfinity|cox|rcn|windstream|pavlov|hkt|hkbn|hgc|i-?cable|wtt|cmhk|hinet|seednet|apol|aptg|kbro|softbank|软银|軟銀|kddi|so-?net|asahinet|biglobe|docomo|telus|beanfield|starhub|glbb|dito|vnpt|viettel/i;
+const BARE_METAL_RE = /\b(?:dual\s+xeon|mac\s*mini(?:\s*m\d+)?|[a-z]{3}\.forge\.[a-z0-9]+|bms\.[a-z0-9]+)\b|物理机|独享物理机|独立服务器|獨立伺服器|独服|獨服|裸金属|bare\s*metal|dedicated\s+server|254\s*个\s*ip/i;
 
 function formatTagTraffic(gb) {
   if (gb >= 1024 && gb % 1024 === 0) return `${gb / 1024}TB`;
@@ -1002,19 +1016,20 @@ const residentialTextRe = /家宽|家寬|住宅|民宅|residential|dual[-\s]*isp
 const nativeIpRe = /原生\s*ipv?[46]?\b|\bnative\s*ipv?[46]?\b|原生双\s*isp|原生雙\s*isp|原生住宅|原生家宽|原生家寬/i;
 const OPTIONAL_ISP_ADDON_RE =
   /[（(][^）)]*(?:可更换|可选|支持更换|付费更换|加购|升级)[^）)]*(?:双\s*isp|雙\s*isp|dual[-\s]*isp|家宽|家寬|住宅|原生\s*ip)[^）)]*[）)]|(?:可更换|可选|支持更换|付费更换|加购)\s*(?:双\s*isp|雙\s*isp|dual[-\s]*isp|家宽|家寬|住宅|原生\s*ip)/gi;
-const NON_RESIDENTIAL_NEGATION_RE =
-  /(?:非|不是|无|無|不含)\s*(?:真\s*)?(?:家宽|家寬|住宅|民宅)|非住宅|\bnon[-\s]*residential\b|\bsemi[-\s]*residential\b/gi;
-const NON_NATIVE_IP_STRIP_RE =
-  /(?:非|不是|无|無|不含)\s*原生\s*ip|广播\s*ip\s*[（(]?\s*非原生\s*[）)]?|ddos\s*原生防护|原生\s*ddos\s*防护|原生防护/gi;
+const NON_RESIDENTIAL_NEGATION_RE = new RegExp(NON_RESIDENTIAL_NEGATION_SOURCE, "gi");
+const NON_NATIVE_IP_STRIP_RE = new RegExp(
+  `${NON_NATIVE_IP_NEGATION_SOURCE}|广播\\s*ip\\s*[（(]?\\s*非原生\\s*[）)]?|ddos\\s*原生防护|原生\\s*ddos\\s*防护|原生防护`,
+  "gi"
+);
 const DUAL_ISP_RE = /双\s*isp|雙\s*isp|(?:^|[^a-z])(?:dual|duo)[-\s_]*isp(?:$|[^a-z])/i;
 const EXPLICIT_HOME_CLAIM_RE =
   /家宽|家寬|住宅|民宅|(?:^|[^a-z])residential(?:$|[^a-z])|本土宽带|本土寬頻|动态\s*ip\s*宽带|動態\s*ip\s*寬頻|(?:^|[^a-z])ftth(?:$|[^a-z])/i;
 const COMMERCIAL_BROADBAND_RE =
   /商宽|商寬|商业宽带|商業寬頻|商业静态\s*ip|(?:^|[^a-z])business\s*(?:isp|broadband|fiber)(?:$|[^a-z])|(?:^|[^a-z])beanfield(?:$|[^a-z])/i;
 const HOUSEHOLD_ISP_RE =
-  /(?:^|[^a-z])(?:at\s*&\s*t|att|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|windstream|optimum|centurylink|quantum\s*fiber|sprint|wave\s*broadband|mifflin|pavlov|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|hinet|seednet|aptg|softbank|kddi|au\s*hikari|biglobe|sonn?et|docomo|flets|kt|korea[-\s]*telecom|skb|sk\s*broadband|lg\s*u\+?|sejong|bt|sky\s*(?:uk|broadband)|virgin|vodafone|talktalk|bell|telus|rogers|vnpt|viettel|fpt|tm\s*unifi|maxis|ais|true\s*online|dito|pldt|globe\s*telecom|starhub|singtel|m1)(?:$|[^a-z])|有线宽频|有線寬頻|网上行|網上行|中华电信|中華電信|台湾大哥大|软银|軟銀/i;
+  /(?:^|[^a-z])(?:at\s*&\s*t|att|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|windstream|optimum|centurylink|quantum\s*fiber|sprint|wave\s*broadband|mifflin|pavlov|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|wtt|cmhk|hinet|seednet|apol|aptg|kbro|softbank|kddi|au\s*hikari|biglobe|so-?net|sonn?et|asahinet|docomo|rakuten|j:?com|flets|kt|korea[-\s]*telecom|skb|sk\s*broadband|lg\s*u\+?|sejong|bt|sky\s*(?:uk|broadband)|virgin|vodafone|talktalk|bell|telus|rogers|beanfield|vnpt|viettel|fpt|tm\s*unifi|maxis|ais|true\s*online|dito|pldt|globe\s*telecom|glbb|starhub|singtel|m1)(?:$|[^a-z])|有线宽频|有線寬頻|网上行|網上行|汇港电讯|匯港電訊|中华电信|中華電信|台湾大哥大|软银|軟銀/i;
 const STRICT_LOCAL_ACCESS_ISP_RE =
-  /(?:^|[^a-z])(?:at\s*&\s*t|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|optimum|quantum\s*fiber|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|hinet|sky\s*broadband|virgin\s*media|talktalk|vnpt|viettel|fpt\s*telecom)(?:$|[^a-z])|(?:^|[^a-z])att\s*(?:光纤|家宽|住宅|宽带|商宽|isp|fiber)|有线宽频|有線寬頻|网上行|網上行|中华电信\s*hinet|中華電信\s*hinet/i;
+  /(?:^|[^a-z])(?:at\s*&\s*t|verizon|frontier|spectrum|charter|comcast|xfinity|cox|astound|rcn|windstream|optimum|quantum\s*fiber|pavlov|mifflin|hkt|pccw[-\s]*hkt|hkbn|hgc|i-?cable|wtt|cmhk|hinet|seednet|apol|aptg|kbro|so-?net|kddi|au\s*hikari|biglobe|asahinet|docomo|rakuten|j:?com|sejong|sky\s*broadband|virgin\s*media|talktalk|telus|beanfield|starhub|glbb|dito|vnpt|viettel|fpt\s*telecom)(?:$|[^a-z])|(?:^|[^a-z])att\s*(?:光纤|家宽|住宅|宽带|商宽|isp|fiber)|有线宽频|有線寬頻|网上行|網上行|汇港电讯|匯港電訊|中华电信\s*hinet|中華電信\s*hinet/i;
 const BACKBONE_PSEUDO_HOME_RE =
   /(?:^|[^a-z])(?:cogent|gtt|hurricane\s*electric|arelion|telia|zayo|lumen|level\s*3)(?:$|[^a-z])/i;
 const DIAGNOSTIC_FEATURE_KEY_RE = /^(?:测试\s*ip|test\s*ip|looking\s*glass|lg|evidence|tos|aup)$/i;
@@ -1049,7 +1064,8 @@ export function classifyProduct(product) {
     .map(([key, val]) => (key ? `${key}: ${val}` : val));
   const rawIdentityBlob = [
     product?.name,
-    product?.route,
+    sanitizeDeclaredRoute(product?.route, product),
+    inferVerifiedSeriesRoute(product),
     product?.carrier,
     product?.ipType,
     product?.bandwidth,
@@ -1060,8 +1076,8 @@ export function classifyProduct(product) {
     .filter(Boolean)
     .join(" ");
 
-  const hasExplicitNonResidential = NON_RESIDENTIAL_NEGATION_RE.test(rawIdentityBlob);
-  NON_RESIDENTIAL_NEGATION_RE.lastIndex = 0;
+  const explicitNonResidential = hasExplicitNonResidential(rawIdentityBlob);
+  const explicitNonNativeIp = hasExplicitNonNativeIp(rawIdentityBlob);
 
   const cleanedBlob = rawIdentityBlob
     .replace(OPTIONAL_ISP_ADDON_RE, " ")
@@ -1069,7 +1085,7 @@ export function classifyProduct(product) {
   const nativeCleanBlob = cleanedBlob.replace(NON_NATIVE_IP_STRIP_RE, " ");
 
   const hasNatTag = Array.isArray(product?.riskTags) && product.riskTags.some((t) => t?.value === "nat-shared");
-  const isNat = hasNatTag || hasSharedIpEvidence(product);
+  const isNat = hasNatTag || hasSharedIpEvidence(product) || hasUrlNatEvidence(product);
 
   const isBaremetal = BARE_METAL_RE.test(`${plain(product?.name)} ${plain(product?.hardware)} ${plain(product?.note)}`);
   const isMainlandDomestic = isMainlandDomesticPlan({
@@ -1079,14 +1095,14 @@ export function classifyProduct(product) {
   });
 
   const isDualIsp = !isBaremetal && !isMainlandDomestic && DUAL_ISP_RE.test(cleanedBlob);
-  const isNativeIp = nativeIpRe.test(nativeCleanBlob);
+  const isNativeIp = !explicitNonNativeIp && nativeIpRe.test(nativeCleanBlob);
   const hasHouseholdIsp = HOUSEHOLD_ISP_RE.test(cleanedBlob);
   const hasExplicitHomeClaim = EXPLICIT_HOME_CLAIM_RE.test(cleanedBlob);
   const isCommercialBroadband = COMMERCIAL_BROADBAND_RE.test(cleanedBlob);
   const isBackbonePseudoHome = BACKBONE_PSEUDO_HOME_RE.test(cleanedBlob) && !hasHouseholdIsp && !isDualIsp;
 
   let isResidential = false;
-  if (!isBaremetal && !hasExplicitNonResidential && !isMainlandDomestic && !isBackbonePseudoHome) {
+  if (!isBaremetal && !explicitNonResidential && !isMainlandDomestic && !isBackbonePseudoHome) {
     if (rawCategory === "home") {
       isResidential =
         isDualIsp ||
@@ -1179,7 +1195,7 @@ export function buildEventIndex(events = []) {
 }
 
 export function normalizeProduct(raw, index, exchangeRates, eventIndex = new Map(), now = Date.now()) {
-  if (Array.isArray(raw?.riskTags) && !hasSharedIpEvidence(raw)) {
+  if (Array.isArray(raw?.riskTags) && !hasSharedIpEvidence(raw) && !hasUrlNatEvidence(raw)) {
     raw = { ...raw, riskTags: raw.riskTags.filter((tag) => tag?.value !== "nat-shared") };
   }
   const providerObj = resolveProvider(raw);
@@ -1209,6 +1225,7 @@ export function normalizeProduct(raw, index, exchangeRates, eventIndex = new Map
   const normalized = {
     ...raw,
     diagnostic: Boolean(raw?.diagnostic) || ["blocked", "error"].includes(raw?.status),
+    _excludedNonVps: isExcludedNonVpsRecord(raw),
     _idx: index,
     _key: key,
     _providerId: providerId,
@@ -1345,7 +1362,7 @@ export function matchesBudgetRange(product, filters) {
 }
 
 export function matchesFilters(product, filters = DEFAULT_FILTERS, savedSet = new Set()) {
-  if (!product || product.diagnostic) return false;
+  if (!product || product.diagnostic || product._excludedNonVps) return false;
   const c = product._classify;
 
   if (filters.track === "home" && !c.isResidential) return false;
@@ -1404,6 +1421,8 @@ export function isCurrentCatalogPlan(record) {
   return (
     Boolean(record) &&
     !record.diagnostic &&
+    !record._excludedNonVps &&
+    !isExcludedNonVpsRecord(record) &&
     !["blocked", "error"].includes(record.status) &&
     !record.raw?.historical &&
     !record.rawFlags?.historical &&
@@ -1415,7 +1434,7 @@ export function isCurrentCatalogPlan(record) {
 export function rankProvidersByPopularity(allPlans = [], facetCounts = null) {
   const scaleMap = new Map();
   for (const p of allPlans) {
-    if (!p || p.diagnostic) continue;
+    if (!p || p.diagnostic || p._excludedNonVps) continue;
     let cur = scaleMap.get(p._providerId);
     if (!cur) {
       cur = { avail: 0, total: 0, current: 0, plans: [] };
@@ -1758,6 +1777,7 @@ export function providerHealth(provider, allRecords = []) {
 
   for (const r of matched) {
     if (r.collection?.pageLimitReached) pageLimitReached = true;
+    if (r._excludedNonVps || isExcludedNonVpsRecord(r)) continue;
     if (r.diagnostic) {
       diagnostics.push(r);
       if (r.status === "blocked") blocked += 1;

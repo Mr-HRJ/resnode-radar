@@ -1,11 +1,25 @@
 import { createHash } from "node:crypto";
 import { parse } from "node-html-parser";
+import {
+  NON_RESIDENTIAL_NEGATION_SOURCE,
+  explicitCityLabelForCountry,
+  extractRouteClausesFromText,
+  hasExplicitNonNativeIp,
+  hasExplicitNonResidential,
+  hasExplicitUnoptimizedReturn,
+  stripCpuCodenames,
+  stripLocaleUrlNoise
+} from "@resnode-radar/contracts";
+
+const NON_RESIDENTIAL_STRIP_RE = new RegExp(NON_RESIDENTIAL_NEGATION_SOURCE, "gi");
+const EXPLICIT_CARD_LOCATION_RE =
+  /(?:datacenter|data\s*center|server\s*location|location|机房|機房|数据中心|數據中心|位置|地区|地區|节点|節點)\s*[:：]\s*([^\n/|;；]+)/i;
 
 const pricePattern = /(?:US\$|CA\$|C\$|HK\$|NT\$|A\$|[¥￥$€£]|\b(?:USD|CNY|CAD|EUR|GBP|HKD|RMB)\b)\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*(?:€|£|元|USD\b|CNY\b|CAD\b|EUR\b|GBP\b|HKD\b)/i;
-const specsPattern = /\b(?:vCPU|vCore|CPU|RAM|Storage|DDR[345]|KVM|VDS|VPS|NVMe|SSD|HDD)\b|\d\s*(?:GB|MB|TB|G)[\s/]|内存|記憶體|云服务器|雲伺服器|虚拟服务器/i;
-const excludedPattern = /独立服务器|獨立伺服器|独服|獨服|裸金属|bare\s*metal|dedicated\s*server|域名注册|域名註冊|domain\s*registration|reseller\s*hosting|shared\s*hosting|cpanel\s*hosting|SSL\s*certificates/i;
+const specsPattern = /\b(?:vCPUs?|vCores?|CPUs?|Cores?|RAM|Memory|Storage|DDR[345]|KVM|VDS|VPS|NVMe|SSD|HDD)\b|\d\s*(?:GB|MB|TB|G)[\s/]|内存|記憶體|云服务器|雲伺服器|虚拟服务器/i;
+const excludedPattern = /独立服务器|獨立伺服器|独服|獨服|裸金属|bare\s*metal|dedicated\s*server|\b(?:[A-Z]{3}\.Forge\.[A-Za-z0-9]+|bms\.[a-z0-9]+)\b|域名注册|域名註冊|domain\s*registration|reseller\s*hosting|shared\s*hosting|cpanel\s*hosting|SSL\s*certificates/i;
 const nonProductNamePattern = /^(?:Additional Services|Simple pricing|Popular Plans|Configuration|VPS Plans & Pricing)$/i;
-const hardwarePattern = /\d+\s*(?:vCPU|vCore|CPU|Cores?\b|核)|(?:CPU|内存|RAM|Memory)\s*[:：]?\s*\d+|\d+\s*(?:GB|MB|G)\s*(?:RAM|DDR|内存)|\d+\s*(?:GB|MB)\s+(?:Memory|内存)/i;
+const hardwarePattern = /\d+\s*(?:[x×*]\s*)?(?:vCPUs?|vCores?|CPUs?|Cores?\b|核)|(?:CPU|内存|RAM|Memory)\s*[:：]?\s*\d+|\d+\s*(?:GB|MB|G)\s*(?:RAM|Memory|DDR|内存)|\d+\s*(?:GB|MB)\s+(?:Memory|内存)/i;
 const orderPattern = /订购|訂購|购买|購買|立即开通|部署|選購|Order|Buy|Purchase|Deploy|Configure|Get started/i;
 const cardSelector = ".package, .product, .product-card, .card-product, .fh-product-card, .pricing-card, .pricing-box, .pricing-plan, .plan, .plan-card, .price-box, #products .card, [data-product-id], [itemtype*='Product']";
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
@@ -113,18 +127,20 @@ function textLines(node) {
   return copy.structuredText.replace(/\u00a0/g, " ").split(/\n|\r/).map(clean).filter(Boolean);
 }
 
-function regionFrom(value) {
+function regionFrom(rawValue) {
+  const value = stripLocaleUrlNoise(stripCpuCodenames(rawValue));
+  if (!value) return null;
   const options = [
-    ["香港", /香港|Hong[- ]?Kong|\bHKG\d*\b|\b(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable)\b/i],
-    ["台湾", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|Taipei|Taiwan|Changhua|Miaoli|Taichung|\bTPE\d*\b|\bHiNet\b/i],
-    ["日本", /日本|东京|東京|大阪|Tokyo|Osaka|Japan|\bTYO\d*\b|\bNRT\d*\b/i],
-    ["新加坡", /新加坡|Singapore|\bSIN\b|\bSGP\b/i],
-    ["美国", /美国|美國|洛杉矶|洛杉磯|圣何塞|聖荷西|西雅图|西雅圖|达拉斯|達拉斯|凤凰城|鳳凰城|纽约|紐約|芝加哥|硅谷|迈阿密|阿什本|盐湖城|堪萨斯|夏威夷|加州|美西|美东|Los[- ]?Angeles|San[- ]?Jose|Seattle|Dallas|Phoenix|New[- ]?York|United[- ]?States|New[- ]?Jersey|Manassas|Miami|Ashburn|Irvine|Odessa|Hawaii|Washington,?\s+D\.?C\.?|\bUS\b|\bLAX\d*\b|\bSJC\d*\b/i],
-    ["英国", /英国|英國|伦敦|倫敦|考文垂|London|Coventry|United[- ]?Kingdom|\bUK\b|\bGB\b/i],
+    ["香港", /香港|Hong[- ]?Kong|\bHKG\d*\b|\bHK\b|\b(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable|WTT|CMHK)\b/i],
+    ["台湾", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|Taipei|Taiwan|Changhua|Miaoli|Taichung|\bTPE\d*\b|\bTW\b|\bTWG\d*\b|\bTWPX\b|\bHiNet\b|\bSeedNet\b|\bAPOL\b|\bKbro\b/i],
+    ["日本", /日本|东京|東京|大阪|Tokyo|Osaka|Japan|\bJPN\d*\b|\bJP\b|\bTYO\d*\b|\bNRT\d*\b|\bKIX\d*\b|\bOSA\d*\b/i],
+    ["新加坡", /新加坡|Singapore|\bSIN\b|\bSGP\b|\bSG\b/i],
+    ["美国", /美国|美國|洛杉矶|洛杉磯|圣何塞|聖荷西|西雅图|西雅圖|达拉斯|達拉斯|凤凰城|鳳凰城|纽约|紐約|芝加哥|硅谷|迈阿密|阿什本|盐湖城|堪萨斯|夏威夷|加州|美西|美东|Los[- ]?Angeles|San[- ]?Jose|Seattle|Dallas|Phoenix|New[- ]?York|United[- ]?States|New[- ]?Jersey|Manassas|Miami|Ashburn|Irvine|Odessa|Hawaii|Washington,?\s+D\.?C\.?|\bUSA?\b|\bLAX\d*\b|\bSJC\d*\b|\bWDC\b|(?:^|[\s/\-_])LA(?:$|[\s/\-_0-9])/i],
+    ["英国", /英国|英國|伦敦|倫敦|考文垂|纽卡斯尔|曼彻斯特|London|Coventry|Newcastle|Manchester|Britain|England|United[- ]?Kingdom|\bUK\b|\bLON\d*\b|\bLHR\d*\b|[?&]region=gb\b|^GB$/i],
     ["德国", /德国|德國|法兰克福|法蘭克福|柏林|纽伦堡|Germany|Frankfurt|Berlin|Nuremberg|\bDE\b|\bFRA\d*\b/i],
     ["荷兰", /荷兰|荷蘭|阿姆斯特丹|Netherlands|Amsterdam|\bAMS\d*\b/i],
     ["韩国", /韩国|韓國|首尔|首爾|Korea|Seoul|\bICN\d*\b/i],
-    ["加拿大", /加拿大|多伦多|温哥华|蒙特利尔|Canada|Toronto|Vancouver|Montreal|\bYYZ\d*\b|\bBeanfield\b/i],
+    ["加拿大", /加拿大|多伦多|温哥华|蒙特利尔|Canada|Toronto|Vancouver|Montreal|\bYYZ\d*\b|\bBeanfield\b|\bCA\s+Cloud\b/i],
     ["澳大利亚", /Australia|Sydney|Melbourne|澳大利亚|澳大利亞|澳洲|悉尼|墨尔本/i],
     ["土耳其", /Turkey|Türkiye|Istanbul|土耳其|伊斯坦布尔/i],
     ["法国", /France|Paris|法国|法國|巴黎/i],
@@ -147,15 +163,15 @@ function regionFrom(value) {
 
 function classifyCatalogCardCategory(name, cardSpecsText) {
   const raw = `${name} ${cardSpecsText}`;
-  if (/\b(?:Dual\s+Xeon|E5-\d{4}\s*v?\d*|Mac\s*mini)\b|独立服务器|獨立伺服器|独服|獨服|物理机|裸金属|dedicated\s+server/i.test(raw)) {
+  if (/\b(?:Dual\s+Xeon|Mac\s*mini|[A-Z]{3}\.Forge\.[A-Za-z0-9]+|bms\.[a-z0-9]+)\b|独立服务器|獨立伺服器|独服|獨服|物理机|裸金属|bare\s*metal|dedicated\s*server/i.test(raw)) {
     return "vps";
   }
   const cleaned = raw
     .replace(/[（(][^）)]*(?:可更换|可选|支持更换|付费更换|加购|升级)[^）)]*(?:双\s*ISP|雙\s*ISP|Dual[-\s]*ISP|家宽|家寬|住宅)[^）)]*[）)]/gi, " ")
     .replace(/(?:可更换|可选|支持更换|付费更换|加购)\s*(?:双\s*ISP|雙\s*ISP|Dual[-\s]*ISP|家宽|家寬|住宅)/gi, " ")
-    .replace(/(?:非|不是|无|無|不含)\s*(?:真\s*)?(?:家宽|家寬|住宅|民宅)|\bnon[-\s]*residential\b|\bsemi[-\s]*residential\b/gi, " ");
+    .replace(NON_RESIDENTIAL_STRIP_RE, " ");
   const hasDualIsp = /双\s*ISP|雙\s*ISP|(?:^|[^a-z])(?:dual|duo)[-_ ]*isp(?:$|[^a-z])/i.test(cleaned);
-  const hasLocalIsp = /(?:^|[^a-z])(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable|HiNet|AT\s*&\s*T|Verizon|Frontier|Spectrum|Comcast|Xfinity|Cox|RCN|VNPT|Viettel)(?:$|[^a-z])/i.test(cleaned);
+  const hasLocalIsp = /(?:^|[^a-z])(?:HKT|PCCW-HKT|HKBN|HGC|i-?Cable|WTT|CMHK|HiNet|SeedNet|APOL|Kbro|So-?Net|KDDI|AsahiNet|BIGLOBE|Docomo|Telus|StarHub|AT\s*&\s*T|Verizon|Frontier|Spectrum|Comcast|Xfinity|Cox|RCN|VNPT|Viettel)(?:$|[^a-z])/i.test(cleaned);
   if (/(?:^|[^a-z])(?:Cogent|GTT)(?:$|[^a-z])/i.test(cleaned) && !hasDualIsp && !hasLocalIsp) {
     return "vps";
   }
@@ -264,24 +280,72 @@ export function parseCatalogPage(source, result, helpers) {
     const count = soldOut ? 0 : stock ? Number(stock[1] ?? stock[2]) : null;
     const specificOrder = !source.sharedOrderEntry && order && /(?:pid=|product_id=|plan_id=|\/(?:store|products|cart)\/[^/]+\/[^/?#]+|\/order\/[^/?#]+|\/configure\/[^/?#]+)/i.test(order.url.split("#")[0]);
     if (configurable && !specificOrder) continue;
+    const isRootHomepageTeaser =
+      source.discover !== false &&
+      !specificOrder &&
+      !soldOut &&
+      count === null &&
+      (() => {
+        try {
+          const basePath = new URL(base).pathname;
+          const ordPath = order?.url ? new URL(order.url).pathname.replace(/\/+$/, "") : "";
+          return basePath === "/" && (ordPath === "/store" || ordPath === "/cart");
+        } catch {
+          return false;
+        }
+      })();
+    if (isRootHomepageTeaser) continue;
     const status = soldOut || count === 0 ? "unavailable" : (count > 0 || specificOrder) ? "available" : "unknown";
     const features = node.querySelectorAll("li, .package-features div, .product-features div").map((n) => clean(n.text)).filter((x) => specsPattern.test(x) || /流量|带宽|頻寬|\b(?:transfer|traffic|bandwidth|IPv[46]|Gbps|Mbps)\b/i.test(x));
     const cellFeatures = node.tagName === "TR" ? node.querySelectorAll("td").slice(1).map((n) => clean(n.text)).filter((x) => specsPattern.test(x) || /Gbps|Mbps|IPv[46]/i.test(x)) : [];
     const specs = [...new Set([...features, ...cellFeatures, ...lines.filter((x) => specsPattern.test(x) || /Gbps|Mbps|流量|带宽/i.test(x))])].filter((x) => x.length < 180);
-    const hardware = specs.filter((x) => /CPU|vCore|RAM|DDR|SSD|NVMe|HDD|Storage|内存|記憶體|硬盘|磁碟|核心/i.test(x)).slice(0,5).join(" / ");
+    const hardware = specs.filter((x) => /v?CPUs?|vCores?|Cores?\b|RAM|Memory|DDR|SSD|NVMe|HDD|Storage|内存|記憶體|硬盘|磁碟|核心/i.test(x)).slice(0,5).join(" / ");
     const bandwidth = specs.filter((x) => /流量|带宽|頻寬|transfer|traffic|bandwidth|IPv[46]|Gbps|Mbps/i.test(x)).slice(0,3).join(" / ");
-    const routes = [...new Set(value.match(/CN2\s*GIA|CN2\s*GT|CMIN2|9929|4837|AS\d{3,6}|BGP|IIJ|HiNet|SoftBank|软银|雙\s*ISP|双\s*ISP|Dual\s*ISP|Duo\s*ISP|原生\s*IP|HKT|HKBN|HGC|AT&T|Frontier|Verizon|Spectrum/gi) ?? [])].join(" / ");
+    const bodyValue = clean(lines.filter((line) => line !== name).join(" "));
+    const bodyRoutes = extractRouteClausesFromText(bodyValue);
+    const bodyBlocksTitle =
+      hasExplicitUnoptimizedReturn(bodyValue) ||
+      hasExplicitNonResidential(bodyValue) ||
+      hasExplicitNonNativeIp(bodyValue);
+    const titleRoutes = bodyBlocksTitle ? "" : extractRouteClausesFromText(name);
+    const routes = [...new Set([bodyRoutes, titleRoutes].filter(Boolean).flatMap((s) => s.split(" / ")))].join(" / ");
     const category = classifyCatalogCardCategory(name, `${hardware} ${bandwidth} ${routes} ${features.join(" ")}`);
     const quickcart = order && new URL(order.url);
     const quickcartIdentity = quickcart?.searchParams.get("module") === "quickcart" && /^\d+$/.test(quickcart.searchParams.get("id") || "");
     // Hash routers identify the offer, but a marketing link alone proves no stock.
     const routedOrder = quickcart && orderRouteHash.test(quickcart.hash);
     const identity = specificOrder || quickcartIdentity || routedOrder ? order.url : `${base}|${name}`;
-    const pathSlug = (() => { try { return new URL(base).pathname; } catch { return ""; } })();
+    const urlRouteSlug = (uStr) => {
+      if (!uStr) return "";
+      try {
+        const u = new URL(uStr);
+        return stripLocaleUrlNoise(
+          decodeURIComponent(`${u.pathname} ${u.searchParams.get("rp") || ""} ${u.searchParams.get("region") ? `region=${u.searchParams.get("region")}` : ""}`)
+        );
+      } catch {
+        return "";
+      }
+    };
+    const pathSlug = `${urlRouteSlug(base)} ${urlRouteSlug(order?.url)}`;
+    const explicitCardLocLine = lines.map((line) => line.match(EXPLICIT_CARD_LOCATION_RE)?.[1]).find(Boolean) || bodyValue.match(EXPLICIT_CARD_LOCATION_RE)?.[1] || "";
+    const explicitCardCountry = regionFrom(explicitCardLocLine);
+    const resolvedRegion =
+      regionFrom(name) ||
+      explicitCardCountry ||
+      regionFrom(pathSlug) ||
+      regionFrom(bodyValue) ||
+      regionFrom(source.pageLabel || "") ||
+      regionFrom(pageTitle);
+    const explicitCity =
+      resolvedRegion && !/多地区/.test(resolvedRegion)
+        ? explicitCityLabelForCountry(resolvedRegion, `${name} ${explicitCardLocLine}`)
+        : "";
+    const resolvedRegionEntry = explicitCity ? `${resolvedRegion} · ${explicitCity}` : resolvedRegion;
     records.push(baseRecord(source, result, {
       id: `${source.id}:plan:${createHash("sha256").update(identity).digest("hex").slice(0,16)}`,
       sourceUrl: base, name, category,
-      region: regionFrom(name) || regionFrom(`${source.pageLabel || ""} ${pathSlug}`) || regionFrom(value) || regionFrom(pageTitle),
+      region: resolvedRegion,
+      ...(resolvedRegion && !/多地区/.test(resolvedRegion) ? { regions: [resolvedRegionEntry] } : {}),
       route: routes || null,
       hardware: hardware || null, bandwidth: bandwidth || null,
       note: `官方产品页信息；${priceNote ? `${priceNote}；` : ""}购买前请确认当前库存与计费周期`,

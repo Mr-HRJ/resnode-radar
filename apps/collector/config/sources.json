@@ -963,19 +963,19 @@
         "pid": "151",
         "name": "MINIBOX-10-512 (DC99)",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "152",
         "name": "BIGGERBOX-20-1024 (DC99)",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "153",
         "name": "POWERBOX (DC99)",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "154",
@@ -987,13 +987,13 @@
         "pid": "156",
         "name": "BIGGERBOX-PRO (DC1)",
         "region": "美国",
-        "route": "CN2 GIA / CMIN2"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "157",
         "name": "MEGABOX-PRO (DC1)",
         "region": "美国",
-        "route": "CN2 GIA / CMIN2"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "158",
@@ -1017,19 +1017,19 @@
         "pid": "164",
         "name": "20G KVM - ECOMMERCE SLA LOS ANGELES",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "87",
         "name": "SPECIAL 20G KVM PROMO V5 - CN2 GIA ECOMMERCE",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "94",
         "name": "SPECIAL 10G KVM PROMO V5 - CN2 GIA LIMITED EDITION",
         "region": "美国",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       },
       {
         "pid": "105",
@@ -1047,7 +1047,7 @@
         "pid": "132",
         "name": "SPECIAL 40G KVM PROMO V5 - CN2 GIA-E LIMITED EDITION",
         "region": "多地区（下单选择）",
-        "route": "CN2 GIA"
+        "route": "CN2 GIA / 9929 / CMIN2"
       }
     ]
   },
@@ -1160,6 +1160,9 @@
     "category": "unclassified",
     "adapter": "public_catalog",
     "url": "https://gomami.io/",
+    "excludePaths": [
+      "/store/hkg-forge"
+    ],
     "requestIntervalMs": 2000,
     "maxPages": 12
   },

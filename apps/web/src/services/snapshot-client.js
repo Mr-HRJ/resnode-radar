@@ -141,7 +141,7 @@ export async function normalizeSnapshotPayload(
   const diagnostics = [];
   for (const rec of allRecords) {
     if (rec.diagnostic) diagnostics.push(rec);
-    else plans.push(rec);
+    else if (!rec._excludedNonVps) plans.push(rec);
   }
 
   return {
@@ -167,7 +167,7 @@ export function normalizeSnapshotPayloadSync(payload, nowMs = Date.now()) {
   const diagnostics = [];
   for (const rec of allRecords) {
     if (rec.diagnostic) diagnostics.push(rec);
-    else plans.push(rec);
+    else if (!rec._excludedNonVps) plans.push(rec);
   }
   return { payload, allRecords, plans, diagnostics, events, eventIndex };
 }

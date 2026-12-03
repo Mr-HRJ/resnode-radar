@@ -1,8 +1,9 @@
 import { parse } from "node-html-parser";
+import { extractRouteClausesFromText } from "@resnode-radar/contracts";
 import { cleanPublicUrl, catalogUrlAllowed } from "./catalog-pages.js";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
-const countries = { Japan: "日本", "Hong Kong": "香港", Malaysia: "马来西亚", "United States": "美国", "United Kingdom": "英国", Germany: "德国", Netherlands: "荷兰", "The Netherlands": "荷兰", Amsterdam: "荷兰", Poland: "波兰", Singapore: "新加坡", Australia: "澳大利亚", Canada: "加拿大", France: "法国", Sweden: "瑞典" };
+const countries = { Japan: "日本", "Hong Kong": "香港", Malaysia: "马来西亚", "United States": "美国", "United Kingdom": "英国", Germany: "德国", Netherlands: "荷兰", "The Netherlands": "荷兰", Amsterdam: "荷兰", Poland: "波兰", Singapore: "新加坡", Australia: "澳大利亚", Canada: "加拿大", France: "法国", Sweden: "瑞典", Estonia: "爱沙尼亚" };
 function regionLabel(published) {
   if (!published) return null;
   if (published.includes("·")) return "多地区（下单选择）";
@@ -65,7 +66,7 @@ function evoxt(source, result, baseRecord, root, base) {
         sourceUrl: base, name: `${plan} · ${groupName}`, category: "vps",
         region: regionLabel(publishedRegions),
         regions: [...new Set(publishedRegions.split("·").map((region) => regionLabel(clean(region))).filter(Boolean))],
-        route: groupName,
+        route: extractRouteClausesFromText(specs.join(" ")) || groupName,
         hardware: `${specs[0]} CPU / ${specs[1]} RAM / ${specs[2]} Storage`,
         bandwidth: [`${specs[3]} Monthly Transfer`, port].filter(Boolean).join(" / "),
         price: pricing.price, priceValue: pricing.priceValue, currency: pricing.currency,
@@ -111,7 +112,7 @@ function vps(source, result, baseRecord, root, base) {
     if (!hardware) throw new Error("V.PS public plan hardware missing");
     records.push(baseRecord(source, result, {
       id: `${source.id}:plan:vps:${family}:${productId}`,
-      sourceUrl: base, name, category: "vps", region: /^Hong Kong$/i.test(publishedCity ?? "") ? "香港" : regionLabel(publishedCountry), route: null,
+      sourceUrl: base, name, category: "vps", region: /^Hong Kong$/i.test(publishedCity ?? "") ? "香港" : regionLabel(publishedCountry), route: extractRouteClausesFromText(specs.join(" ")) || null,
       hardware, bandwidth: specs.filter((spec) => /transfer|IPv[46]|\bport\b|Gbps|Mbps/i.test(spec)).join(" / ") || null,
       price: pricing.price, priceValue: pricing.priceValue, currency: pricing.currency,
       ...stock, orderUrl: order.href,

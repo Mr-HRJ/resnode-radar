@@ -3296,7 +3296,8 @@
 
 /* Newly mounted blocks should be visible immediately while scrolling. */
 .terminal-canvas [data-virtual-block] tr,
-.terminal-canvas [data-virtual-block] .plan-card {
+.terminal-canvas [data-virtual-block] .plan-card,
+.terminal-canvas .virtual-card-block .plan-card {
   animation: none !important;
 }
 
@@ -4647,6 +4648,10 @@
   transform: translateY(-2.5px);
   box-shadow: var(--shadow-md);
   border-color: var(--border-strong);
+}
+
+.virtual-card-block .plan-card:hover {
+  transform: translateY(-1px);
 }
 
 .plan-card:hover::after,

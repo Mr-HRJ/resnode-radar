@@ -1,4 +1,9 @@
 import { parse } from "node-html-parser";
+import {
+  extractRouteClausesFromText,
+  hasExplicitNonResidential,
+  hasExplicitUnoptimizedReturn
+} from "@resnode-radar/contracts";
 
 // Parsers for billing portals whose public storefront renders the full plan
 // list without login:
@@ -83,9 +88,15 @@ export function parseHaloCloudCatalog(source, result, { baseRecord }) {
         ? 0
         : parseStrictFiniteNumber(rawSetupFee);
     if (setupFee === null || setupFee < 0) throw new Error("HaloCloud setup fee changed");
+    const nodeDesc = clean(parse(String(node.description || "")).text);
+    const planText = lines.join(" ");
+    const planRoute = extractRouteClausesFromText(planText);
+    const haloRoute = hasExplicitUnoptimizedReturn(planText)
+      ? planRoute || "No direct route to mainland China"
+      : [clean(node.name), nodeDesc, planRoute].filter(Boolean).join(" · ") || null;
     return [baseRecord(source, result, {
       id: `${source.id}:plan:${plan.id}`, sourceUrl: result.finalUrl, name: plan.name, category: "vps",
-      region: regionFrom(payload.data.regions.find((region) => region.id === node.region_id)?.name || plan.group_name), route: node.name,
+      region: regionFrom(payload.data.regions.find((region) => region.id === node.region_id)?.name || plan.group_name), route: haloRoute,
       hardware: lines.filter((line) => /CPU|Memory|Disk|RAM|SSD|NVMe/i.test(line)).join(" / ") || null,
       bandwidth: lines.filter((line) => /Bandwidth|Traffic|IPv[46]/i.test(line)).join(" / ") || null,
       price: `$${Number(plan.pricing[cycle]).toFixed(2)} / ${cycleNames[cycle]}`, priceValue: Number(plan.pricing[cycle]), currency: "USD",
@@ -125,10 +136,13 @@ export function parseMoonvmCatalog(source, result, { baseRecord }) {
       if (order && (order.origin !== new URL(source.url).origin || !/^\/store\/[^/]+\/[^/]+\/?$/.test(order.searchParams.get("rp") || order.pathname))) throw new Error("MoonVM order link outside official product routes");
       const soldOut = /Out of Stock|Sold Out/i.test(clean(card.querySelector(".pricing-link")?.text));
       const status = soldOut ? "unavailable" : order && !disabled ? "available" : "unknown";
+      const moonLinesText = lines.join(" ");
+      const moonCardRoute = extractRouteClausesFromText(moonLinesText);
+      const moonNonRes = hasExplicitNonResidential(moonLinesText);
       records.push(baseRecord(source, result, {
         id: `${source.id}:plan:${pid}:${variant}`, sourceUrl: source.url,
-        name, category: /HiNet|HGC|HKT|WTT|APOL/i.test(group) ? "home" : "vps",
-        region: regionFrom(group), route: group,
+        name, category: !moonNonRes && /HiNet|HGC|HKT|WTT|APOL/i.test(group) ? "home" : "vps",
+        region: regionFrom(group), route: moonNonRes || hasExplicitUnoptimizedReturn(moonLinesText) ? (moonCardRoute || group) : [group, moonCardRoute].filter(Boolean).join(" / "),
         hardware: lines.filter((line) => /CPU|RAM|DDR|SSD|NVMe|HDD/i.test(line)).join(" / ") || null,
         bandwidth: lines.filter((line) => /Mbps|Gbps|IPv[46]|traffic|\b\d+\s*[GT]B\b/i.test(line) && !/CPU|RAM|DDR|SSD|NVMe|HDD/i.test(line)).join(" / ") || null,
         price: `${amountText} ${cycle}`, priceValue: amount, currency: source.currency || "USD",
@@ -204,7 +218,7 @@ export function parseHostbillOnestep(source, result, { baseRecord }) {
       name,
       category: "vps",
       region: regionFrom(variant) || regionFrom(baseName) || regionFrom(pageContext) || null,
-      route: null,
+      route: extractRouteClausesFromText(specs.map(([k, v]) => `${k}: ${v}`).join(" ")) || null,
       hardware: hardware || null,
       bandwidth: bandwidth || null,
       note: "官方 HostBill 公开订购页套餐；价格为页面展示的首个计费周期，下单前请确认配置与周期。",
@@ -270,7 +284,9 @@ export function parseShandunCatalog(source, result, { baseRecord }) {
     const specs = shandunSpecs(item.description).slice(0, 8);
     const hardware = specs.filter((line) => /處理器|处理器|CPU|EPYC|Xeon|Platinum|NVMe|SSD|內存|内存|RAM/i.test(line)).join(" / ");
     const bandwidth = specs.filter((line) => /Mbps|Gbps|頻寬|频宽|带宽|流量|IPv4|IPv6|\bIP\b|DDoS|防禦|防御/i.test(line)).join(" / ");
-    const routes = [...new Set(`${name} ${specs.join(" ")}`.match(/CN2\s*GIA|CN2|CMIN2|9929|4837|BGP/gi) ?? [])].map((r) => r.toUpperCase()).join(" / ");
+    const shandunText = `${name} ${specs.join(" ")}`;
+    const routes = extractRouteClausesFromText(shandunText);
+    const shandunNonRes = hasExplicitNonResidential(shandunText);
     const cycle = clean(item.cycle) || "1個月";
     const priced = amount !== null && amount > 0;
     const orderUrl = `${storeUrl}?id=${encodeURIComponent(id)}`;
@@ -280,7 +296,7 @@ export function parseShandunCatalog(source, result, { baseRecord }) {
       id: `${source.id}:plan:${id}`,
       sourceUrl: page.href,
       name,
-      category: /雙\s*ISP|双\s*ISP|家寬|家宽|住宅|residential/i.test(`${name} ${specs.join(" ")}`) ? "home" : "vps",
+      category: !shandunNonRes && /雙\s*ISP|双\s*ISP|家寬|家宽|住宅|residential/i.test(shandunText) ? "home" : "vps",
       region: shandunRegions[regionName] ?? regionFrom(regionName) ?? null,
       route: routes || null,
       hardware: hardware || null,

@@ -6,7 +6,7 @@ import { formatSnapshotId, projectToCompact } from "@resnode-radar/contracts";
 import AnnouncementsCard from "../src/components/radar/AnnouncementsCard.vue";
 import { mountApp } from "../src/main.js";
 import { mountReviewDossier } from "../src/review-main.js";
-import { loadRadarSnapshot } from "../src/services/snapshot-client.js";
+import { loadRadarSnapshot, normalizeSnapshotPayloadSync } from "../src/services/snapshot-client.js";
 
 function makeCompactBundle(payload, observationsByProduct = new Map()) {
   const v1Sha256 = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
@@ -2139,5 +2139,74 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     expect(bgWrapper.find("[data-fake-radar-ready]").exists()).toBe(true);
     expect(bgWrapper.find("[data-async-view-error]").exists()).toBe(false);
     bgWrapper.unmount();
+  });
+
+  it("excludes legacy Gomami Forge dedicated servers and root /store summary cards from plans in both loadRadarSnapshot and normalizeSnapshotPayloadSync", async () => {
+    const now = Date.parse("2026-11-30T08:00:00.000Z");
+    const payload = makeBasePayload(now);
+    const baseProd = payload.products[1];
+    payload.products = [
+      {
+        ...baseProd,
+        id: "catalog-gomami:plan:jpn-pulse-nano",
+        sourceId: "catalog-gomami",
+        providerId: "gomami",
+        provider: "Gomami(狗妈咪)",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "🗻JPN.Pulse.Nano",
+        region: null,
+        route: null,
+        sourceUrl: "https://gomami.io/store/jpn-pulse",
+        orderUrl: "https://gomami.io/store/jpn-pulse/jpnpulsenano"
+      },
+      {
+        ...baseProd,
+        id: "catalog-gomami:plan:hkg-forge-mini",
+        sourceId: "catalog-gomami",
+        providerId: "gomami",
+        provider: "Gomami(狗妈咪)",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "⛰️HKG.Forge.Mini",
+        region: "香港",
+        route: null,
+        sourceUrl: "https://gomami.io/store/hkg-forge",
+        orderUrl: "https://gomami.io/store/hkg-forge/hkgforgemini"
+      },
+      {
+        ...baseProd,
+        id: "catalog-gomami:plan:home-teaser",
+        sourceId: "catalog-gomami",
+        providerId: "gomami",
+        provider: "Gomami(狗妈咪)",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "Mini",
+        region: null,
+        route: null,
+        stockCount: null,
+        sourceUrl: "https://gomami.io/",
+        orderUrl: "https://gomami.io/store"
+      }
+    ];
+    payload.events = [];
+
+    const syncRes = normalizeSnapshotPayloadSync(payload, now);
+    expect(syncRes.plans.map((p) => p.name)).toEqual(["🗻JPN.Pulse.Nano"]);
+    expect(syncRes.plans[0]._classify.ipTier.label).toBe("回国优化");
+    expect(syncRes.plans[0]._location.code).toBe("JP");
+
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    const asyncRes = await loadRadarSnapshot({
+      nowMs: now,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) return Response.json(snapshot);
+        return new Response("Not Found", { status: 404 });
+      }
+    });
+    expect(asyncRes.plans.map((p) => p.name)).toEqual(["🗻JPN.Pulse.Nano"]);
   });
 });

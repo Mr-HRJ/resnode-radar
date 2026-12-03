@@ -650,7 +650,8 @@ export function projectToCompact(
     if (record.error !== undefined) compact.error = record.error;
     if (record.diagnostic) compact.diagnostic = true;
     if (record.httpStatus !== undefined) compact.httpStatus = record.httpStatus;
-    if (record.raw?.features !== undefined) compact.features = record.raw.features;
+    const recordFeatures = record.features !== undefined ? record.features : record.raw?.features;
+    if (recordFeatures !== undefined) compact.features = recordFeatures;
     if (rawFlags) compact.rawFlags = rawFlags;
     if (record.verification && typeof record.verification === "object") {
       const v = record.verification;
@@ -858,10 +859,13 @@ export function assertLosslessParity(fullPayload, serializedCompactJson, nowMs =
     if (JSON.stringify(f._planTags) !== JSON.stringify(d._planTags)) {
       throw new Error(`Parity failure [${f.id}]: planTags mismatch`);
     }
+    if (Boolean(f._excludedNonVps) !== Boolean(d._excludedNonVps)) {
+      throw new Error(`Parity failure [${f.id}]: excludedNonVps mismatch`);
+    }
   }
 
-  const fullPlans = normFullAll.filter((p) => !p.diagnostic);
-  const decPlans = normDecAll.filter((p) => !p.diagnostic);
+  const fullPlans = normFullAll.filter((p) => !p.diagnostic && !p._excludedNonVps);
+  const decPlans = normDecAll.filter((p) => !p.diagnostic && !p._excludedNonVps);
 
   for (const opt of SORT_OPTIONS) {
     const idsF = sortProducts(fullPlans, opt.value).map((p) => p.id);

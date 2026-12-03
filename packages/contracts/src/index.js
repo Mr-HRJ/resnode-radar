@@ -2,6 +2,7 @@ export * from "./providers-catalog.js";
 export * from "./affiliates-catalog.js";
 export * from "./community-config.js";
 export * from "./sponsors-catalog.js";
+export * from "./route-profiles.js";
 export * from "./network.js";
 export * from "./pricing.js";
 export * from "./identity.js";

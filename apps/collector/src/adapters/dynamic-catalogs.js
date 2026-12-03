@@ -1,4 +1,5 @@
 import { constants, createHash, createPublicKey, publicEncrypt, randomBytes } from "node:crypto";
+import { extractRouteClausesFromText, hasExplicitUnoptimizedReturn } from "@resnode-radar/contracts";
 
 const countries = { "asia-hk": "香港", "asia-jp": "日本", "asia-kr": "韩国", "asia-sg": "新加坡", "asia-tw": "台湾", "na-us": "美国" };
 const cycles = { monthly: "月", quarterly: "季", semi_annually: "半年", annually: "年", biennially: "两年", triennially: "三年" };
@@ -117,10 +118,18 @@ function parseNeburst(source, result, payload, { baseRecord }) {
       const bandwidth = [shapeSpec(shape.bandwidth, "GB"), shapeSpec(shape.network_speed, "Mbps")].filter(Boolean).join(" / ");
       const features = Object.fromEntries(Object.entries({ CPU: shapeSpec(shape.cpu, "vCPU"), RAM: memory, Storage: disk, "Network speed": shapeSpec(shape.network_speed, "Mbps"), Traffic: shapeSpec(shape.bandwidth, "GB") }).filter(([, value]) => value));
       const priceText = quote(currency, amount, cycles[cycle] || cycle);
+      const shapeName = text(shape.display_name || shape.name);
+      const shapeDesc = [text(shape.group), text(shape.description)].filter(Boolean).join(" ");
+      const shapeExtractedRoute = extractRouteClausesFromText(shapeDesc);
+      const neburstRoute = hasExplicitUnoptimizedReturn(shapeDesc)
+        ? shapeExtractedRoute || "No direct route to mainland China"
+        : /premium\s*optimi[sz]ed/i.test(text(shape.group)) || /^(?:S3N|P5N)-/i.test(shapeName)
+          ? ["Premium Optimized (CN2 GIA / 9929 / CMIN2)", shapeExtractedRoute].filter(Boolean).join(" / ")
+          : shapeExtractedRoute || null;
       records.push(baseRecord(source, result, {
         id: `${source.id}:plan:${region?.code || "unmapped"}:${shapeId}:${cycle || "unpriced"}`,
-        name: text(shape.display_name || shape.name), category: "vps",
-        region: region ? countries[region.code] || null : null, route: null,
+        name: shapeName, category: "vps",
+        region: region ? countries[region.code] || null : null, route: neburstRoute,
         hardware: hardware || null, bandwidth: bandwidth || null,
         price: priceText && configurable ? `${priceText}起（默认配置）` : priceText, priceValue: amount, currency,
         status, statusLabel: status === "available" ? "官方标注可用" : status === "unavailable" ? "官方标注不可用" : "库存未确认",
