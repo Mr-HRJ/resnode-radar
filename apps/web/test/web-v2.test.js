@@ -1801,4 +1801,44 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
       vi.useRealTimers();
     }
   });
+
+  it("omits the AnnouncementsCard section from RadarView while preserving backend announcements payload", async () => {
+    setupHostDom("https://vpsld.com/?view=radar");
+    const now = Date.parse("2026-11-30T08:00:00.000Z");
+    const at = new Date(now - 60_000).toISOString();
+    const payload = makeBasePayload(now);
+    payload.announcements = {
+      sources: [{ id: "dmit-rss", name: "DMIT Official", status: "ok", checkedAt: at }],
+      items: [
+        {
+          id: "ann-1",
+          title: "DMIT HKG Restock Notice",
+          url: "https://www.dmit.io/announcements/1",
+          source: "DMIT Official",
+          trust: "official",
+          firstSeenAt: at,
+          candidates: []
+        }
+      ]
+    };
+
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    const app = mountApp({
+      initialNowMs: now,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) return Response.json(snapshot);
+        return new Response("Not Found", { status: 404 });
+      }
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    expect(app.store.state.view).toBe("radar");
+    expect(app.store.rawPayload.value?.announcements?.items?.length).toBe(1);
+    expect(document.querySelector('[aria-label="公告与优惠线索"]')).toBeNull();
+    expect(document.querySelector(".ann-compact-bar")).toBeNull();
+    expect(document.body.textContent).not.toContain("公告与优惠线索");
+  });
 });

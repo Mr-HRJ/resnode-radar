@@ -19,7 +19,6 @@ import {
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
-import AnnouncementsCard from "./AnnouncementsCard.vue";
 import RadarSelect from "../ui/RadarSelect.vue";
 import {
   renderSpecsParts,
@@ -644,8 +643,6 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
         </div>
       </div>
     </section>
-
-    <AnnouncementsCard :feed="store.rawPayload.value?.announcements" />
 
     <section v-if="filteredEvents.length === 0" class="empty-state-card">
       <ElEmpty
