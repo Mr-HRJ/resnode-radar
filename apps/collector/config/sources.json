@@ -564,9 +564,16 @@
     "provider": "PittQiao(PQS)",
     "category": "unclassified",
     "adapter": "public_catalog",
-    "url": "https://www.pqs.pw/",
+    "catalogFormat": "pqs",
+    "url": "https://www.pqs.pw/index.php?m=pqs_orderform",
+    "website": "https://www.pqs.pw/",
+    "allowedOrigins": [
+      "https://www.pqs.pw"
+    ],
+    "ipFamily": 4,
+    "discover": false,
     "requestIntervalMs": 2000,
-    "maxPages": 12
+    "maxPages": 1
   },
   {
     "id": "catalog-leikwanhost",

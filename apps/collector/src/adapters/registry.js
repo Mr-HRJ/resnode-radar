@@ -41,6 +41,7 @@ export const REGISTERED_CATALOG_FORMATS = Object.freeze([
   "nosla",
   "panstar",
   "paymenter",
+  "pqs",
   "shandun",
   "sixclouds",
   "skyline",

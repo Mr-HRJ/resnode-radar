@@ -3,10 +3,12 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { parseCatalogPage, cleanPublicUrl, catalogUrlAllowed, canonicalCatalogPageKey, discoverCatalogLinks } from "./adapters/catalog-pages.mjs";
 import { monitorPublicCatalog, parseUsvps24 } from "./adapters/public-catalog.mjs";
-import { parseCatalogApi, parseJdidcApi, parseNodeMach, parseBlossomHostApi, parseHkcloudxOrder } from "./adapters/catalog-api.mjs";
-import { validateSafeFetchUrl } from "../apps/collector/src/transport/safe-fetch.js";
+import { parseCatalogApi, parseJdidcApi, parseNodeMach, parseBlossomHostApi, parseHkcloudxOrder, parsePqsOrderform } from "./adapters/catalog-api.mjs";
+import { createSafeDnsLookup, validateSafeFetchDestination, validateSafeFetchUrl } from "../apps/collector/src/transport/safe-fetch.js";
 import { providers } from "../providers.js";
 import { providerHealth, isTrustedProviderUrl } from "@resnode-radar/contracts";
+import { enrichProductSignals } from "@resnode-radar/collector";
+import { fetchHttp2 } from "../apps/collector/src/transport/http2-client.js";
 import { priceQuote, comparePrices } from "../pricing.js";
 const source = { id: "vendor", providerId: "vendor", provider: "Vendor", url: "https://vendor.example/store/vps", adapter: "public_catalog" };
 const baseRecord = (s, r, x) => ({ sourceId: s.id, provider: s.provider, sourceUrl: s.url, ...x });
@@ -825,4 +827,194 @@ test("catalog parser handles negative stock sentinels, per-card starting-from pr
   assert.equal(ch.region, "瑞士");
 
   assert.equal(isTrustedProviderUrl("https://my.frantech.ca/cart.php?a=add&pid=1439", "buyvm"), true);
+});
+
+test("PQS orderform parser maps live VPS/home/IPLC stock, excludes Dedicated, and enforces strict origin/price/stock honesty", () => {
+  const pqsSource = {
+    id: "catalog-pqs",
+    providerId: "pqs",
+    provider: "PittQiao(PQS)",
+    category: "unclassified",
+    adapter: "public_catalog",
+    catalogFormat: "pqs",
+    url: "https://www.pqs.pw/index.php?m=pqs_orderform",
+    website: "https://www.pqs.pw/",
+    allowedOrigins: ["https://www.pqs.pw"],
+    ipFamily: 4
+  };
+  const pqsHtml = `
+    <div class="row pqs-product-grid">
+      <div class="pqs-product-col" data-gid="83" data-type="VPS" data-country="TW" data-region="TPE" data-network="standard" data-soldout="0">
+        <div class="pqs-product-card">
+          <div class="pqs-card-topline">
+            <div><span class="pqs-region-tag">台灣 · 台北</span><span class="pqs-policy-tag">重置方案</span></div>
+            <span class="pqs-pid">PID 429</span>
+          </div>
+          <div class="pqs-card-title-wrap"><h3>TP-ECO-VDS-200M</h3><div class="pqs-card-series">台北 ECO</div></div>
+          <div class="pqs-price"><strong>$741 TWD</strong><span>/ 月</span></div>
+          <div class="pqs-spec-list">
+            <div class="pqs-spec-item"><small>CPU</small><strong>2 vCPU</strong></div>
+            <div class="pqs-spec-item"><small>內存</small><strong>2 GB</strong></div>
+            <div class="pqs-spec-item"><small>硬盤</small><strong>15 GB NVMe</strong></div>
+            <div class="pqs-spec-item"><small>寬帶</small><strong>200 Mbps 峰值</strong></div>
+          </div>
+          <div class="pqs-quick-network"><span>1 個台灣原生固定 IPv4</span><span>不限總流量（合理使用）</span></div>
+          <div class="pqs-stock-status">可訂購</div>
+          <div class="pqs-plan-note"><strong>重置方案</strong><span>有默認流量額度，用盡後可免費重置。</span></div>
+          <div class="pqs-card-actions"><a href="cart.php?a=add&pid=429&currency=3">立即訂購</a></div>
+        </div>
+      </div>
+      <div class="pqs-product-col" data-gid="62" data-type="VPS" data-country="HK" data-region="HKG" data-network="dynamic" data-soldout="0">
+        <div class="pqs-product-card">
+          <div class="pqs-card-topline">
+            <div><span class="pqs-region-tag">香港 · 香港</span><span class="pqs-policy-tag">動態家寬</span></div>
+            <span class="pqs-pid">PID 298</span>
+          </div>
+          <div class="pqs-card-title-wrap"><h3>S</h3><div class="pqs-card-series">香港 HKT</div></div>
+          <div class="pqs-price"><strong>$2,888 TWD</strong><span>/ 月</span></div>
+          <div class="pqs-spec-list">
+            <div class="pqs-spec-item"><small>CPU</small><strong>2 vCPU</strong></div>
+            <div class="pqs-spec-item"><small>內存</small><strong>2 GB</strong></div>
+            <div class="pqs-spec-item"><small>硬盤</small><strong>20 GB SSD</strong></div>
+            <div class="pqs-spec-item"><small>寬帶</small><strong>1000 Mbps</strong></div>
+          </div>
+          <div class="pqs-stock-status">有庫存：10</div>
+          <div class="pqs-card-actions"><a href="cart.php?a=add&pid=298&currency=3">立即訂購</a></div>
+        </div>
+      </div>
+      <div class="pqs-product-col" data-gid="45" data-type="IPLC" data-country="CNX" data-region="CNX" data-network="iplc" data-soldout="1">
+        <div class="pqs-product-card is-soldout">
+          <div class="pqs-card-topline">
+            <div><span class="pqs-region-tag">中國大陸跨境 · 專線</span><span class="pqs-policy-tag">IPLC 專線</span></div>
+            <span class="pqs-pid">PID 525</span>
+          </div>
+          <div class="pqs-card-title-wrap"><h3>滬日 IPLC 10 Mbps 獨享</h3><div class="pqs-card-series">上海 → 日本 IPLC</div></div>
+          <div class="pqs-price"><strong>$5,929 TWD</strong><span>/ 月</span></div>
+          <div class="pqs-spec-list">
+            <div class="pqs-spec-item"><small>CPU</small><strong>2 vCPU</strong></div>
+            <div class="pqs-spec-item"><small>內存</small><strong>2 GB</strong></div>
+            <div class="pqs-spec-item"><small>硬盤</small><strong>10 GB SSD</strong></div>
+            <div class="pqs-spec-item"><small>寬帶</small><strong>10 Mbps 獨享</strong></div>
+          </div>
+          <div class="pqs-stock-status">暫時售罄</div>
+          <div class="pqs-card-actions"><button disabled>暫時售罄</button></div>
+        </div>
+      </div>
+      <div class="pqs-product-col" data-gid="99" data-type="Dedicated" data-country="TW" data-region="TPE" data-network="dia" data-soldout="0">
+        <div class="pqs-product-card">
+          <div class="pqs-card-topline"><div><span class="pqs-region-tag">台灣 · 台北</span></div><span class="pqs-pid">PID 424</span></div>
+          <div class="pqs-card-title-wrap"><h3>TP-ECO-E3-100M</h3><div class="pqs-card-series">台北 ECO 獨立服務器</div></div>
+          <div class="pqs-price"><strong>$5,682 TWD</strong><span>/ 月</span></div>
+          <div class="pqs-stock-status">可訂購</div>
+          <div class="pqs-card-actions"><a href="cart.php?a=add&pid=424&currency=3">立即訂購</a></div>
+        </div>
+      </div>
+    </div>`;
+
+  const rows = parsePqsOrderform(pqsSource, htmlResult(pqsHtml, { finalUrl: pqsSource.url }), { baseRecord });
+  assert.equal(rows.length, 3);
+  const [tw, hk, iplc] = rows;
+  assert.equal(tw.id, "catalog-pqs:pid:429");
+  assert.equal(tw.name, "台北 ECO · TP-ECO-VDS-200M");
+  assert.equal(tw.category, "vps");
+  assert.equal(tw.region, "台湾");
+  assert.deepEqual(tw.regions, ["台湾 · 台北"]);
+  assert.equal(tw.price, "TWD 741/月");
+  assert.equal(priceQuote(tw).currency, "TWD");
+  assert.equal(priceQuote(tw).monthly, 741);
+  assert.equal(tw.status, "available");
+  assert.equal(tw.stockCount, null);
+  assert.equal(tw.orderUrl, "https://www.pqs.pw/cart.php?a=add&pid=429");
+  // PID=429 must never be misclassified as HTTP 429 blocked evidence
+  const enrichedTw = enrichProductSignals({ ...tw, httpStatus: 200 });
+  assert.equal(enrichedTw.evidenceLevel.value, "official-order");
+
+  assert.equal(hk.id, "catalog-pqs:pid:298");
+  assert.equal(hk.name, "香港 HKT · S");
+  assert.equal(hk.category, "home");
+  assert.equal(hk.region, "香港");
+  assert.equal(hk.status, "available");
+  assert.equal(hk.stockCount, 10);
+  assert.equal(hk.priceValue, 2888);
+
+  assert.equal(iplc.id, "catalog-pqs:pid:525");
+  assert.equal(iplc.status, "unavailable");
+  assert.equal(iplc.stockCount, 0);
+  assert.equal(iplc.orderUrl, null);
+  assert.equal(iplc.route, "IPLC");
+
+  // Excluded Dedicated card missing PID must not break parsing of valid VPS cards on the same page
+  const dedicatedNoPidHtml = pqsHtml.replace('<span class="pqs-pid">PID 424</span>', '<span class="pqs-pid"></span>');
+  assert.equal(
+    parsePqsOrderform(pqsSource, htmlResult(dedicatedNoPidHtml, { finalUrl: pqsSource.url }), { baseRecord }).length,
+    3
+  );
+
+  // Negative sentinel, data-soldout contradiction, and ambiguous wording stay unknown/null
+  const edgeHtml = pqsHtml
+    .replace("有庫存：10", "有庫存：-1")
+    .replace("暫時售罄", "庫存待核驗");
+  const edgeRows = parsePqsOrderform(pqsSource, htmlResult(edgeHtml, { finalUrl: pqsSource.url }), { baseRecord });
+  assert.equal(edgeRows[1].status, "unknown");
+  assert.equal(edgeRows[1].stockCount, null);
+  assert.equal(edgeRows[2].status, "unknown");
+  assert.equal(edgeRows[2].stockCount, null);
+
+  // Reject malformed price, extra/duplicate query params, and non-HTTPS endpoints
+  assert.throws(
+    () => parsePqsOrderform(pqsSource, htmlResult(pqsHtml.replace("$741 TWD", "$7,41 TWD"), { finalUrl: pqsSource.url }), { baseRecord }),
+    /price schema changed/
+  );
+  assert.throws(
+    () => parsePqsOrderform(pqsSource, htmlResult(pqsHtml, { finalUrl: "https://www.pqs.pw/index.php?m=pqs_orderform&currency=3" }), { baseRecord }),
+    /requires the official/
+  );
+  assert.throws(
+    () => parsePqsOrderform(pqsSource, htmlResult(pqsHtml, { finalUrl: "https://www.pqs.pw/index.php?m=pqs_orderform&m=other" }), { baseRecord }),
+    /requires the official/
+  );
+  assert.throws(
+    () => parsePqsOrderform(pqsSource, htmlResult(pqsHtml, { finalUrl: "http://www.pqs.pw/index.php?m=pqs_orderform" }), { baseRecord }),
+    /requires the official/
+  );
+  assert.equal(catalogUrlAllowed("http://www.pqs.pw/index.php?m=pqs_orderform", pqsSource), false);
+  assert.throws(
+    () => validateSafeFetchUrl("http://www.pqs.pw/index.php?m=pqs_orderform", { initialUrl: pqsSource.url, source: pqsSource }),
+    /protocol downgrade/i
+  );
+  // ipFamily cannot be combined with proxyUrl
+  assert.throws(
+    () => fetchHttp2(pqsSource.url, { proxyUrl: "http://127.0.0.1:17897", ipFamily: 4 }),
+    /ipFamily cannot be combined with proxyUrl/
+  );
+});
+
+test("safe-fetch ipFamily=4 pins IPv4 while keeping fail-closed SSRF validation across all resolved addresses", async () => {
+  const dualStackLookup = async () => [
+    { address: "2606:4700:3108::ac42:28ad", family: 6 },
+    { address: "172.66.40.173", family: 4 }
+  ];
+  const lookupV4 = createSafeDnsLookup({ ipFamily: 4, lookupImpl: dualStackLookup });
+  const chosen = await new Promise((resolve, reject) => {
+    lookupV4("www.pqs.pw", {}, (err, addr, fam) => (err ? reject(err) : resolve({ addr, fam })));
+  });
+  assert.deepEqual(chosen, { addr: "172.66.40.173", fam: 4 });
+
+  // Private IPv6 alongside public IPv4 must STILL fail closed
+  const poisonedLookup = async () => [
+    { address: "fc00::1", family: 6 },
+    { address: "172.66.40.173", family: 4 }
+  ];
+  const lookupPoisoned = createSafeDnsLookup({ ipFamily: 4, lookupImpl: poisonedLookup });
+  await assert.rejects(
+    () => new Promise((resolve, reject) => lookupPoisoned("www.pqs.pw", {}, (err, addr) => (err ? reject(err) : resolve(addr)))),
+    /Blocked DNS resolution to private or internal IP/
+  );
+
+  // IPv6-only host must fail closed when ipFamily=4 is required
+  const ipv6OnlyLookup = async () => [{ address: "2606:4700:3108::ac42:28ad", family: 6 }];
+  await assert.rejects(
+    () => validateSafeFetchDestination("https://www.pqs.pw/index.php?m=pqs_orderform", { ipFamily: 4, lookupImpl: ipv6OnlyLookup }),
+    /no IPv4 address/
+  );
 });

@@ -566,3 +566,236 @@ export function parseHkcloudxOrder(source, result, { baseRecord }) {
   }
   return records;
 }
+
+function pqsRegionFromCard(countryCode, regionTag) {
+  const code = String(countryCode || "").toUpperCase();
+  const tag = clean(regionTag || "");
+  const parts = tag.split(/[·•]/).map(clean).filter(Boolean);
+  const rawCity = parts.length >= 2 ? parts[1] : "";
+  const normalizeCity = (c) =>
+    c
+      .replace(/^臺北$/, "台北")
+      .replace(/^東京$/, "东京")
+      .replace(/^河內$/, "河内")
+      .replace(/^廣東$/, "广东")
+      .replace(/^專線$/, "");
+
+  if (code === "TW" || /台灣|台湾/.test(tag)) {
+    const city = normalizeCity(rawCity);
+    return { region: "台湾", regions: [city && city !== "台湾" ? `台湾 · ${city}` : "台湾"] };
+  }
+  if (code === "HK" || /香港/.test(tag)) {
+    return { region: "香港", regions: ["香港"] };
+  }
+  if (code === "JP" || /日本/.test(tag)) {
+    const city = normalizeCity(rawCity);
+    return { region: "日本", regions: [city && city !== "日本" ? `日本 · ${city}` : "日本"] };
+  }
+  if (code === "VN" || /越南/.test(tag)) {
+    const city = normalizeCity(rawCity);
+    return { region: "越南", regions: [city && city !== "越南" ? `越南 · ${city}` : "越南"] };
+  }
+  if (code === "CNX" || /中國大陸|中国大陆/.test(tag)) {
+    const city = normalizeCity(rawCity);
+    return { region: "中国内地", regions: [city ? `中国内地 · ${city}` : "中国内地"] };
+  }
+  return { region: null, regions: [] };
+}
+
+export function parsePqsOrderform(source, result, { baseRecord }) {
+  const pageUrl = result.finalUrl || source.url;
+  const page = new URL(pageUrl);
+  if (
+    page.origin !== "https://www.pqs.pw" ||
+    page.pathname !== "/index.php" ||
+    page.search !== "?m=pqs_orderform"
+  ) {
+    throw new Error("PQS parser requires the official https://www.pqs.pw/index.php?m=pqs_orderform endpoint");
+  }
+  const root = parse(result.html);
+  const cards = root.querySelectorAll(".pqs-product-col");
+  if (!cards.length) {
+    throw new Error("PQS orderform schema changed: product cards missing");
+  }
+  const seenPids = new Set();
+  const records = [];
+  for (const card of cards) {
+    const dataType = clean(card.getAttribute("data-type") || "");
+    if (/^dedicated$/i.test(dataType)) {
+      continue;
+    }
+    const pidRaw = clean(card.querySelector(".pqs-pid")?.text || "");
+    const pidMatch = pidRaw.match(/^PID\s+(\d+)$/i);
+    if (!pidMatch) {
+      throw new Error(`PQS orderform schema changed: missing PID (${pidRaw})`);
+    }
+    const pid = pidMatch[1];
+    if (seenPids.has(pid)) {
+      throw new Error(`PQS duplicate PID: ${pid}`);
+    }
+    seenPids.add(pid);
+
+    const h3 = clean(card.querySelector(".pqs-card-title-wrap h3, h3")?.text || "");
+    const series = clean(card.querySelector(".pqs-card-series")?.text || "");
+    if (!h3) {
+      throw new Error(`PQS orderform schema changed: missing plan name for PID ${pid}`);
+    }
+    if (
+      /獨立服務器|独立服务器|獨服|独服|物理機|物理机|裸金屬|裸金属|dedicated\s*server|bare\s*metal/i.test(`${h3} ${series}`)
+    ) {
+      continue;
+    }
+
+    const name = series && !h3.toLowerCase().includes(series.toLowerCase()) ? `${series} · ${h3}` : h3;
+
+    const priceStrong = clean(card.querySelector(".pqs-price strong")?.text || "");
+    const priceSpan = clean(card.querySelector(".pqs-price span")?.text || "");
+    const priceFull = clean(card.querySelector(".pqs-price")?.text || "");
+    const priceMatch = priceStrong.match(/^\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s+(TWD|USD|CNY|HKD)$/i);
+    const cycleMatch = priceSpan.match(/^\/\s*(月|季|半年|年)$/);
+    if (!priceMatch || !cycleMatch) {
+      throw new Error(`PQS price schema changed on PID ${pid}: ${priceFull}`);
+    }
+    const amount = Number(priceMatch[1].replace(/,/g, ""));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error(`PQS invalid price on PID ${pid}: ${priceFull}`);
+    }
+    const currency = priceMatch[2].toUpperCase();
+    const cycleLabel = cycleMatch[1];
+    const startingFrom = /(?:starting\s+(?:from|at)|从开始|起價|起价|(?:\d|元|月|年)\s*起(?:\s|$))/i.test(priceFull);
+    const amountText = Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
+
+    const specMap = {};
+    for (const item of card.querySelectorAll(".pqs-spec-item")) {
+      const label = clean(item.querySelector("small")?.text || "");
+      const val = clean(item.querySelector("strong")?.text || "");
+      if (label && val) specMap[label] = val;
+    }
+    const cpu = specMap["CPU"] || null;
+    const ramRaw = specMap["內存"] || specMap["内存"] || specMap["RAM"] || null;
+    const ram = ramRaw ? (/RAM/i.test(ramRaw) ? ramRaw : `${ramRaw} RAM`) : null;
+    const disk = specMap["硬盤"] || specMap["硬盘"] || specMap["Storage"] || null;
+    const bw = specMap["寬帶"] || specMap["带宽"] || specMap["Bandwidth"] || null;
+    const quickNet = card.querySelectorAll(".pqs-quick-network span").map((s) => clean(s.text)).filter(Boolean);
+    const hardware = [cpu, ram, disk].filter(Boolean).join(" / ") || null;
+    const bandwidth = [bw, ...quickNet].filter(Boolean).join(" / ") || null;
+
+    const stockText = clean(card.querySelector(".pqs-stock-status")?.text || "");
+    if (!stockText) {
+      throw new Error(`PQS stock schema changed on PID ${pid}: missing stock badge`);
+    }
+    const dataSoldOut = clean(card.getAttribute("data-soldout") || "");
+    const orderAnchor = card
+      .querySelectorAll("a[href]")
+      .map((a) => (a.rawAttributes?.href ?? a.getAttribute("href") ?? "").replace(/&amp;/gi, "&"))
+      .find((href) => {
+        if (!href) return false;
+        try {
+          const u = new URL(href, pageUrl);
+          return u.origin === "https://www.pqs.pw" && u.pathname === "/cart.php" && u.searchParams.get("a") === "add" && u.searchParams.get("pid") === pid;
+        } catch {
+          return false;
+        }
+      });
+    const canonicalOrderUrl = orderAnchor ? `https://www.pqs.pw/cart.php?a=add&pid=${encodeURIComponent(pid)}` : null;
+
+    const qtyMatch = stockText.match(/^(?:有庫存|有库存|庫存|库存)\s*[:：]?\s*([+-]?\d+)$/);
+    const explicitSoldOut = /^(?:暫時售罄|暂时售罄|已售罄|售罄|無庫存|无库存|缺貨|缺货|Sold Out|Out of Stock)$/i.test(stockText);
+    const explicitOrderable = /^(?:可訂購|可订购|有貨|有货|In Stock)$/i.test(stockText);
+
+    let status;
+    let statusLabel;
+    let stockCount;
+    if (qtyMatch) {
+      const qty = Number(qtyMatch[1]);
+      if (!Number.isSafeInteger(qty) || qty < 0) {
+        status = "unknown";
+        statusLabel = "库存待核验";
+        stockCount = null;
+      } else if (qty === 0) {
+        status = "unavailable";
+        statusLabel = "已售罄";
+        stockCount = 0;
+      } else if (dataSoldOut === "1" || !canonicalOrderUrl) {
+        status = "unknown";
+        statusLabel = "库存待核验";
+        stockCount = null;
+      } else {
+        status = "available";
+        statusLabel = `库存 ${qty}`;
+        stockCount = qty;
+      }
+    } else if (explicitSoldOut) {
+      status = "unavailable";
+      statusLabel = "已售罄";
+      stockCount = 0;
+    } else if (explicitOrderable) {
+      if (dataSoldOut === "1" || !canonicalOrderUrl) {
+        status = "unknown";
+        statusLabel = "库存待核验";
+        stockCount = null;
+      } else {
+        status = "available";
+        statusLabel = "可订购入口";
+        stockCount = null;
+      }
+    } else {
+      status = "unknown";
+      statusLabel = "库存待核验";
+      stockCount = null;
+    }
+
+    const regionTag = clean(card.querySelector(".pqs-region-tag")?.text || "");
+    const { region, regions } = pqsRegionFromCard(card.getAttribute("data-country"), regionTag);
+    const dataNetwork = clean(card.getAttribute("data-network") || "").toLowerCase();
+    const policyTags = card.querySelectorAll(".pqs-policy-tag").map((el) => clean(el.text)).filter(Boolean);
+    const blob = `${series} ${h3} ${policyTags.join(" ")} ${bandwidth || ""}`;
+    const isHome =
+      !hasExplicitNonResidential(blob) &&
+      (["dynamic", "business"].includes(dataNetwork) ||
+        /動態家寬|动态家宽|靜態商寬|静态商宽|HKT|HiNet|SeedNet|FPT|家寬|家宽|商寬|商宽|住宅/i.test(blob));
+    const extractedRoute = extractRouteClausesFromText(blob);
+    const route =
+      extractedRoute ||
+      (dataNetwork === "iplc" ? "IPLC" : dataNetwork === "cn2" ? "CN2" : dataNetwork === "dia" ? "DIA" : null);
+    const noteEl = card.querySelector(".pqs-plan-note");
+    const noteText = noteEl ? clean(noteEl.text) : "";
+
+    records.push(
+      baseRecord(source, result, {
+        id: `${source.id}:pid:${pid}`,
+        sourceUrl: "https://www.pqs.pw/index.php?m=pqs_orderform",
+        name,
+        category: isHome ? "home" : "vps",
+        region,
+        ...(regions.length ? { regions } : {}),
+        route,
+        hardware,
+        bandwidth,
+        price: `${startingFrom ? "起价 " : ""}${currency} ${amountText}/${cycleLabel}`,
+        priceValue: amount,
+        currency,
+        status,
+        statusLabel,
+        stockCount,
+        orderUrl: status === "available" ? canonicalOrderUrl : null,
+        note: noteText || "官方 PQS 商店实时方案目录。",
+        evidence: `Official PQS orderform PID=${pid}; type=${dataType || "unknown"}; soldout=${dataSoldOut || "unspecified"}; stockText=${stockText}; orderLink=${Boolean(canonicalOrderUrl)}`,
+        raw: {
+          pid,
+          gid: clean(card.getAttribute("data-gid") || "") || null,
+          type: dataType || null,
+          series: series || null,
+          country: clean(card.getAttribute("data-country") || "") || null,
+          network: dataNetwork || null,
+          policyTags,
+          stockText
+        }
+      })
+    );
+  }
+  if (!records.length) {
+    throw new Error("PQS orderform returned no VPS plans");
+  }
+  return records;
+}

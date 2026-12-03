@@ -145,7 +145,8 @@ export function computeEvidenceLevel(product) {
   }
   if (
     product.status === "blocked" ||
-    /blocked|被阻断|403|429|official direct fetch blocked/i.test(evidence)
+    [401, 403, 429].includes(product.httpStatus) ||
+    /\bblocked\b|被阻断|HTTP\s*(?:401|403|429)\b|official direct fetch blocked/i.test(evidence)
   ) {
     return { value: "blocked", label: "直连受阻", className: "is-blocked", rank: 5 };
   }
@@ -611,12 +612,17 @@ export async function runCollection({
               fetchImpl !== globalThis.fetch &&
               !isNativeNodeFetch(fetchImpl)
           );
+          const ipFamily = source.ipFamily === 4 || source.ipFamily === 6 ? source.ipFamily : null;
+          if (ipFamily && source.proxyUrl) {
+            throw new Error("Source ipFamily cannot be combined with proxyUrl");
+          }
           if (lookupImpl || usesRealNetwork) {
             await validateSafeFetchDestination(currentUrl, {
               initialUrl: redirects > 0 ? initialUrl : undefined,
               source,
               allowLoopback,
               allowUnresolvedForMockFetch: allowUnresolved,
+              ...(ipFamily ? { ipFamily } : {}),
               ...(lookupImpl ? { lookupImpl } : {})
             });
           } else {
@@ -640,6 +646,7 @@ export async function runCollection({
             ...(source.transport === "http2" || useSafeSocketHttp
               ? {
                   allowLoopback,
+                  ...(ipFamily ? { ipFamily } : {}),
                   ...(useSafeSocketHttp
                     ? {
                         initialUrl: redirects > 0 ? initialUrl : undefined,
@@ -702,7 +709,7 @@ export async function runCollection({
         source.signal?.throwIfAborted();
         lastError = error;
         const nonRetryable =
-          /AaITR URL|outside configured official hosts|outside approved provider host|Blocked fetch to private|Blocked DNS resolution|Disallowed URL protocol|Refused insecure protocol downgrade|HTTP request budget exceeded|embedded credentials|redirect limit exceeded|exceeds size limit/i.test(
+          /AaITR URL|outside configured official hosts|outside approved provider host|Blocked fetch to private|Blocked DNS resolution|Disallowed URL protocol|Refused insecure protocol downgrade|HTTP request budget exceeded|ipFamily cannot be combined with proxyUrl|embedded credentials|redirect limit exceeded|exceeds size limit/i.test(
             String(error?.message || "")
           );
         if (

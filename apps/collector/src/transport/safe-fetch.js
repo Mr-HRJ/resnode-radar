@@ -277,7 +277,7 @@ export function validateSafeFetchUrl(
   const enforceHttpsOrigin =
     source?.strictHttpsOrigin === true ||
     source?.adapter === "public_catalog" ||
-    ["vmiss", "blossomhost", "hkcloudx"].includes(source?.catalogFormat);
+    ["vmiss", "blossomhost", "hkcloudx", "pqs"].includes(source?.catalogFormat);
   if (
     enforceHttpsOrigin &&
     !initialIsLoopback &&
@@ -345,7 +345,8 @@ export async function validateSafeFetchDestination(
     source = null,
     allowLoopback = false,
     lookupImpl = dnsLookup,
-    allowUnresolvedForMockFetch = false
+    allowUnresolvedForMockFetch = false,
+    ipFamily = null
   } = {}
 ) {
   const href = validateSafeFetchUrl(rawUrl, { baseUrl, initialUrl, source, allowLoopback });
@@ -353,8 +354,12 @@ export async function validateSafeFetchDestination(
   const targetHost = stripHostBrackets(target.hostname);
   const initialHost = initialUrl ? stripHostBrackets(new URL(initialUrl).hostname) : targetHost;
   const initialIsLoopback = Boolean(allowLoopback && isLoopbackHost(initialHost));
+  const requiredFamily = ipFamily === 4 || ipFamily === 6 ? ipFamily : null;
 
   if (isIP(targetHost) !== 0) {
+    if (requiredFamily && isIP(targetHost) !== requiredFamily) {
+      throw new Error(`DNS validation found no IPv${requiredFamily} address for ${targetHost}`);
+    }
     return href;
   }
   if (initialIsLoopback && isLoopbackHost(targetHost) && targetHost === initialHost) {
@@ -379,6 +384,7 @@ export async function validateSafeFetchDestination(
   }
 
   let validCount = 0;
+  let matchingFamilyCount = 0;
   for (const entry of addresses) {
     const ip = stripHostBrackets(typeof entry === "string" ? entry : entry?.address);
     if (!ip) continue;
@@ -387,11 +393,19 @@ export async function validateSafeFetchDestination(
         `Blocked DNS resolution to private or internal IP (${targetHost} -> ${ip})`
       );
     }
+    const family =
+      typeof entry === "object" && Number.isInteger(entry?.family) ? entry.family : isIP(ip);
     validCount += 1;
+    if (!requiredFamily || family === requiredFamily) {
+      matchingFamilyCount += 1;
+    }
   }
 
   if (validCount === 0) {
     throw new Error(`DNS validation returned no valid addresses for ${targetHost}`);
+  }
+  if (requiredFamily && matchingFamilyCount === 0) {
+    throw new Error(`DNS validation found no IPv${requiredFamily} address for ${targetHost}`);
   }
 
   return href;
@@ -405,12 +419,14 @@ export async function validateSafeFetchDestination(
 export function createSafeDnsLookup({
   allowLoopback = false,
   initialHost = null,
-  lookupImpl = dnsLookup
+  lookupImpl = dnsLookup,
+  ipFamily = null
 } = {}) {
   const normalizedInitial = initialHost ? stripHostBrackets(initialHost) : null;
   const initialIsLoopback = Boolean(
     allowLoopback && normalizedInitial && isLoopbackHost(normalizedInitial)
   );
+  const pinnedFamily = ipFamily === 4 || ipFamily === 6 ? ipFamily : null;
   return (hostname, options, callback) => {
     const cb = typeof options === "function" ? options : callback;
     const opts = typeof options === "function" ? {} : options || {};
@@ -439,12 +455,13 @@ export function createSafeDnsLookup({
         if (valid.length === 0) {
           throw new Error(`DNS validation returned no valid addresses for ${targetHost}`);
         }
-        const filtered =
-          opts.family === 4 || opts.family === 6
-            ? valid.filter((item) => item.family === opts.family)
-            : valid;
+        const effectiveFamily =
+          pinnedFamily ?? (opts.family === 4 || opts.family === 6 ? opts.family : null);
+        const filtered = effectiveFamily
+          ? valid.filter((item) => item.family === effectiveFamily)
+          : valid;
         if (filtered.length === 0) {
-          throw new Error(`DNS validation found no IPv${opts.family} address for ${targetHost}`);
+          throw new Error(`DNS validation found no IPv${effectiveFamily} address for ${targetHost}`);
         }
         if (opts.all) {
           cb(null, filtered);
@@ -474,6 +491,7 @@ export function fetchSafeHttp(
     source = null,
     allowLoopback = false,
     lookupImpl = dnsLookup,
+    ipFamily = null,
     maxBytes = MAX_FETCH_RESPONSE_BYTES
   } = {}
 ) {
@@ -482,10 +500,12 @@ export function fetchSafeHttp(
   const url = new URL(href);
   const secure = url.protocol === "https:";
   const initialHost = initialUrl ? new URL(initialUrl).hostname : url.hostname;
+  const pinnedFamily = ipFamily === 4 || ipFamily === 6 ? ipFamily : null;
   const safeLookup = createSafeDnsLookup({
     allowLoopback,
     initialHost,
-    lookupImpl
+    lookupImpl,
+    ipFamily: pinnedFamily
   });
 
   const normalizedHeaders = {};
@@ -577,7 +597,8 @@ export function fetchSafeHttp(
         method: upperMethod,
         headers: normalizedHeaders,
         agent: false,
-        lookup: safeLookup
+        lookup: safeLookup,
+        ...(pinnedFamily ? { family: pinnedFamily } : {})
       });
       req.on("error", (err) => finish(err));
       req.on("upgrade", (res, socket) => {

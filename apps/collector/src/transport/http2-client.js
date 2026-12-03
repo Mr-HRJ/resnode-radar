@@ -7,19 +7,22 @@ import { createSafeDnsLookup } from "./safe-fetch.js";
 // the collector so every hop still passes its official-host check and pacer.
 export function fetchHttp2(
   input,
-  { headers = {}, signal, maxBytes = 8 * 1024 * 1024, proxyUrl, allowLoopback = false, lookupImpl } = {}
+  { headers = {}, signal, maxBytes = 8 * 1024 * 1024, proxyUrl, allowLoopback = false, lookupImpl, ipFamily = null } = {}
 ) {
   const url = new URL(input);
   signal?.throwIfAborted();
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("Unsupported HTTP/2 URL");
   }
+  if (proxyUrl && (ipFamily === 4 || ipFamily === 6)) {
+    throw new Error("HTTP/2 ipFamily cannot be combined with proxyUrl");
+  }
   if (proxyUrl) return openProxyTunnel(url, proxyUrl, { signal, alpn: "h2" })
-    .then((socket) => readHttp2(url, { headers, signal, maxBytes, allowLoopback, lookupImpl }, socket));
-  return readHttp2(url, { headers, signal, maxBytes, allowLoopback, lookupImpl });
+    .then((socket) => readHttp2(url, { headers, signal, maxBytes, allowLoopback, lookupImpl, ipFamily }, socket));
+  return readHttp2(url, { headers, signal, maxBytes, allowLoopback, lookupImpl, ipFamily });
 }
 
-function readHttp2(url, { headers, signal, maxBytes, allowLoopback = false, lookupImpl }, proxySocket) {
+function readHttp2(url, { headers, signal, maxBytes, allowLoopback = false, lookupImpl, ipFamily = null }, proxySocket) {
   return new Promise((resolve, reject) => {
     let session, stream, settled = false, responseHeaders, size = 0;
     const chunks = [];
@@ -39,7 +42,8 @@ function readHttp2(url, { headers, signal, maxBytes, allowLoopback = false, look
         : createSafeDnsLookup({
             allowLoopback,
             initialHost: url.hostname,
-            ...(lookupImpl ? { lookupImpl } : {})
+            ...(lookupImpl ? { lookupImpl } : {}),
+            ...(ipFamily === 4 || ipFamily === 6 ? { ipFamily } : {})
           });
       session = connect(url.origin, {
         ...(proxySocket ? { createConnection: () => proxySocket } : { lookup: safeLookup }),
