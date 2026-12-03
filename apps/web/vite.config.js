@@ -18,7 +18,7 @@ function localDataMiddleware() {
   };
 }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   root: webRoot,
   base: "./",
   plugins: [vue(), ElementPlus(), localDataMiddleware()],
@@ -46,13 +46,18 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@resnode-radar/contracts": resolve(repoRoot, "packages/contracts/src/index.js")
+      "@resnode-radar/contracts": resolve(repoRoot, "packages/contracts/src/index.js"),
+      "@lazy-views": resolve(
+        appRoot,
+        mode === "test" ? "src/components/sync-views.js" : "src/components/lazy-views.js"
+      )
     }
   },
   build: {
     outDir: resolve(repoRoot, "dist"),
     emptyOutDir: true,
     assetsDir: "static",
+    cssCodeSplit: false,
     rollupOptions: {
       input: {
         main: resolve(webRoot, "index.html"),
@@ -70,4 +75,4 @@ export default defineConfig({
       }
     }
   }
-});
+}));

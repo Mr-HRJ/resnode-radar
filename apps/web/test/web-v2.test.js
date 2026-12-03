@@ -1841,4 +1841,303 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     expect(document.querySelector(".ann-compact-bar")).toBeNull();
     expect(document.body.textContent).not.toContain("公告与优惠线索");
   });
+
+  it("consumes inline early window.__RADAR_PREFETCH__ once with zero duplicate fetches and respects AbortSignal", async () => {
+    const t0 = Date.parse("2026-12-03T02:00:00.000Z");
+    setupHostDom("https://vpsld.com/");
+    const v1Payload = makeBasePayload(t0);
+    const v1Sha256 = "a".repeat(64);
+    const { snapshot } = projectToCompact(v1Payload, { v1Sha256 });
+    const snapPath = `data/snapshots/${snapshot.snapshotId}/snapshot.json`;
+    const snapUrl = `https://vpsld.com/${snapPath}`;
+    const pointer = {
+      schemaVersion: 2,
+      dictVersion: 1,
+      mode: "v2",
+      snapshotId: snapshot.snapshotId,
+      v1Sha256,
+      generatedAt: v1Payload.generatedAt,
+      publishedAt: v1Payload.publishedAt || v1Payload.generatedAt,
+      snapshotPath: snapPath,
+      auditDirPath: `data/snapshots/${snapshot.snapshotId}/audit`,
+      stats: {
+        schemaVersion: 1,
+        day: "2026-12-03",
+        timezone: "Asia/Shanghai",
+        todayPv: 10,
+        todayUv: 8,
+        totalPv: 100,
+        totalUv: 80,
+        updatedAt: v1Payload.generatedAt
+      }
+    };
+
+    const origFetch = globalThis.fetch;
+    const liveFetchSpy = vi.fn(async () => {
+      throw new Error("Should not hit live fetch when early prefetch is valid");
+    });
+    globalThis.fetch = liveFetchSpy;
+    try {
+      window.__RADAR_PREFETCH__ = {
+        baseHref: "https://vpsld.com/",
+        startedAt: Date.now(),
+        pointerPromise: Promise.resolve({ ok: true, pulseReached: true, data: pointer }),
+        snapshots: {
+          [snapUrl]: Promise.resolve(Response.json(snapshot))
+        }
+      };
+
+      const res = await loadRadarSnapshot({
+        nowMs: t0,
+        locationHref: "https://vpsld.com/",
+        fetchImpl: liveFetchSpy
+      });
+      expect(res.mode).toBe("v2");
+      expect(res.snapshotId).toBe(snapshot.snapshotId);
+      expect(res.plans.length).toBeGreaterThan(0);
+      expect(res.stats?.todayPv).toBe(10);
+      expect(liveFetchSpy).not.toHaveBeenCalled();
+      expect(window.__RADAR_PREFETCH__).toBeUndefined();
+
+      // AbortSignal must interrupt an in-flight prefetch cleanly and call abort()
+      let prefetchAbortCalls = 0;
+      const ctrl = new AbortController();
+      window.__RADAR_PREFETCH__ = {
+        baseHref: "https://vpsld.com/",
+        startedAt: Date.now(),
+        pointerPromise: new Promise(() => {}),
+        snapshots: {},
+        abort: () => {
+          prefetchAbortCalls += 1;
+        }
+      };
+      const pending = loadRadarSnapshot({
+        signal: ctrl.signal,
+        nowMs: t0,
+        locationHref: "https://vpsld.com/",
+        fetchImpl: liveFetchSpy
+      });
+      ctrl.abort();
+      await expect(pending).rejects.toMatchObject({ code: "ABORTED" });
+      expect(prefetchAbortCalls).toBeGreaterThanOrEqual(1);
+      expect(window.__RADAR_PREFETCH__).toBeUndefined();
+
+      // Stalled prefetched response body read must ALSO honor caller abort() and timeoutMs
+      let bodyAbortCalls = 0;
+      const stalledResponse = {
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {})
+      };
+      const bodyCtrl = new AbortController();
+      window.__RADAR_PREFETCH__ = {
+        baseHref: "https://vpsld.com/",
+        startedAt: Date.now(),
+        pointerPromise: Promise.resolve({ ok: true, pulseReached: true, data: pointer }),
+        snapshots: { [snapUrl]: Promise.resolve(stalledResponse) },
+        abort: () => {
+          bodyAbortCalls += 1;
+        }
+      };
+      const stalledPending = loadRadarSnapshot({
+        signal: bodyCtrl.signal,
+        nowMs: t0,
+        locationHref: "https://vpsld.com/",
+        fetchImpl: liveFetchSpy
+      });
+      await Promise.resolve();
+      bodyCtrl.abort();
+      await expect(stalledPending).rejects.toMatchObject({ code: "ABORTED" });
+      expect(bodyAbortCalls).toBeGreaterThanOrEqual(1);
+
+      // Unchanged refresh must NOT reset nowMsWallAnchor when nowMs stays frozen
+      const wallT0 = Date.now();
+      const unchangedApp = mountApp({
+        initialNowMs: t0,
+        statsEndpoint: "",
+        fetchImpl: async (url) => {
+          if (String(url).includes("/api/v1/pulse")) return Response.json(pointer);
+          return Response.json(snapshot);
+        }
+      });
+      activeApps.push(unchangedApp);
+      await flushUi(unchangedApp);
+      const anchorBefore = unchangedApp.store.nowMsWallAnchor.value;
+      expect(anchorBefore).toBeGreaterThanOrEqual(wallT0);
+      await new Promise((r) => setTimeout(r, 15));
+      await unchangedApp.store.refreshSnapshot();
+      expect(unchangedApp.store.nowMsWallAnchor.value).toBe(anchorBefore);
+    } finally {
+      delete window.__RADAR_PREFETCH__;
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("handles async overlay chunk load failure with scroll-lock release & retry, and preserves user-open z-index/Escape order on out-of-order resolution", async () => {
+    const { createWarmableAsyncComponent } = await import("../src/components/lazy-views.js");
+    const { default: SavedDrawerComp } = await import("../src/components/overlays/SavedDrawer.vue");
+    const { default: CommandPaletteComp } = await import("../src/components/overlays/CommandPalette.vue");
+
+    // 1) First load failure emits load-error and resets inFlight so second mount retries and succeeds
+    let attempts = 0;
+    const flaky = createWarmableAsyncComponent(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("Simulated chunk 502");
+      return { default: SavedDrawerComp };
+    }, "data-saved-backdrop");
+
+    let errorCount = 0;
+    const storeStub = {
+      state: { savedDrawerOpen: true, savedKeys: new Set(), compareKeys: [] },
+      plans: { value: [] },
+      setSavedDrawerOpen: vi.fn()
+    };
+    const w1 = mount(flaky.component, {
+      props: { store: storeStub },
+      attrs: {
+        onLoadError: () => {
+          errorCount += 1;
+        }
+      }
+    });
+    await flushUi();
+    expect(attempts).toBe(1);
+    expect(errorCount).toBe(1);
+    w1.unmount();
+
+    // Retry on remount succeeds
+    const w2 = mount(flaky.component, {
+      props: { store: storeStub, zIndex: 2005 }
+    });
+    await flushUi();
+    expect(attempts).toBe(2);
+    expect(w2.find("[data-saved-backdrop] .el-drawer").exists()).toBe(true);
+    w2.unmount();
+
+    // 2) Out-of-order delayed overlay resolution obeys deterministic user-open zIndex (2001 < 2002)
+    let releaseSaved;
+    const delayedSaved = createWarmableAsyncComponent(
+      () => new Promise((resolve) => {
+        releaseSaved = () => resolve({ default: SavedDrawerComp });
+      }),
+      "data-saved-backdrop"
+    );
+    const fastPalette = createWarmableAsyncComponent(
+      async () => ({ default: CommandPaletteComp }),
+      "data-palette-backdrop"
+    );
+    const t0 = Date.parse("2026-12-03T02:00:00.000Z");
+    const basePayload = makeBasePayload(t0);
+    setupHostDom("https://vpsld.com/");
+    const app = mountApp({
+      endpoint: "data/products.json",
+      initialNowMs: t0,
+      statsEndpoint: "",
+      fetchImpl: async () => Response.json(basePayload)
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    // Open SavedDrawer first (bottom = 2001), then CommandPalette second (top = 2002)
+    app.store.setSavedDrawerOpen(true);
+    await nextTick();
+    app.store.setPaletteOpen(true, "");
+    await flushUi();
+
+    const savedZ = Number.parseInt(
+      document.querySelector("[data-saved-backdrop] .el-overlay")?.style?.zIndex || "0",
+      10
+    );
+    const paletteZ = Number.parseInt(
+      document.querySelector("[data-palette-backdrop] .el-overlay")?.style?.zIndex || "0",
+      10
+    );
+    expect(paletteZ).toBeGreaterThan(savedZ);
+
+    // Pressing Escape closes the visual top (CommandPalette) while keeping SavedDrawer open
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flushUi();
+    expect(document.querySelector("[data-palette-backdrop]")?.hidden).toBe(true);
+    expect(document.querySelector("[data-saved-backdrop]")?.hidden).toBe(false);
+
+    // Also verify delayedSaved + fastPalette wrappers carry exact ordered zIndex when resolved out-of-order
+    const hostA = mount(delayedSaved.component, { props: { store: app.store, zIndex: 2001 } });
+    const hostB = mount(fastPalette.component, { props: { store: app.store, zIndex: 2002 } });
+    app.store.setPaletteOpen(true, "");
+    await flushUi();
+    releaseSaved();
+    await flushUi();
+    const zA = Number.parseInt(hostA.find(".el-overlay").element.style.zIndex || "0", 10);
+    const zB = Number.parseInt(hostB.find(".el-overlay").element.style.zIndex || "0", 10);
+    expect(zB).toBeGreaterThan(zA);
+    hostA.unmount();
+    hostB.unmount();
+
+    // 3) Lower overlay carries inert while top overlay is open, Shift+Tab from dialog container wraps inside top overlay, and clears inert when top closes
+    app.store.setSavedDrawerOpen(true);
+    await nextTick();
+    app.store.setPaletteOpen(true, "");
+    await flushUi();
+    expect(document.querySelector("[data-saved-backdrop]")?.hasAttribute("inert")).toBe(true);
+    expect(document.querySelector("[data-palette-backdrop]")?.hasAttribute("inert")).toBe(false);
+
+    // Focus the non-tabbable .el-dialog container itself (tabindex="-1") and verify Shift+Tab & Tab wrap cleanly
+    const paletteDialog = document.querySelector("[data-palette-backdrop] .el-dialog");
+    expect(paletteDialog).toBeTruthy();
+    paletteDialog.setAttribute("tabindex", "-1");
+    paletteDialog.focus();
+    expect(document.activeElement).toBe(paletteDialog);
+    const shiftTabEvt = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true
+    });
+    document.dispatchEvent(shiftTabEvt);
+    expect(shiftTabEvt.defaultPrevented).toBe(true);
+    expect(document.querySelector("[data-palette-backdrop]")?.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(paletteDialog);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flushUi();
+    expect(document.querySelector("[data-saved-backdrop]")?.hasAttribute("inert")).toBe(false);
+
+    // 4) Secondary view async wrapper shows visible error UI + retry button on failure,
+    //    and recovers immediately via either manual retry OR shared background warm()
+    const FakeRadarView = {
+      name: "FakeRadarView",
+      template: "<div data-fake-radar-ready>radar-loaded</div>"
+    };
+    let manualAttempts = 0;
+    const manualFlakyView = createWarmableAsyncComponent(async () => {
+      manualAttempts += 1;
+      if (manualAttempts === 1) throw new Error("502 Bad Gateway");
+      return { default: FakeRadarView };
+    });
+    const manualWrapper = mount(manualFlakyView.component);
+    await flushUi();
+    expect(manualWrapper.find('[data-async-view-error][role="alert"]').exists()).toBe(true);
+    expect(manualWrapper.find('[data-action="retry-view-chunk"]').exists()).toBe(true);
+    await manualWrapper.find('[data-action="retry-view-chunk"]').trigger("click");
+    await flushUi();
+    expect(manualWrapper.find("[data-fake-radar-ready]").exists()).toBe(true);
+    expect(manualWrapper.find("[data-async-view-error]").exists()).toBe(false);
+    manualWrapper.unmount();
+
+    let bgAttempts = 0;
+    const bgFlakyView = createWarmableAsyncComponent(async () => {
+      bgAttempts += 1;
+      if (bgAttempts === 1) throw new Error("502 Bad Gateway");
+      return { default: FakeRadarView };
+    });
+    const bgWrapper = mount(bgFlakyView.component);
+    await flushUi();
+    expect(bgWrapper.find('[data-async-view-error][role="alert"]').exists()).toBe(true);
+    // Background prefetch (warm) resolves later -> already-mounted instance updates without remount
+    await bgFlakyView.warm();
+    await flushUi();
+    expect(bgWrapper.find("[data-fake-radar-ready]").exists()).toBe(true);
+    expect(bgWrapper.find("[data-async-view-error]").exists()).toBe(false);
+    bgWrapper.unmount();
+  });
 });

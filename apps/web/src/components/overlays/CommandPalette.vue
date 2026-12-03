@@ -16,6 +16,10 @@ const props = defineProps({
   store: {
     type: Object,
     required: true
+  },
+  zIndex: {
+    type: Number,
+    default: undefined
   }
 });
 
@@ -184,6 +188,7 @@ function handleQuickCmd(cmd) {
       width="min(640px, 92vw)"
       top="11vh"
       :model-value="visible"
+      :z-index="zIndex"
       :append-to-body="false"
       :show-close="false"
       :close-on-press-escape="false"

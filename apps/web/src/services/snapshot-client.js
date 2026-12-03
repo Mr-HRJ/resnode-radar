@@ -1,9 +1,9 @@
 import {
-  LatestPointerSchema,
-  SourceAuditSchema,
   buildEventIndex,
   decodeCompactSnapshot,
   normalizeProduct,
+  parseLatestPointerStrict,
+  parseSourceAuditStrict,
   resolveSiteAssetUrl
 } from "@resnode-radar/contracts";
 import { isValidVisitStats } from "./visits-client.js";
@@ -13,8 +13,32 @@ export const RETRY_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000];
 export const FOCUS_RETRY_COOLDOWN_MS = 5_000;
 export const SNAPSHOT_TIMEOUT_MS = 20_000;
 export const PULSE_TIMEOUT_MS = 5_000;
-export const FRAME_SLICE_BUDGET_MS = 8;
+export const FRAME_SLICE_BUDGET_MS = 12;
 export const MAX_AUDIT_CACHE_ENTRIES = 64;
+
+function yieldToMainThread() {
+  const win = globalThis.window;
+  if (win && typeof win.setTimeout === "function" && win.setTimeout !== globalThis.setTimeout) {
+    return new Promise((resolve) => win.setTimeout(resolve, 0));
+  }
+  if (typeof win?.MessageChannel === "function") {
+    return new Promise((resolve) => {
+      const ch = new win.MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.onmessage = null;
+        ch.port1.close?.();
+        ch.port2.close?.();
+        resolve();
+      };
+      ch.port2.postMessage(null);
+    });
+  }
+  const schedule = win?.setTimeout ?? globalThis.setTimeout;
+  if (typeof schedule === "function") {
+    return new Promise((resolve) => schedule(resolve, 0));
+  }
+  return Promise.resolve();
+}
 
 function requestError(err, signal) {
   return {
@@ -99,14 +123,12 @@ export async function normalizeSnapshotPayload(
   let sliceStart = performance.now();
 
   for (let idx = 0; idx < payload.products.length; idx += 1) {
-    const schedule = globalThis.window?.setTimeout ?? globalThis.setTimeout;
     if (
       idx > 0 &&
       sliceBudgetMs > 0 &&
-      (performance.now() - sliceStart >= sliceBudgetMs || idx % 512 === 0) &&
-      typeof schedule === "function"
+      (performance.now() - sliceStart >= sliceBudgetMs || idx % 512 === 0)
     ) {
-      await new Promise((resolve) => schedule(resolve, 0));
+      await yieldToMainThread();
       sliceStart = performance.now();
     }
     if (signal?.aborted) throw requestError(signal.reason, signal);
@@ -150,6 +172,50 @@ export function normalizeSnapshotPayloadSync(payload, nowMs = Date.now()) {
   return { payload, allRecords, plans, diagnostics, events, eventIndex };
 }
 
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function consumeEarlyPrefetch(expectedBaseHref) {
+  const host = globalThis.window ?? globalThis;
+  const entry = host?.__RADAR_PREFETCH__;
+  if (!entry || typeof entry !== "object") return null;
+  try {
+    delete host.__RADAR_PREFETCH__;
+  } catch {
+    host.__RADAR_PREFETCH__ = null;
+  }
+  const ageMs = Date.now() - Number(entry.startedAt || 0);
+  if (!entry.pointerPromise || entry.baseHref !== expectedBaseHref || !Number.isFinite(ageMs) || ageMs < 0 || ageMs > 60_000) {
+    try {
+      entry.abort?.();
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  return entry;
+}
+
 /**
  * Fetches and decodes a single snapshot URL (accepting either v2 CompactSnapshot or v1 FullPayload).
  */
@@ -161,54 +227,97 @@ export async function fetchSnapshot(
     nowMs = Date.now(),
     fetchImpl = globalThis.fetch,
     expectedSnapshotId = null,
-    requireV1 = false
+    requireV1 = false,
+    prefetchedResponsePromise = null,
+    onAbortPrefetch = null
   } = {}
 ) {
   const requestSignal = AbortSignal.any([
     AbortSignal.timeout(timeoutMs),
     ...(signal ? [signal] : [])
   ]);
-  let response;
-  try {
-    response = await fetchImpl(endpoint, {
-      cache: "default",
-      signal: requestSignal,
-      headers: { accept: "application/json" }
-    });
-  } catch (err) {
-    throw requestError(err, requestSignal);
-  }
-
-  if (!response.ok) {
-    let serverMsg = "";
+  const abortPrefetch = () => {
     try {
-      const body = await response.json();
-      if (body && typeof body.error === "string") serverMsg = body.error;
+      onAbortPrefetch?.();
     } catch {
-      // ignore non-json error body
+      // ignore
     }
-    throw {
-      code: "HTTP",
-      status: response.status,
-      message:
-        response.status === 503
-          ? "上游数据源暂时不可用（HTTP 503）"
-          : `库存快照请求返回异常状态（HTTP ${response.status}）`,
-      detail: serverMsg || `HTTP ${response.status}`
-    };
+  };
+  let usedPrefetch = false;
+  let response = null;
+  if (prefetchedResponsePromise) {
+    requestSignal.addEventListener("abort", abortPrefetch, { once: true });
+    try {
+      response = await raceWithSignal(prefetchedResponsePromise, requestSignal);
+      if (response) usedPrefetch = true;
+    } catch (err) {
+      abortPrefetch();
+      throw requestError(err, requestSignal);
+    } finally {
+      if (!usedPrefetch) {
+        requestSignal.removeEventListener("abort", abortPrefetch);
+      }
+    }
+  }
+  if (!response) {
+    try {
+      response = await fetchImpl(endpoint, {
+        cache: "default",
+        signal: requestSignal,
+        headers: { accept: "application/json" }
+      });
+    } catch (err) {
+      throw requestError(err, requestSignal);
+    }
   }
 
   let rawPayload;
   try {
-    rawPayload = await response.json();
-  } catch (err) {
-    if (requestSignal.aborted) throw requestError(err, requestSignal);
-    throw {
-      code: "PARSE",
-      status: response.status,
-      message: "快照响应体不是有效的 JSON 数据",
-      detail: "Invalid JSON payload"
-    };
+    if (!response.ok) {
+      let serverMsg = "";
+      try {
+        const errJson = response.json();
+        errJson.catch(() => {});
+        const body = await raceWithSignal(errJson, requestSignal);
+        if (body && typeof body.error === "string") serverMsg = body.error;
+      } catch {
+        // ignore non-json error body or abort during error read
+      }
+      if (requestSignal.aborted) {
+        if (usedPrefetch) abortPrefetch();
+        throw requestError(requestSignal.reason, requestSignal);
+      }
+      throw {
+        code: "HTTP",
+        status: response.status,
+        message:
+          response.status === 503
+            ? "上游数据源暂时不可用（HTTP 503）"
+            : `库存快照请求返回异常状态（HTTP ${response.status}）`,
+        detail: serverMsg || `HTTP ${response.status}`
+      };
+    }
+
+    try {
+      const jsonPromise = response.json();
+      jsonPromise.catch(() => {});
+      rawPayload = await raceWithSignal(jsonPromise, requestSignal);
+    } catch (err) {
+      if (requestSignal.aborted) {
+        if (usedPrefetch) abortPrefetch();
+        throw requestError(err, requestSignal);
+      }
+      throw {
+        code: "PARSE",
+        status: response.status,
+        message: "快照响应体不是有效的 JSON 数据",
+        detail: "Invalid JSON payload"
+      };
+    }
+  } finally {
+    if (usedPrefetch) {
+      requestSignal.removeEventListener("abort", abortPrefetch);
+    }
   }
 
   let fullShaped;
@@ -291,16 +400,13 @@ async function tryFetchJson(url, { signal, timeoutMs = PULSE_TIMEOUT_MS, fetchIm
 }
 
 function parsePointerOrThrow(rawPointer) {
-  const parsed = LatestPointerSchema.safeParse(rawPointer);
+  const parsed = parseLatestPointerStrict(rawPointer);
   if (!parsed.success) {
-    const detail = parsed.error.issues
-      .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
-      .join("; ");
     throw {
       code: "SCHEMA",
       status: 200,
       message: "快照指针协议或字典版本不兼容，请刷新页面升级",
-      detail: detail || "Malformed LatestPointer schema"
+      detail: parsed.detail || "Malformed LatestPointer schema"
     };
   }
   return parsed.data;
@@ -334,13 +440,68 @@ export async function loadRadarSnapshot({
   }
 
   const resolve = (rel) => resolveSiteAssetUrl(rel, { doc, locationHref });
+  const prefetch =
+    !currentSnapshotId && fetchImpl === globalThis.fetch
+      ? consumeEarlyPrefetch(resolve("api/v1/pulse").replace(/api\/v1\/pulse$/, ""))
+      : null;
+  let prefetchPointerConsumed = false;
 
   async function readPointer() {
     let ptr = null;
     let stats = null;
     let reached = false;
 
-    const pulseRes = await tryFetchJson(resolve("api/v1/pulse"), { signal, fetchImpl });
+    let skipPulseRetry = false;
+    if (prefetch && !prefetchPointerConsumed) {
+      prefetchPointerConsumed = true;
+      if (signal?.aborted) {
+        try {
+          prefetch.abort?.();
+        } catch {
+          // ignore
+        }
+        throw requestError(signal.reason, signal);
+      }
+      const ptrSignal = AbortSignal.any([
+        AbortSignal.timeout(PULSE_TIMEOUT_MS * 2 + 500),
+        ...(signal ? [signal] : [])
+      ]);
+      const abortOnPtrCancel = () => {
+        try {
+          prefetch.abort?.();
+        } catch {
+          // ignore
+        }
+      };
+      ptrSignal.addEventListener("abort", abortOnPtrCancel, { once: true });
+      let pre = null;
+      let preSettled = false;
+      try {
+        pre = await raceWithSignal(prefetch.pointerPromise, ptrSignal);
+        preSettled = true;
+      } catch (err) {
+        abortOnPtrCancel();
+        if (signal?.aborted) throw requestError(signal.reason, signal);
+        // Inline prefetch already attempted /api/v1/pulse; fall through directly to latest.json
+        skipPulseRetry = true;
+      } finally {
+        ptrSignal.removeEventListener("abort", abortOnPtrCancel);
+      }
+      if (preSettled) {
+        if (pre?.ok) {
+          ptr = parsePointerOrThrow(pre.data);
+          stats =
+            pre.pulseReached && isValidVisitStats(pre.data?.stats) ? pre.data.stats : null;
+          reached = Boolean(pre.pulseReached);
+          return { pointer: ptr, pulseStats: stats, pulseReached: reached };
+        }
+        return { pointer: null, pulseStats: null, pulseReached: false };
+      }
+    }
+
+    const pulseRes = skipPulseRetry
+      ? { ok: false }
+      : await tryFetchJson(resolve("api/v1/pulse"), { signal, fetchImpl });
     if (pulseRes.ok) {
       ptr = parsePointerOrThrow(pulseRes.data);
       stats = isValidVisitStats(pulseRes.data?.stats) ? pulseRes.data.stats : null;
@@ -378,11 +539,18 @@ export async function loadRadarSnapshot({
     const snapUrl = resolve(
       activePointer.snapshotPath || `data/snapshots/${activePointer.snapshotId}/snapshot.json`
     );
+    let prefetchedResponsePromise = null;
+    if (prefetch?.snapshots && Object.hasOwn(prefetch.snapshots, snapUrl)) {
+      prefetchedResponsePromise = prefetch.snapshots[snapUrl];
+      delete prefetch.snapshots[snapUrl];
+    }
     const v2Data = await fetchSnapshot(snapUrl, {
       signal,
       nowMs,
       fetchImpl,
-      expectedSnapshotId: activePointer.snapshotId
+      expectedSnapshotId: activePointer.snapshotId,
+      prefetchedResponsePromise,
+      onAbortPrefetch: prefetchedResponsePromise ? () => prefetch?.abort?.() : null
     });
     if (v2Data.payload.v2SnapshotId !== activePointer.snapshotId) {
       throw {
@@ -582,7 +750,7 @@ export async function fetchSourceAudit({
     throw requestError(activeSig.reason, activeSig);
   }
 
-  const parsed = SourceAuditSchema.parse(rawJson);
+  const parsed = parseSourceAuditStrict(rawJson);
   if (parsed.snapshotId !== snapshotId || parsed.sourceId !== sourceId) {
     throw {
       code: "AUDIT_MISMATCH",

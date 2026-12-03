@@ -19,7 +19,13 @@ import fs, {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { gunzipSync, gzipSync } from "node:zlib";
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  constants as zlibConstants,
+  gunzipSync,
+  gzipSync
+} from "node:zlib";
 import {
   CompactSnapshotSchema,
   DICT_VERSION,
@@ -916,10 +922,34 @@ function createVerifiedGzip(jsonBytes, label = "payload") {
   return gzBytes;
 }
 
+function createVerifiedBrotli(jsonBytes, label = "payload") {
+  const brBytes = brotliCompressSync(jsonBytes, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+      [zlibConstants.BROTLI_PARAM_QUALITY]: 9
+    }
+  });
+  const roundtrip = brotliDecompressSync(brBytes);
+  if (!roundtrip.equals(jsonBytes)) {
+    throw new Error(`Brotli round-trip integrity check failed for ${label}`);
+  }
+  return brBytes;
+}
+
 export function isGzipMatchingBytes(gzPath, expectedBytes) {
   try {
     if (!existsSync(gzPath)) return false;
     return gunzipSync(readFileSync(gzPath)).equals(expectedBytes);
+  } catch {
+    return false;
+  }
+}
+
+export function isBrotliMatchingBytes(brPath, expectedBytes) {
+  try {
+    const st = lstatSync(brPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    return brotliDecompressSync(readFileSync(brPath)).equals(expectedBytes);
   } catch {
     return false;
   }
@@ -935,18 +965,22 @@ function writeSyncedJsonAndGzip(
   jsonPath,
   data,
   mtimeDate = new Date(),
-  { fsyncFile = true, fsyncJson = fsyncFile, fsyncGz = fsyncFile } = {}
+  { fsyncFile = true, fsyncJson = fsyncFile, fsyncGz = fsyncFile, includeBrotli = false, fsyncBr = fsyncGz } = {}
 ) {
   const jsonBytes = Buffer.from(`${JSON.stringify(data)}\n`, "utf8");
   const gzBytes = createVerifiedGzip(jsonBytes, jsonPath);
+  const brBytes = includeBrotli ? createVerifiedBrotli(jsonBytes, jsonPath) : null;
 
   const gzPath = `${jsonPath}.gz`;
+  const brPath = `${jsonPath}.br`;
+  const targets = [
+    [jsonPath, jsonBytes, fsyncJson],
+    [gzPath, gzBytes, fsyncGz],
+    ...(brBytes ? [[brPath, brBytes, fsyncBr]] : [])
+  ];
   const created = [];
   try {
-    for (const [path, buf, shouldFsync] of [
-      [jsonPath, jsonBytes, fsyncJson],
-      [gzPath, gzBytes, fsyncGz]
-    ]) {
+    for (const [path, buf, shouldFsync] of targets) {
       const fd = fs.openSync(path, "wx", 0o644);
       created.push(path);
       try {
@@ -970,7 +1004,7 @@ function writeSyncedJsonAndGzip(
     throw err;
   }
 
-  return { jsonBytes, gzBytes };
+  return { jsonBytes, gzBytes, brBytes };
 }
 
 export function verifyPublishedSnapDir(snapDir, expectedSnapId, expectedSnapshotSha256OrOptions = null) {
@@ -985,11 +1019,22 @@ export function verifyPublishedSnapDir(snapDir, expectedSnapId, expectedSnapshot
   try {
     const snapJsonPath = join(snapDir, "snapshot.json");
     const snapGzPath = `${snapJsonPath}.gz`;
+    const snapBrPath = `${snapJsonPath}.br`;
     if (!existsSync(snapJsonPath) || !existsSync(snapGzPath)) return false;
 
     const snapBytes = readFileSync(snapJsonPath);
     if (expectedSnapshotSha256 && sha256Hex(snapBytes) !== expectedSnapshotSha256) return false;
     if (!gunzipSync(readFileSync(snapGzPath)).equals(snapBytes)) return false;
+    let snapBrStat = null;
+    try {
+      snapBrStat = lstatSync(snapBrPath);
+    } catch (err) {
+      if (err?.code !== "ENOENT") return false;
+    }
+    if (snapBrStat) {
+      if (snapBrStat.isSymbolicLink() || !snapBrStat.isFile()) return false;
+      if (!brotliDecompressSync(readFileSync(snapBrPath)).equals(snapBytes)) return false;
+    }
 
     const compact = CompactSnapshotSchema.parse(JSON.parse(snapBytes.toString("utf8")));
     if (
@@ -1626,10 +1671,11 @@ function buildStagingDirectory(
       observationsByProduct
     });
 
-    const { jsonBytes: snapBytes, gzBytes: snapGz } = writeSyncedJsonAndGzip(
+    const { jsonBytes: snapBytes, gzBytes: snapGz, brBytes: snapBr } = writeSyncedJsonAndGzip(
       join(stagingDir, "snapshot.json"),
       snapshot,
-      mtimeDate
+      mtimeDate,
+      { includeBrotli: true }
     );
 
     if (snapBytes.length > SNAPSHOT_HARD_CEILING_BYTES) {
@@ -1671,7 +1717,8 @@ function buildStagingDirectory(
     return {
       stagingDir,
       snapshotSha256: sha256Hex(snapBytes),
-      snapshotGzipBytes: snapGz.length
+      snapshotGzipBytes: snapGz.length,
+      snapshotBrotliBytes: snapBr?.length ?? 0
     };
   } catch (err) {
     rmSync(stagingDir, { recursive: true, force: true });
@@ -2049,16 +2096,22 @@ function repairActiveSnapDirInPlace(finalDir, stagingDir, mtimeDate, hooks = {})
 
     const stagedSnapBytes = readFileSync(join(stagingDir, "snapshot.json"));
     const stagedSnapGzBytes = readFileSync(join(stagingDir, "snapshot.json.gz"));
+    const stagedSnapBrPath = join(stagingDir, "snapshot.json.br");
+    const stagedSnapBrBytes = existsSync(stagedSnapBrPath) ? readFileSync(stagedSnapBrPath) : null;
     const liveSnapPath = join(finalDir, "snapshot.json");
     const liveSnapGzPath = `${liveSnapPath}.gz`;
+    const liveSnapBrPath = `${liveSnapPath}.br`;
 
     let snapMatches = false;
     try {
       if (existsSync(liveSnapPath) && existsSync(liveSnapGzPath)) {
         const liveSnapBytes = readFileSync(liveSnapPath);
+        const brMatches =
+          !stagedSnapBrBytes || isBrotliMatchingBytes(liveSnapBrPath, stagedSnapBytes);
         snapMatches =
           liveSnapBytes.equals(stagedSnapBytes) &&
-          isGzipMatchingBytes(liveSnapGzPath, stagedSnapBytes);
+          isGzipMatchingBytes(liveSnapGzPath, stagedSnapBytes) &&
+          brMatches;
       }
     } catch {
       snapMatches = false;
@@ -2070,6 +2123,9 @@ function repairActiveSnapDirInPlace(finalDir, stagingDir, mtimeDate, hooks = {})
       }
       atomicWriteAndSync(liveSnapPath, stagedSnapBytes, mtimeDate);
       atomicWriteAndSync(liveSnapGzPath, stagedSnapGzBytes, mtimeDate);
+      if (stagedSnapBrBytes) {
+        atomicWriteAndSync(liveSnapBrPath, stagedSnapBrBytes, mtimeDate);
+      }
     }
   } finally {
     rmSync(stagingDir, { recursive: true, force: true });

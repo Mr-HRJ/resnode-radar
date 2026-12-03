@@ -1,22 +1,25 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ElConfigProvider, ElMessage } from "element-plus";
 import zhCn from "element-plus/es/locale/lang/zh-cn";
 import AppHeader from "./components/layout/AppHeader.vue";
 import StatusBanner from "./components/layout/StatusBanner.vue";
 import AppFooter from "./components/layout/AppFooter.vue";
 import TerminalView from "./components/terminal/TerminalView.vue";
-import RadarView from "./components/radar/RadarView.vue";
-import ProvidersView from "./components/providers/ProvidersView.vue";
-import GuideView from "./components/guide/GuideView.vue";
-import InspectorDrawer from "./components/overlays/InspectorDrawer.vue";
 import CompareDock from "./components/overlays/CompareDock.vue";
-import CompareModal from "./components/overlays/CompareModal.vue";
-import SavedDrawer from "./components/overlays/SavedDrawer.vue";
-import CommandPalette from "./components/overlays/CommandPalette.vue";
-import CommunityModal from "./components/overlays/CommunityModal.vue";
-import PartnerModal from "./components/overlays/PartnerModal.vue";
 import TagHudPopover from "./components/overlays/TagHudPopover.vue";
+import {
+  CommandPalette,
+  CommunityModal,
+  CompareModal,
+  GuideView,
+  InspectorDrawer,
+  PartnerModal,
+  ProvidersView,
+  RadarView,
+  SavedDrawer,
+  prefetchSecondaryChunks
+} from "@lazy-views";
 
 const props = defineProps({
   store: {
@@ -118,6 +121,7 @@ function restoreFocusTarget(target) {
 }
 
 const compareDeferred = ref(false);
+const compareModalMounted = ref(false);
 const inspectorDeferred = ref(
   Boolean(
     props.store.state.inspectId &&
@@ -145,6 +149,13 @@ function isUserBlockingOverlayOpen() {
 
 function scheduleInspectorReveal() {
   const token = ++inspectorDeferToken;
+  if (
+    props.store.state.compareOpen &&
+    props.store.comparedPlans.value.length > 0 &&
+    !compareModalMounted.value
+  ) {
+    return;
+  }
   void nextTick()
     .then(() => nextTick())
     .then(() => {
@@ -152,6 +163,19 @@ function scheduleInspectorReveal() {
         inspectorDeferred.value = false;
       }
     });
+}
+
+function onCompareModalMounted() {
+  compareModalMounted.value = true;
+  if (
+    inspectorDeferred.value &&
+    props.store.state.inspectId &&
+    props.store.state.compareOpen &&
+    props.store.comparedPlans.value.length > 0 &&
+    !isUserBlockingOverlayOpen()
+  ) {
+    scheduleInspectorReveal();
+  }
 }
 
 // Unified stacking invariant across initial URL load, slow snapshot hydration, 503 retry recovery, and popstate:
@@ -270,6 +294,84 @@ const overlayStates = computed(() => ({
   saved: Boolean(props.store.state.savedDrawerOpen),
   mobileRail: mobileRailActuallyVisible.value
 }));
+
+const mountedOverlays = reactive({
+  palette: Boolean(overlayStates.value.palette),
+  community: Boolean(overlayStates.value.community),
+  partner: Boolean(overlayStates.value.partner),
+  compare: Boolean(overlayStates.value.compare),
+  inspector: Boolean(overlayStates.value.inspector),
+  saved: Boolean(overlayStates.value.saved)
+});
+
+const overlayOrder = ref([]);
+const topOverlayId = computed(() => overlayOrder.value.at(-1) || null);
+const overlayZIndex = computed(() => {
+  const map = {};
+  const list = overlayOrder.value;
+  for (let i = 0; i < list.length; i += 1) {
+    map[list[i]] = 2001 + i;
+  }
+  return map;
+});
+
+function isOverlayInert(id) {
+  return Boolean(topOverlayId.value && topOverlayId.value !== id) || undefined;
+}
+
+function closeOverlayByKey(key) {
+  if (key === "palette") props.store.setPaletteOpen(false);
+  else if (key === "community") props.store.setCommunityModalOpen(false);
+  else if (key === "partner") props.store.setPartnerModalOpen(false);
+  else if (key === "compare") props.store.setCompareOpen(false);
+  else if (key === "inspector") props.store.openInspector(null);
+  else if (key === "saved") props.store.setSavedDrawerOpen(false);
+}
+
+function handleOverlayLoadError(key) {
+  if (key === "compare") {
+    compareModalMounted.value = false;
+  }
+  mountedOverlays[key] = false;
+  closeOverlayByKey(key);
+  props.store.showToast?.("组件加载失败，请重试", 2600, "warning");
+}
+
+function handleOverlayAsyncMounted(mountedId) {
+  const enforceTopFocus = () => {
+    const topId = overlayStack.at(-1)?.id || null;
+    if (!topId || topId === mountedId) return;
+    const topContainer = resolveOverlayContainer(topId);
+    const active = globalThis.document?.activeElement;
+    if (topContainer && active && topContainer.contains(active)) return;
+    restoreFirstFocusableTarget(resolveOverlayFallbackCandidates(topId));
+  };
+  enforceTopFocus();
+  void nextTick().then(() => {
+    enforceTopFocus();
+    return nextTick();
+  }).then(enforceTopFocus);
+}
+
+watch(
+  overlayStates,
+  (next) => {
+    for (const key of Object.keys(mountedOverlays)) {
+      if (next[key]) mountedOverlays[key] = true;
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.store.state.loadState,
+  (nextState) => {
+    if (nextState === "ready") {
+      prefetchSecondaryChunks();
+    }
+  },
+  { immediate: true }
+);
 
 const anyOverlayOpen = computed(() => Object.values(overlayStates.value).some(Boolean));
 
@@ -426,6 +528,7 @@ watch(
       }
     }
 
+    overlayOrder.value = overlayStack.map((entry) => entry.id);
     globalThis.document?.body?.classList?.toggle?.("scroll-locked", anyOverlayOpen.value);
   },
   { immediate: true }
@@ -600,12 +703,24 @@ function onDocCompositionEnd(event) {
   }
 }
 
-function onDocFocusIn() {
+function onDocFocusIn(event) {
   if (
     composingTarget &&
     (!composingTarget.isConnected || globalThis.document?.activeElement !== composingTarget)
   ) {
     composingTarget = null;
+  }
+  const topId = overlayStack.at(-1)?.id || null;
+  const target = event?.target || globalThis.document?.activeElement;
+  if (!topId || !target || overlayStack.length < 2) return;
+  const topContainer = resolveOverlayContainer(topId);
+  if (topContainer && topContainer.contains(target)) return;
+  for (let i = 0; i < overlayStack.length - 1; i += 1) {
+    const lowerContainer = resolveOverlayContainer(overlayStack[i].id);
+    if (lowerContainer && lowerContainer.contains(target)) {
+      restoreFirstFocusableTarget(resolveOverlayFallbackCandidates(topId));
+      return;
+    }
   }
 }
 
@@ -651,6 +766,50 @@ async function onKeydown(event) {
     rememberFocus();
     props.store.setPaletteOpen(true, "");
     return;
+  }
+
+  if (key === "Tab" && !event.defaultPrevented && overlayStack.length > 0) {
+    const topId = overlayStack.at(-1)?.id || null;
+    const topContainer = topId ? resolveOverlayContainer(topId) : null;
+    if (
+      topContainer &&
+      !topContainer.hasAttribute?.("hidden") &&
+      !topContainer.hasAttribute?.("inert")
+    ) {
+      const focusables = [
+        ...topContainer.querySelectorAll(
+          "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])"
+        )
+      ].filter(
+        (el) =>
+          !el.disabled &&
+          !el.hidden &&
+          !el.closest?.("[hidden], [inert]") &&
+          (typeof el.getClientRects !== "function" || el.getClientRects().length > 0)
+      );
+      if (focusables.length === 0) {
+        event.preventDefault?.();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = doc?.activeElement;
+      if (!current || !topContainer.contains(current) || !focusables.includes(current)) {
+        event.preventDefault?.();
+        (event.shiftKey ? last : first)?.focus?.();
+        return;
+      }
+      if (event.shiftKey && current === first) {
+        event.preventDefault?.();
+        last?.focus?.();
+        return;
+      }
+      if (!event.shiftKey && current === last) {
+        event.preventDefault?.();
+        first?.focus?.();
+        return;
+      }
+    }
   }
 
   if (key === "Escape") {
@@ -829,12 +988,63 @@ onBeforeUnmount(() => {
     />
 
     <CompareDock :store="store" @open-compare="handleOpenCompare" />
-    <CompareModal :store="store" :deferred="compareDeferred" />
-    <CommunityModal :store="store" />
-    <PartnerModal :store="store" />
-    <InspectorDrawer :store="store" :deferred="inspectorDeferred" />
-    <SavedDrawer :store="store" />
-    <CommandPalette :store="store" />
+    <CompareModal
+      v-if="mountedOverlays.compare"
+      :store="store"
+      :deferred="compareDeferred"
+      :z-index="overlayZIndex.compare"
+      :inert="isOverlayInert('compare')"
+      @mounted="onCompareModalMounted"
+      @async-mounted="handleOverlayAsyncMounted('compare')"
+      @load-error="handleOverlayLoadError('compare')"
+    />
+    <div v-else data-compare-modal hidden></div>
+    <CommunityModal
+      v-if="mountedOverlays.community"
+      :store="store"
+      :z-index="overlayZIndex.community"
+      :inert="isOverlayInert('community')"
+      @async-mounted="handleOverlayAsyncMounted('community')"
+      @load-error="handleOverlayLoadError('community')"
+    />
+    <div v-else data-community-modal hidden></div>
+    <PartnerModal
+      v-if="mountedOverlays.partner"
+      :store="store"
+      :z-index="overlayZIndex.partner"
+      :inert="isOverlayInert('partner')"
+      @async-mounted="handleOverlayAsyncMounted('partner')"
+      @load-error="handleOverlayLoadError('partner')"
+    />
+    <div v-else data-partner-modal hidden></div>
+    <InspectorDrawer
+      v-if="mountedOverlays.inspector"
+      :store="store"
+      :deferred="inspectorDeferred"
+      :z-index="overlayZIndex.inspector"
+      :inert="isOverlayInert('inspector')"
+      @async-mounted="handleOverlayAsyncMounted('inspector')"
+      @load-error="handleOverlayLoadError('inspector')"
+    />
+    <div v-else data-inspector-backdrop hidden></div>
+    <SavedDrawer
+      v-if="mountedOverlays.saved"
+      :store="store"
+      :z-index="overlayZIndex.saved"
+      :inert="isOverlayInert('saved')"
+      @async-mounted="handleOverlayAsyncMounted('saved')"
+      @load-error="handleOverlayLoadError('saved')"
+    />
+    <div v-else data-saved-backdrop hidden></div>
+    <CommandPalette
+      v-if="mountedOverlays.palette"
+      :store="store"
+      :z-index="overlayZIndex.palette"
+      :inert="isOverlayInert('palette')"
+      @async-mounted="handleOverlayAsyncMounted('palette')"
+      @load-error="handleOverlayLoadError('palette')"
+    />
+    <div v-else data-palette-backdrop hidden></div>
 
     <div
       class="sheet-backdrop"

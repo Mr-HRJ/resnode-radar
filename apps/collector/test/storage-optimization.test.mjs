@@ -1850,3 +1850,54 @@ test("R2 fixes (P0 #1, P1 #1-#6, P2 #2): subset daemon zero state write, DB-less
   assert.equal(existsSync(join(emptyOfficialDataDir, "state")), false);
   assert.equal(subsetSends, 1, "Subset-only push with absent official products.json must return subset_mode without sending");
 });
+
+test("verifyPublishedSnapDir and validateV2PublishedData reject dangling or valid-target snapshot.json.br symlinks", async () => {
+  const { symlinkSync, unlinkSync } = await import("node:fs");
+  const { verifyPublishedSnapDir } = await import("../src/publisher/index.js");
+  const { validateV2PublishedData } = await import("../src/validate.js");
+  const dir = mkdtempSync(join(tmpdir(), "resnode-br-symlink-"));
+  try {
+    const dataDir = join(dir, "data");
+    mkdirSync(dataDir, { recursive: true });
+    const nowIso = "2026-12-03T02:00:00.000Z";
+    const prod = makeSampleProduct({ id: "br-1", sourceId: "src-br", fetchedAt: nowIso });
+    const payload = {
+      schemaVersion: 1,
+      generatedAt: nowIso,
+      publishedAt: nowIso,
+      sourceCount: 1,
+      summary: { total: 1, available: 1, unavailable: 0, unknown: 0, blocked: 0, error: 0 },
+      eventTracking: { startedAt: nowIso, retentionDays: 7, limit: 300 },
+      events: [],
+      products: [prod]
+    };
+    const pub = await publishBatch({ fullPayload: payload, dataDir, v1OutputPath: join(dataDir, "products.json") });
+    const snapDir = join(dataDir, "snapshots", pub.snapshotId);
+    const brPath = join(snapDir, "snapshot.json.br");
+    assert.equal(existsSync(brPath), true, "publishBatch must emit snapshot.json.br");
+
+    // 1) Replace snapshot.json.br with a symlink to a valid outside .br copy -> MUST fail both checks
+    const outsideBr = join(dir, "outside.br");
+    writeFileSync(outsideBr, readFileSync(brPath));
+    unlinkSync(brPath);
+    symlinkSync(outsideBr, brPath);
+    assert.equal(verifyPublishedSnapDir(snapDir, pub.snapshotId), false);
+    const validTargetErrs = validateV2PublishedData({ dataDir, fullPayload: payload });
+    assert.ok(
+      validTargetErrs.some((e) => /regular non-symlink/i.test(e)),
+      `Expected symlink rejection error, got: ${JSON.stringify(validTargetErrs)}`
+    );
+
+    // 2) Replace snapshot.json.br with a dangling symlink -> MUST ALSO fail (never treated as ENOENT)
+    unlinkSync(brPath);
+    symlinkSync(join(dir, "does-not-exist.br"), brPath);
+    assert.equal(verifyPublishedSnapDir(snapDir, pub.snapshotId), false);
+    const danglingErrs = validateV2PublishedData({ dataDir, fullPayload: payload });
+    assert.ok(
+      danglingErrs.some((e) => /regular non-symlink/i.test(e)),
+      `Expected dangling symlink rejection error, got: ${JSON.stringify(danglingErrs)}`
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -17,15 +17,28 @@ export const SUPPORTED_CURRENCIES = [
 export const FX_MAX_AGE_MS = 7 * 86_400_000;
 
 const periods = [
-  [/小时|hour/i, null, "小时"],
-  [/一次性|onetime|one[- ]time/i, null, "一次性"],
-  [/每日|每天|\/\s*天|\/\s*day|daily/i, null, "天"],
-  [/三年|triennial/i, 36, "三年"],
-  [/两年|兩年|二年|biennial/i, 24, "两年"],
-  [/半年|semi[-_ ]?annual/i, 6, "半年"],
-  [/季度|季付|季缴|季繳|quarterly|每季|\/\s*季/i, 3, "季"],
-  [/annual|year|\/\s*yr\b|\/\s*年|年付|年缴|年繳|每年/i, 12, "年"],
-  [/month|\/\s*mo\b|\/\s*月|月付|月缴|月繳|每月|月額/i, 1, "月"]
+  [/小时|hour/i, /小时|hour/gi, null, "小时"],
+  [/一次性|onetime|one[- ]time/i, /一次性|onetime|one[- ]time/gi, null, "一次性"],
+  [/每日|每天|\/\s*天|\/\s*day|daily/i, /每日|每天|\/\s*天|\/\s*day|daily/gi, null, "天"],
+  [/三年|triennial/i, /三年|triennial/gi, 36, "三年"],
+  [/两年|兩年|二年|biennial/i, /两年|兩年|二年|biennial/gi, 24, "两年"],
+  [/半年|semi[-_ ]?annual/i, /半年|semi[-_ ]?annual/gi, 6, "半年"],
+  [/季度|季付|季缴|季繳|quarterly|每季|\/\s*季/i, /季度|季付|季缴|季繳|quarterly|每季|\/\s*季/gi, 3, "季"],
+  [/annual|year|\/\s*yr\b|\/\s*年|年付|年缴|年繳|每年/i, /annual|year|\/\s*yr\b|\/\s*年|年付|年缴|年繳|每年/gi, 12, "年"],
+  [/month|\/\s*mo\b|\/\s*月|月付|月缴|月繳|每月|月額/i, /month|\/\s*mo\b|\/\s*月|月付|月缴|月繳|每月|月額/gi, 1, "月"]
+];
+
+const CURRENCY_CODE_RE =
+  /(?<![a-z])(USD|CNY|EUR|GBP|CAD|AUD|HKD|JPY|TWD|SGD|KRW|VND)(?![a-z])/gi;
+const CURRENCY_CONFLICT_SYMBOLS = [
+  [/NT\$/, "TWD"],
+  [/HK\$/, "HKD"],
+  [/(?:CA|C)\$/, "CAD"],
+  [/(?<![A-Z])A\$/, "AUD"],
+  [/US\$/, "USD"],
+  [/€/, "EUR"],
+  [/£/, "GBP"],
+  [/\bRMB\b|人民币|人民幣|(?<![美日欧歐加澳港新韩韓台臺])元/i, "CNY"]
 ];
 
 function dayBillingPeriod(days) {
@@ -85,21 +98,20 @@ function billingPeriod(value, billingDays) {
     if (period) found.push(period);
     return "";
   });
-  for (const [pattern, months, period] of periods) {
+  for (const [pattern, globalPattern, months, period] of periods) {
     if (pattern.test(remaining)) {
       found.push([months, period]);
-      remaining = remaining.replace(new RegExp(pattern.source, "gi"), "");
+      remaining = remaining.replace(globalPattern, "");
     }
   }
+  if (found.length <= 1) return found[0] || [null, "周期未注明"];
   if (new Set(found.map(([, period]) => period)).size > 1) return [null, "周期待核对"];
-  return found[0] || [null, "周期未注明"];
+  return found[0];
 }
 
 export function priceQuote(product) {
   const label = String(product?.price ?? "");
-  const codes = [
-    ...label.matchAll(/(?<![a-z])(USD|CNY|EUR|GBP|CAD|AUD|HKD|JPY|TWD|SGD|KRW|VND)(?![a-z])/gi)
-  ].map((match) => match[1].toUpperCase());
+  const codes = [...label.matchAll(CURRENCY_CODE_RE)].map((match) => match[1].toUpperCase());
   const field = typeof product?.currency === "string" ? product.currency.toUpperCase() : null;
   let currency =
     field ||
@@ -121,19 +133,9 @@ export function priceQuote(product) {
                   : /\$/.test(label)
                     ? "USD"
                     : null);
-  const symbols = [
-    [/NT\$/, "TWD"],
-    [/HK\$/, "HKD"],
-    [/(?:CA|C)\$/, "CAD"],
-    [/(?<![A-Z])A\$/, "AUD"],
-    [/US\$/, "USD"],
-    [/€/, "EUR"],
-    [/£/, "GBP"],
-    [/\bRMB\b|人民币|人民幣|(?<![美日欧歐加澳港新韩韓台臺])元/i, "CNY"]
-  ];
   if (
     codes.some((code) => code !== currency) ||
-    symbols.some(([pattern, code]) => pattern.test(label) && code !== currency)
+    CURRENCY_CONFLICT_SYMBOLS.some(([pattern, code]) => pattern.test(label) && code !== currency)
   ) {
     currency = null;
   }
@@ -182,9 +184,8 @@ export function fxExpiresAtMs(snapshot) {
   return Number.isFinite(dateMs) ? dateMs + FX_MAX_AGE_MS : null;
 }
 
-export function monthlyCny(product, snapshot, now = Date.now()) {
-  const quote = priceQuote(product);
-  if (quote.monthly === null || !quote.currency) return null;
+export function monthlyCnyFromQuote(quote, snapshot, now = Date.now()) {
+  if (!quote || quote.monthly === null || !quote.currency) return null;
   if (quote.currency === "CNY") return quote.monthly;
   const date = Date.parse(`${snapshot?.date}T00:00:00Z`);
   const age = now - date;
@@ -200,4 +201,8 @@ export function monthlyCny(product, snapshot, now = Date.now()) {
     return null;
   }
   return quote.monthly * rate;
+}
+
+export function monthlyCny(product, snapshot, now = Date.now()) {
+  return monthlyCnyFromQuote(priceQuote(product), snapshot, now);
 }

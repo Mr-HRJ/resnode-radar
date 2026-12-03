@@ -24,6 +24,10 @@ const props = defineProps({
   deferred: {
     type: Boolean,
     default: false
+  },
+  zIndex: {
+    type: Number,
+    default: undefined
   }
 });
 
@@ -204,6 +208,7 @@ function eventPill(ev) {
       direction="rtl"
       size="min(512px, 100vw)"
       :model-value="isOpen"
+      :z-index="zIndex"
       :append-to-body="false"
       :show-close="false"
       :close-on-press-escape="false"

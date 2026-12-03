@@ -4164,8 +4164,329 @@ async function runBrowserE2E() {
       rmSync(missingFxWorkDir, { recursive: true, force: true });
     }
 
+    // =========================================================================
+    // Scenario E: Production lazy-chunk resilience (single CSS bundle, out-of-order focus/Tab, 502 retry)
+    // =========================================================================
+    const builtCssFiles = execFileSync(
+      "find",
+      [join(distDir, "static"), "-maxdepth", "1", "-type", "f", "-name", "*.css"],
+      { encoding: "utf8" }
+    )
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    assert.equal(
+      builtCssFiles.length,
+      1,
+      `Expected single unified entry CSS (cssCodeSplit: false) to eliminate dynamic CSS retry bugs, found: ${builtCssFiles.join(", ")}`
+    );
+
+    const lazyCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await installFixedClock(lazyCtx, FIXED_NOW_MS);
+    try {
+      // E1: Out-of-order SavedDrawer (delayed) + CommandPalette (Ctrl+K) preserves z-index, focus, and Tab trap
+      const orderPage = await lazyCtx.newPage();
+      const orderErrors = [];
+      orderPage.on("pageerror", (err) => orderErrors.push(err.message));
+      let releaseSavedChunk;
+      const savedChunkGate = new Promise((r) => {
+        releaseSavedChunk = r;
+      });
+      await orderPage.route("**/SavedDrawer-*.js", async (route) => {
+        await savedChunkGate;
+        await route.continue();
+      });
+      await orderPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await orderPage.waitForSelector('[data-action="open-saved"]');
+      await orderPage.click('[data-action="open-saved"]');
+      await orderPage.keyboard.press("Control+k");
+      await orderPage.waitForSelector("[data-palette-backdrop] .el-dialog");
+      await orderPage.waitForSelector("[data-palette-backdrop] input");
+      await orderPage.waitForTimeout(120);
+
+      releaseSavedChunk();
+      await orderPage.waitForSelector("[data-saved-backdrop] .el-drawer");
+      await orderPage.waitForTimeout(420);
+
+      const afterLateMount = await orderPage.evaluate(() => {
+        const pOverlay = document.querySelector("[data-palette-backdrop] .el-overlay");
+        const sOverlay = document.querySelector("[data-saved-backdrop] .el-overlay");
+        const pHost = document.querySelector("[data-palette-backdrop]");
+        const sHost = document.querySelector("[data-saved-backdrop]");
+        const active = document.activeElement;
+        return {
+          paletteZ: pOverlay ? Number.parseInt(getComputedStyle(pOverlay).zIndex || "0", 10) : 0,
+          savedZ: sOverlay ? Number.parseInt(getComputedStyle(sOverlay).zIndex || "0", 10) : 0,
+          savedInert: Boolean(sHost?.hasAttribute("inert")),
+          activeInPalette: Boolean(pHost && active && pHost.contains(active)),
+          activeInSaved: Boolean(sHost && active && sHost.contains(active))
+        };
+      });
+      assert.ok(
+        afterLateMount.paletteZ > afterLateMount.savedZ,
+        `CommandPalette must remain visually above late-mounted SavedDrawer: ${JSON.stringify(afterLateMount)}`
+      );
+      assert.equal(afterLateMount.savedInert, true);
+      assert.equal(afterLateMount.activeInPalette, true);
+      assert.equal(afterLateMount.activeInSaved, false);
+
+      // Verify Shift+Tab & Tab wrapping from dialog container itself (.el-dialog[tabindex="-1"]),
+      // first focusable control, and last focusable control — even after late SavedDrawer mount paused ElFocusTrap
+      const wrapCheck = await orderPage.evaluate(() => {
+        const pHost = document.querySelector("[data-palette-backdrop]");
+        const dialog = pHost?.querySelector(".el-dialog");
+        const focusables = [
+          ...pHost.querySelectorAll(
+            "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])"
+          )
+        ].filter(
+          (el) =>
+            !el.disabled &&
+            !el.hidden &&
+            !el.closest("[hidden], [inert]") &&
+            el.getClientRects().length > 0
+        );
+        return {
+          hasDialog: Boolean(dialog),
+          count: focusables.length
+        };
+      });
+      assert.ok(wrapCheck.hasDialog && wrapCheck.count >= 2, `Unexpected palette focusables: ${JSON.stringify(wrapCheck)}`);
+
+      // (a) Focus .el-dialog container itself -> Shift+Tab must wrap to LAST control inside CommandPalette
+      await orderPage.evaluate(() => {
+        const dialog = document.querySelector("[data-palette-backdrop] .el-dialog");
+        dialog.setAttribute("tabindex", "-1");
+        dialog.focus();
+      });
+      await orderPage.keyboard.press("Shift+Tab");
+      const fromDialogShiftTab = await orderPage.evaluate(() => {
+        const pHost = document.querySelector("[data-palette-backdrop]");
+        const focusables = [
+          ...pHost.querySelectorAll(
+            "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])"
+          )
+        ].filter((el) => !el.disabled && !el.hidden && !el.closest("[hidden], [inert]") && el.getClientRects().length > 0);
+        return {
+          inPalette: Boolean(pHost.contains(document.activeElement)),
+          isLast: document.activeElement === focusables[focusables.length - 1]
+        };
+      });
+      assert.equal(fromDialogShiftTab.inPalette, true, "Shift+Tab from .el-dialog escaped CommandPalette");
+      assert.equal(fromDialogShiftTab.isLast, true, "Shift+Tab from .el-dialog must land on last palette control");
+
+      // (b) From LAST control -> forward Tab must wrap to FIRST control inside CommandPalette
+      await orderPage.keyboard.press("Tab");
+      const fromLastTab = await orderPage.evaluate(() => {
+        const pHost = document.querySelector("[data-palette-backdrop]");
+        const focusables = [
+          ...pHost.querySelectorAll(
+            "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])"
+          )
+        ].filter((el) => !el.disabled && !el.hidden && !el.closest("[hidden], [inert]") && el.getClientRects().length > 0);
+        return {
+          inPalette: Boolean(pHost.contains(document.activeElement)),
+          isFirst: document.activeElement === focusables[0]
+        };
+      });
+      assert.equal(fromLastTab.inPalette, true, "Forward Tab from last control escaped CommandPalette");
+      assert.equal(fromLastTab.isFirst, true, "Forward Tab from last control must wrap to first control");
+
+      // (c) From FIRST control -> Shift+Tab must wrap back to LAST control inside CommandPalette
+      await orderPage.keyboard.press("Shift+Tab");
+      const fromFirstShiftTab = await orderPage.evaluate(() => {
+        const pHost = document.querySelector("[data-palette-backdrop]");
+        const focusables = [
+          ...pHost.querySelectorAll(
+            "a[href], button, input, select, textarea, [tabindex]:not([tabindex='-1'])"
+          )
+        ].filter((el) => !el.disabled && !el.hidden && !el.closest("[hidden], [inert]") && el.getClientRects().length > 0);
+        return {
+          inPalette: Boolean(pHost.contains(document.activeElement)),
+          isLast: document.activeElement === focusables[focusables.length - 1]
+        };
+      });
+      assert.equal(fromFirstShiftTab.inPalette, true, "Shift+Tab from first control escaped CommandPalette");
+      assert.equal(fromFirstShiftTab.isLast, true, "Shift+Tab from first control must wrap to last control");
+
+      // (d) Press Tab across all CommandPalette controls (wrapping past end) and verify focus never leaves CommandPalette
+      for (let i = 0; i < 16; i += 1) {
+        await orderPage.keyboard.press("Tab");
+        const focusInsidePalette = await orderPage.evaluate(() => {
+          const pHost = document.querySelector("[data-palette-backdrop]");
+          return Boolean(pHost && document.activeElement && pHost.contains(document.activeElement));
+        });
+        assert.equal(
+          focusInsidePalette,
+          true,
+          `Tab #${i + 1} escaped CommandPalette after late SavedDrawer mount`
+        );
+      }
+
+      // Escape closes only CommandPalette, leaving SavedDrawer open, non-inert, and focused
+      await orderPage.keyboard.press("Escape");
+      await orderPage.waitForTimeout(180);
+      const afterOrderEsc = await orderPage.evaluate(() => {
+        const pDialog = document.querySelector("[data-palette-backdrop] .el-dialog");
+        const sDrawer = document.querySelector("[data-saved-backdrop] .el-drawer");
+        const sHost = document.querySelector("[data-saved-backdrop]");
+        return {
+          paletteOpen: Boolean(pDialog),
+          savedOpen: Boolean(sDrawer),
+          savedInert: Boolean(sHost?.hasAttribute("inert")),
+          activeInSaved: Boolean(sHost && document.activeElement && sHost.contains(document.activeElement))
+        };
+      });
+      assert.equal(afterOrderEsc.paletteOpen, false);
+      assert.equal(afterOrderEsc.savedOpen, true);
+      assert.equal(afterOrderEsc.savedInert, false);
+      assert.equal(afterOrderEsc.activeInSaved, true);
+      assert.deepEqual(orderErrors, [], `Unexpected E1 page errors: ${orderErrors.join("; ")}`);
+      await orderPage.close();
+
+      const waitWithTimeout = (promise, ms, label) => {
+        let timer;
+        return Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)),
+              ms
+            );
+          })
+        ]).finally(() => clearTimeout(timer));
+      };
+
+      // E2: SavedDrawer chunk 502 once -> prove document.body acquires & releases scroll-locked -> reopen restores full right-aligned drawer layout
+      const drawerRetryPage = await lazyCtx.newPage();
+      let failSavedOnce = true;
+      let releaseSaved502;
+      const saved502Gate = new Promise((r) => {
+        releaseSaved502 = r;
+      });
+      let markSavedReqHit;
+      const savedReqHit = new Promise((r) => {
+        markSavedReqHit = r;
+      });
+      await drawerRetryPage.route("**/SavedDrawer-*.js", async (route) => {
+        if (failSavedOnce) {
+          failSavedOnce = false;
+          markSavedReqHit();
+          await saved502Gate;
+          await route.fulfill({ status: 502, contentType: "text/plain", body: "Bad Gateway" });
+          return;
+        }
+        await route.continue();
+      });
+      await drawerRetryPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await drawerRetryPage.waitForSelector('[data-action="open-saved"]');
+      await drawerRetryPage.click('[data-action="open-saved"]');
+      await waitWithTimeout(savedReqHit, 10_000, "E2 SavedDrawer-*.js route interception");
+      // Verify real scroll-locked class is active on document.body while opening
+      await drawerRetryPage.waitForFunction(() => document.body.classList.contains("scroll-locked"));
+      releaseSaved502();
+      // Verify 502 error cleanup unlocks the exact same document.body node
+      await drawerRetryPage.waitForFunction(() => !document.body.classList.contains("scroll-locked"));
+      await drawerRetryPage.click('[data-action="open-saved"]');
+      await drawerRetryPage.waitForSelector("[data-saved-backdrop] .el-drawer");
+      await drawerRetryPage.waitForTimeout(350);
+      const drawerRect = await drawerRetryPage.evaluate(() => {
+        const r = document.querySelector("[data-saved-backdrop] .el-drawer")?.getBoundingClientRect();
+        return r ? { left: r.left, right: r.right, width: r.width, height: r.height } : null;
+      });
+      assert.ok(
+        drawerRect && drawerRect.width >= 400 && drawerRect.height >= 700 && drawerRect.right >= 1430,
+        `Reopened SavedDrawer lost right-side full-height layout: ${JSON.stringify(drawerRect)}`
+      );
+      await drawerRetryPage.close();
+
+      // E3: RadarView chunk 502 once -> gate the actual snapshot fetch (v1 or v2), confirm interception, verify error UI -> release triggers bg warm automatic recovery
+      const radarRetryPage = await lazyCtx.newPage();
+      let failRadarOnce = true;
+      await radarRetryPage.route("**/RadarView-*.js", async (route) => {
+        if (failRadarOnce) {
+          failRadarOnce = false;
+          await route.fulfill({ status: 502, contentType: "text/plain", body: "Bad Gateway" });
+          return;
+        }
+        await route.continue();
+      });
+      let snapInterceptCount = 0;
+      let markSnapHit;
+      const snapHitPromise = new Promise((r) => {
+        markSnapHit = r;
+      });
+      let releaseSnapForRadar;
+      const snapGateForRadar = new Promise((r) => {
+        releaseSnapForRadar = r;
+      });
+      await radarRetryPage.route(
+        /\/data\/(products\.json|snapshots\/[^/]+\/snapshot\.json)(\?.*)?$/,
+        async (route) => {
+          snapInterceptCount += 1;
+          markSnapHit();
+          await snapGateForRadar;
+          await route.continue();
+        }
+      );
+      await radarRetryPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await waitWithTimeout(
+        snapHitPromise,
+        10_000,
+        "E3 snapshot route interception (/data/products.json or snapshot.json)"
+      );
+      assert.ok(snapInterceptCount >= 1, "E3 must actually intercept the active snapshot request before testing 502 recovery");
+      await radarRetryPage.waitForSelector('[data-nav-view="radar"]');
+      await radarRetryPage.click('[data-nav-view="radar"]');
+      await radarRetryPage.waitForSelector('[data-view-panel="radar"] [data-async-view-error][role="alert"]');
+      assert.ok(
+        await radarRetryPage.locator('[data-view-panel="radar"] [data-action="retry-view-chunk"]').isVisible()
+      );
+      releaseSnapForRadar();
+      await radarRetryPage.waitForFunction(() => {
+        const panel = document.querySelector('[data-view-panel="radar"]');
+        return Boolean(
+          panel &&
+            !panel.querySelector("[data-async-view-error]") &&
+            !panel.querySelector("[data-async-view-loading]") &&
+            panel.children.length > 0
+        );
+      });
+      await radarRetryPage.close();
+
+      // E4: Hung /api/v1/pulse during inline prefetch times out at 5s and falls back straight to latest.json without requesting pulse twice
+      const pulseHangPage = await lazyCtx.newPage();
+      let pulseRequests = 0;
+      let latestReqElapsedMs = null;
+      const navStartMs = Date.now();
+      await pulseHangPage.route("**/api/v1/pulse*", async () => {
+        pulseRequests += 1;
+        // Intentionally hang indefinitely so inline prefetch 5s timeout must abort it
+      });
+      await pulseHangPage.route("**/data/v2/latest.json*", async (route) => {
+        if (latestReqElapsedMs === null) {
+          latestReqElapsedMs = Date.now() - navStartMs;
+        }
+        await route.continue();
+      });
+      await pulseHangPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await pulseHangPage.waitForSelector(".terminal-table tr[data-product-id]", { timeout: 12_000 });
+      assert.equal(
+        pulseRequests,
+        1,
+        `Hung /api/v1/pulse must only be requested once (not retried after 10s), got ${pulseRequests}`
+      );
+      assert.ok(
+        latestReqElapsedMs !== null && latestReqElapsedMs >= 4500 && latestReqElapsedMs < 8000,
+        `Expected ~5s fallback to data/v2/latest.json after hung pulse, got ${latestReqElapsedMs}ms`
+      );
+      await pulseHangPage.close();
+    } finally {
+      await lazyCtx.close();
+    }
+
     console.log(
-      "Browser E2E passed: desktop virtual scroll, [data-tag-hud] viewport clamping, keyboard focus, 404 audit refresh, live v2->v1 rollback, mobile reduced-motion cards, missing-FX degradation, and review dossier hydration."
+      "Browser E2E passed: desktop virtual scroll, [data-tag-hud] viewport clamping, keyboard focus, 404 audit refresh, live v2->v1 rollback, mobile reduced-motion cards, missing-FX degradation, lazy-chunk resilience, and review dossier hydration."
     );
   } finally {
     await browser?.close();

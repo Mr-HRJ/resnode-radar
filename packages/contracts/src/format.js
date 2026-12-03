@@ -1,5 +1,5 @@
 import { providers } from "./providers-catalog.js";
-import { monthlyCny, priceQuote } from "./pricing.js";
+import { monthlyCnyFromQuote, priceQuote } from "./pricing.js";
 
 export const ROUTE_OPTIONS = [
   { value: "all", label: "全部线路" },
@@ -101,8 +101,15 @@ export function text(value, fallback = "-") {
   return String(value);
 }
 
+// Mathematically verified NFKC-invariant & zh-CN-lowercase-invariant character set.
+const NFKC_SAFE_RE = /^[\x20-\x7e\u4e00-\u9fff·•—–¥€£]+$/;
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/g;
+const MULTI_WS_RE = /\s+/g;
+
 export function normalizeSearch(value) {
-  return text(value, "").normalize("NFKC").toLocaleLowerCase("zh-CN");
+  const str = text(value, "");
+  if (!str) return "";
+  return (NFKC_SAFE_RE.test(str) ? str : str.normalize("NFKC")).toLowerCase();
 }
 
 export function escapeHtml(value) {
@@ -127,15 +134,31 @@ export function safeUrl(value, baseHref = globalThis.window?.location?.href || "
 }
 
 export function plain(value) {
-  if (typeof value !== "string" && typeof value !== "number") return "";
-  return String(value)
-    .normalize("NFKC")
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&(?:nbsp|#160);/gi, " ")
-    .replace(/[\x00-\x1f\x7f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  if (typeof value === "number") return String(value);
+  if (typeof value !== "string" || value.length === 0) return "";
+  const len = value.length;
+  const hasLt = value.includes("<");
+  const hasAmp = value.includes("&");
+  if (
+    !hasLt &&
+    !hasAmp &&
+    value.charCodeAt(0) !== 32 &&
+    value.charCodeAt(len - 1) !== 32 &&
+    !value.includes("  ") &&
+    NFKC_SAFE_RE.test(value)
+  ) {
+    return value;
+  }
+  let out = NFKC_SAFE_RE.test(value) ? value : value.normalize("NFKC");
+  if (hasLt || out.includes("<")) {
+    out = out
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+      .replace(/<[^>]*>/g, " ");
+  }
+  if (hasAmp || out.includes("&")) {
+    out = out.replace(/&(?:nbsp|#160);/gi, " ");
+  }
+  return out.replace(CTRL_CHAR_RE, " ").replace(MULTI_WS_RE, " ").trim();
 }
 
 export function formatDateTime(value) {
@@ -238,7 +261,7 @@ export function describePricing(product, exchangeRates, now = Date.now()) {
   const originalLabel = plain(product?.price) || "未公开报价";
   const displayLabel = formatPriceLabel(product, quote);
   const fx = fxFreshness(exchangeRates, now);
-  const cnyMonthly = monthlyCny(product || {}, exchangeRates, now);
+  const cnyMonthly = monthlyCnyFromQuote(quote, exchangeRates, now);
 
   if (quote.amount === null) {
     return {
@@ -612,8 +635,11 @@ const cpuPattern = new RegExp(String.raw`${numRe}\s*(?:[x×*]\s*)?(?:v\s*(?:cpus
 const modelCpuPattern = /\d+\s*[x×*]\s*(?:Intel|AMD|Xeon|EPYC|E\d)\b[^/|]*/i;
 const memoryPattern = new RegExp(`(${sizeRe})\\s*(?:DDR\\d*(?:@[^\\s]+)?\\s*)?(?:RAM\\b|memory\\b|[内內]存)|(${sizeRe})\\s*DDR\\d*`, "i");
 const diskPattern = new RegExp(`${sizeRe}\\s*(?:RAID(?:[- ]?\\d+)?\\s*)?(?:SSD|NVMe|HDD|disk|storage|硬[盘盤]|磁[盘盤]|存[储儲])`, "i");
+const diskPatternGlobal = new RegExp(diskPattern.source, "gi");
 const speedPattern = new RegExp(`(${numRe})\\s*([KMGT])(bps|bit(?:/s)?)(?![a-z])`, "i");
 const wordSpeedPattern = new RegExp(`(${numRe})\\s*(Giga|Mega|Tera|Kilo)bits?(?:/s)?(?![a-z])`, "i");
+const byteSpeedPattern = new RegExp(`${numRe}\\s*[KMGT]B/s\\b`);
+const shortSpeedPattern = new RegExp(`^(${numRe})\\s*([KMGT])(?![a-z])`, "i");
 const unlimitedPattern = /\bunlimited\b|\bunmetered\b|不限(?:制)?(?:流)?量|无限流量|無限流量|不计流量|不計流量/i;
 
 function segments(value) {
@@ -643,9 +669,9 @@ function speed(value, shorthand = false) {
     const unitLetter = wordMatch[2][0].toUpperCase();
     return `${wordMatch[1]} ${unitLetter}bps`;
   }
-  const bytes = value.match(new RegExp(`${numRe}\\s*[KMGT]B/s\\b`));
+  const bytes = value.match(byteSpeedPattern);
   if (bytes) return bytes[0];
-  const short = shorthand && value.match(new RegExp(`^(${numRe})\\s*([KMGT])(?![a-z])`, "i"));
+  const short = shorthand && value.match(shortSpeedPattern);
   return short ? `${short[1]} ${short[2].toUpperCase()}bps` : "";
 }
 
@@ -665,7 +691,7 @@ function networkTraffic(network) {
   for (const [key, value] of segments(network).map(labeled)) {
     if (fieldNames.bandwidth.test(key)) continue;
     if (unlimitedPattern.test(value)) return "不限流量";
-    const withoutDisk = value.replace(new RegExp(diskPattern.source, "gi"), " ");
+    const withoutDisk = value.replace(diskPatternGlobal, " ");
     const capacity = withoutDisk.match(capacityPattern)?.[0];
     if (capacity && (/[KMGT]i?B/i.test(capacity) || /流量|traffic|transfer|bandwidth|双向|雙向|in\+out/i.test(withoutDisk))) {
       const suffixMatch = withoutDisk.slice(withoutDisk.indexOf(capacity) + capacity.length).match(/^\((?:in\+out|双向|雙向)\)/i);
@@ -994,7 +1020,13 @@ export function providerInitial(name) {
 
 const searchProviderById = new Map(providers.map((p) => [normalizeSearch(p.id), p]));
 const searchProviderByName = new Map();
+const searchProviderStaticText = new Map();
 for (const provider of providers) {
+  const staticBlob = [provider.name, ...(provider.aliases || [])]
+    .map(plain)
+    .filter(Boolean)
+    .join(" ");
+  searchProviderStaticText.set(provider, staticBlob);
   for (const name of [provider.id, provider.name, ...(provider.aliases || []), ...(provider.inventoryNames || [])]) {
     const key = normalizeSearch(name);
     if (!searchProviderByName.has(key)) searchProviderByName.set(key, provider);
@@ -1003,24 +1035,29 @@ for (const provider of providers) {
 
 export function productSearchText(product, specs = productSpecs(product)) {
   if (!product || typeof product !== "object") return "";
-  const providerName = normalizeSearch(plain(product?.provider));
-  const provider = searchProviderById.get(normalizeSearch(product.providerId)) || searchProviderByName.get(providerName);
-  return normalizeSearch(
-    [
-      product?.provider,
-      provider?.name,
-      ...(provider?.aliases || []),
-      product?.name,
-      ...productRegions(product),
-      product?.route,
-      product?.carrier,
-      product?.hardware,
-      product?.bandwidth,
-      ...featureEntries(product).flat(),
-      ...Object.values(specs).filter((value) => value !== "未标明")
-    ]
-      .map(plain)
-      .filter(Boolean)
-      .join(" ")
-  );
+  const provider =
+    (product.providerId ? searchProviderById.get(normalizeSearch(product.providerId)) : null) ||
+    searchProviderByName.get(normalizeSearch(plain(product?.provider)));
+  const parts = [];
+  const pushPlain = (val) => {
+    const p = plain(val);
+    if (p) parts.push(p);
+  };
+  pushPlain(product?.provider);
+  const provStatic = provider ? searchProviderStaticText.get(provider) : "";
+  if (provStatic) parts.push(provStatic);
+  pushPlain(product?.name);
+  for (const r of productRegions(product)) pushPlain(r);
+  pushPlain(product?.route);
+  pushPlain(product?.carrier);
+  pushPlain(product?.hardware);
+  pushPlain(product?.bandwidth);
+  for (const pair of featureEntries(product)) {
+    pushPlain(pair[0]);
+    pushPlain(pair[1]);
+  }
+  for (const value of Object.values(specs)) {
+    if (value !== "未标明") pushPlain(value);
+  }
+  return normalizeSearch(parts.join(" "));
 }

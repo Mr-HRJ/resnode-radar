@@ -280,7 +280,7 @@ export function createRadarApiHandler(statsClient, options = {}) {
         : "data/v2/latest.json");
   const readPulsePointer = createPulseReader({
     latestJsonPath,
-    ttlMs: options.pulseTtlMs ?? 500,
+    ttlMs: options.pulseTtlMs ?? 0,
     fsOps: options.pulseFsOps || null
   });
   const statsHandler = createVisitStatsHandler(statsClient, options);

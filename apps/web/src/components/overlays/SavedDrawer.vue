@@ -8,6 +8,10 @@ const props = defineProps({
   store: {
     type: Object,
     required: true
+  },
+  zIndex: {
+    type: Number,
+    default: undefined
   }
 });
 
@@ -109,6 +113,7 @@ function handleTrapTabKeydown(event) {
       direction="rtl"
       size="min(460px, 100vw)"
       :model-value="visible"
+      :z-index="zIndex"
       :append-to-body="false"
       :show-close="false"
       :close-on-press-escape="false"

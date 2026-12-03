@@ -440,25 +440,90 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
         targetPath = safeWalkNoSymlink(safeRoot, parts);
       }
 
-      const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+      const acceptEncoding = String(req.headers["accept-encoding"] || "");
       const isMutableGeoFile = isLiveGeoFile || isLiveSeoFile;
-      // Never serve a mutable .gz sidecar for data/products.json (or other mutable data/* files)
-      // or refreshed /llms.txt and /llms-full.txt; keep precompressed .gz sidecars for
+      // Never serve a mutable .gz/.br sidecar for data/products.json (or other mutable data/* files)
+      // or refreshed /llms.txt and /llms-full.txt; keep precompressed sidecars for
       // immutable data/snapshots/* and static assets.
-      const allowGzipSidecar =
+      const allowCompressedSidecar =
         !isMutableGeoFile && (rel.startsWith("data/snapshots/") || !rel.startsWith("data/"));
       let servedPath = targetPath;
-      let isGzipStatic = false;
-      if (acceptsGzip && allowGzipSidecar) {
-        const gzCandidate = `${targetPath}.gz`;
-        try {
-          const gzStat = lstatSync(gzCandidate);
-          if (!gzStat.isSymbolicLink() && gzStat.isFile()) {
-            servedPath = gzCandidate;
-            isGzipStatic = true;
+      let contentEncoding = null;
+      if (acceptEncoding.trim()) {
+        const weights = new Map();
+        for (const rawPart of acceptEncoding.split(",")) {
+          const part = rawPart.trim();
+          if (!part) continue;
+          const [tokenRaw, ...params] = part.split(";");
+          const token = tokenRaw.trim().toLowerCase();
+          if (!token) continue;
+          let q = 1;
+          let validQ = true;
+          for (const param of params) {
+            const m = param.trim().match(/^q\s*=\s*(.+)$/i);
+            if (m) {
+              const parsedQ = Number(m[1].trim());
+              if (!Number.isFinite(parsedQ) || parsedQ < 0 || parsedQ > 1) {
+                validQ = false;
+              } else {
+                q = parsedQ;
+              }
+            }
           }
-        } catch {
-          // No precompressed .gz sidecar available; serve uncompressed file
+          if (!validQ) continue;
+          const prev = weights.get(token);
+          if (prev === undefined || q > prev) weights.set(token, q);
+        }
+        const hasWildcard = weights.has("*");
+        const wildcardQ = hasWildcard ? weights.get("*") : 0;
+        const encodingWeight = (enc) => (weights.has(enc) ? weights.get(enc) : wildcardQ);
+        // RFC 9110 §12.5.3: explicit `identity` or `*` weight applies directly;
+        // otherwise identity remains acceptable as a lowest-priority fallback (below min q=0.001).
+        const identityWeight = weights.has("identity")
+          ? weights.get("identity")
+          : hasWildcard
+            ? wildcardQ
+            : 0.0001;
+        const rawCandidates = allowCompressedSidecar
+          ? [
+              { encoding: "br", ext: ".br", weight: encodingWeight("br"), rank: 3 },
+              { encoding: "gzip", ext: ".gz", weight: encodingWeight("gzip"), rank: 2 },
+              { encoding: null, ext: null, weight: identityWeight, rank: 1 }
+            ]
+          : [{ encoding: null, ext: null, weight: identityWeight, rank: 1 }];
+        const candidates = rawCandidates
+          .filter((c) => c.weight > 0)
+          .sort((a, b) => b.weight - a.weight || b.rank - a.rank);
+
+        let matchedCandidate = false;
+        for (const candidate of candidates) {
+          if (!candidate.ext) {
+            servedPath = targetPath;
+            contentEncoding = null;
+            matchedCandidate = true;
+            break;
+          }
+          const candidatePath = `${targetPath}${candidate.ext}`;
+          try {
+            const sidecarStat = lstatSync(candidatePath);
+            if (!sidecarStat.isSymbolicLink() && sidecarStat.isFile()) {
+              servedPath = candidatePath;
+              contentEncoding = candidate.encoding;
+              matchedCandidate = true;
+              break;
+            }
+          } catch {
+            // Sidecar absent; try next weighted encoding
+          }
+        }
+        if (!matchedCandidate) {
+          res.writeHead(406, {
+            "content-type": "text/plain; charset=utf-8",
+            vary: "Accept-Encoding",
+            "x-content-type-options": "nosniff"
+          });
+          res.end(req.method === "HEAD" ? undefined : "Not Acceptable");
+          return;
         }
       }
 
@@ -474,7 +539,8 @@ export function createStaticServer(rootDir = projectRoot, options = {}) {
         "content-type": MIME_TYPES[extname(targetPath).toLowerCase()] || "application/octet-stream",
         "cache-control": cacheControl,
         "x-content-type-options": "nosniff",
-        ...(isGzipStatic ? { "content-encoding": "gzip", vary: "Accept-Encoding" } : {})
+        vary: "Accept-Encoding",
+        ...(contentEncoding ? { "content-encoding": contentEncoding } : {})
       });
       res.end(body);
     } catch (error) {

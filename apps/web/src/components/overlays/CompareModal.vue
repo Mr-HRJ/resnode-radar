@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick } from "vue";
+import { computed, nextTick, onMounted } from "vue";
 import { ElButton, ElDialog, ElIcon, ElSwitch, ElTag } from "element-plus";
 import { Close, Link } from "@element-plus/icons-vue";
 import {
@@ -19,7 +19,16 @@ const props = defineProps({
   deferred: {
     type: Boolean,
     default: false
+  },
+  zIndex: {
+    type: Number,
+    default: undefined
   }
+});
+
+const emit = defineEmits(["mounted"]);
+onMounted(() => {
+  emit("mounted");
 });
 
 const items = computed(() => props.store.comparedPlans.value);
@@ -175,6 +184,7 @@ function handleTrapTabKeydown(event) {
       width="min(1120px, 94vw)"
       top="6vh"
       :model-value="visible"
+      :z-index="zIndex"
       :append-to-body="false"
       :show-close="false"
       :close-on-press-escape="false"

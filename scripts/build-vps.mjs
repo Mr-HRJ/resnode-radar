@@ -10,8 +10,9 @@ import {
   rmSync,
   writeFileSync
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import {
   buildCloudflare,
   normalizePublicTreePermissions,
@@ -107,6 +108,36 @@ export function buildVps(outputDirectory, siteUrl = "https://vpsld.com/", option
         cpSync(join(stageDir, asset), join(target, asset), { recursive: true });
       }
     }
+
+    // Pre-compress immutable versioned text assets (`.js`, `.css`, `.svg` >= 1 KiB)
+    // so Nginx `gzip_static on` / optional `brotli_static on` and local preview servers
+    // serve pre-compressed static bundles with zero on-the-fly CPU overhead.
+    const COMPRESSIBLE_EXTS = new Set([".js", ".mjs", ".css", ".svg"]);
+    function precompressImmutableAssets(dirPath) {
+      for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+        const fullPath = join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          precompressImmutableAssets(fullPath);
+        } else if (entry.isFile() && COMPRESSIBLE_EXTS.has(extname(entry.name).toLowerCase())) {
+          const raw = readFileSync(fullPath);
+          if (raw.length < 1024) continue;
+          const gz = gzipSync(raw, { level: 9 });
+          if (gz.length < raw.length) {
+            writeFileSync(`${fullPath}.gz`, gz);
+          }
+          const br = brotliCompressSync(raw, {
+            params: {
+              [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+              [zlibConstants.BROTLI_PARAM_QUALITY]: 9
+            }
+          });
+          if (br.length < raw.length) {
+            writeFileSync(`${fullPath}.br`, br);
+          }
+        }
+      }
+    }
+    precompressImmutableAssets(target);
 
     function collectHtmlFiles(dirPath, relPrefix = "") {
       const found = [];

@@ -8,6 +8,10 @@ const props = defineProps({
   store: {
     type: Object,
     required: true
+  },
+  zIndex: {
+    type: Number,
+    default: undefined
   }
 });
 
@@ -29,7 +33,9 @@ const MODAL_CLOCK_TICK_MS = 1000;
 const modalWallNowMs = ref(Date.now());
 const storeClockAnchor = reactive({
   storeMs: Number.isFinite(props.store.nowMs?.value) ? props.store.nowMs.value : null,
-  wallMs: modalWallNowMs.value
+  wallMs: Number.isFinite(props.store.nowMsWallAnchor?.value)
+    ? props.store.nowMsWallAnchor.value
+    : modalWallNowMs.value
 });
 let modalClockTimer = null;
 
@@ -53,11 +59,11 @@ function startModalClock() {
 }
 
 watch(
-  () => props.store?.nowMs?.value,
-  (nextStoreMs) => {
+  () => [props.store?.nowMs?.value, props.store?.nowMsWallAnchor?.value],
+  ([nextStoreMs, nextWallAnchor]) => {
     const wallMs = Date.now();
     storeClockAnchor.storeMs = Number.isFinite(nextStoreMs) ? nextStoreMs : null;
-    storeClockAnchor.wallMs = wallMs;
+    storeClockAnchor.wallMs = Number.isFinite(nextWallAnchor) ? nextWallAnchor : wallMs;
     modalWallNowMs.value = wallMs;
   },
   { immediate: true, flush: "sync" }
@@ -504,6 +510,7 @@ function handleTrapTabKeydown(event) {
       width="min(960px, 94vw)"
       top="6vh"
       :model-value="visible"
+      :z-index="zIndex"
       :append-to-body="false"
       :show-close="false"
       :close-on-press-escape="false"

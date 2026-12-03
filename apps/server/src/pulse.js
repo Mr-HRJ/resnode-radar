@@ -17,10 +17,11 @@ export function createPulseReader({
   let cachedPointer = null;
   let cachedFileSig = "";
   let lastCheckedMs = 0;
+  let inFlightCheck = null;
 
-  return async function readPulsePointer() {
+  async function refreshOrRead() {
     const now = Date.now();
-    if (cachedPointer && now - lastCheckedMs < ttlMs) {
+    if (cachedPointer && ttlMs > 0 && now - lastCheckedMs < ttlMs) {
       return cachedPointer;
     }
     try {
@@ -55,5 +56,21 @@ export function createPulseReader({
       }
       throw err;
     }
+  }
+
+  return function readPulsePointer() {
+    if (cachedPointer && ttlMs > 0 && Date.now() - lastCheckedMs < ttlMs) {
+      return Promise.resolve(cachedPointer);
+    }
+    if (inFlightCheck) {
+      return inFlightCheck;
+    }
+    const run = refreshOrRead().finally(() => {
+      if (inFlightCheck === run) {
+        inFlightCheck = null;
+      }
+    });
+    inFlightCheck = run;
+    return run;
   };
 }

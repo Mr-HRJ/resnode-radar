@@ -51,6 +51,7 @@ export function createRadarStore(options = {}) {
 
   const fromUrl = parseUrlState(initialHref);
   const nowMs = ref(options.initialNowMs ?? Date.now());
+  const nowMsWallAnchor = ref(Date.now());
   const initialLocalStorage = safeLocalStorage();
   const initialSessionStorage = safeSessionStorage();
 
@@ -250,7 +251,11 @@ export function createRadarStore(options = {}) {
 
   function tickClock(nextNow = Date.now()) {
     if (disposed) return;
+    const changed = nextNow !== nowMs.value;
     nowMs.value = nextNow;
+    if (changed) {
+      nowMsWallAnchor.value = Date.now();
+    }
     const payload = rawPayload.value;
     if (!payload) return;
     const fx = fxFreshness(payload.exchangeRates, nextNow);
@@ -1026,6 +1031,7 @@ export function createRadarStore(options = {}) {
   return {
     state,
     nowMs,
+    nowMsWallAnchor,
     rawPayload,
     allRecords,
     plans,

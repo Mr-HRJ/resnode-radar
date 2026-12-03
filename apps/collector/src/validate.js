@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
   CompactSnapshotSchema,
   LatestPointerSchema,
@@ -332,6 +332,25 @@ export function validateV2PublishedData({
     const unzBytes = gunzipSync(readFileSync(snapGzPath));
     if (!snapBytes.equals(unzBytes)) {
       errors.push("snapshot.json.gz decompression does not match snapshot.json bytes");
+    }
+    const snapBrPath = `${snapJsonPath}.br`;
+    let snapBrStat = null;
+    try {
+      snapBrStat = lstatSync(snapBrPath);
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        errors.push(`Cannot inspect snapshot.json.br: ${err?.code || err?.message || err}`);
+      }
+    }
+    if (snapBrStat) {
+      if (snapBrStat.isSymbolicLink() || !snapBrStat.isFile()) {
+        errors.push("snapshot.json.br must be a regular non-symlink file");
+      } else {
+        const unbrBytes = brotliDecompressSync(readFileSync(snapBrPath));
+        if (!snapBytes.equals(unbrBytes)) {
+          errors.push("snapshot.json.br decompression does not match snapshot.json bytes");
+        }
+      }
     }
 
     const compact = CompactSnapshotSchema.parse(JSON.parse(snapBytes.toString("utf8")));

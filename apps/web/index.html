@@ -32,6 +32,139 @@
         }
       } catch {}
     </script>
+    <script>
+      (function () {
+        if (window.__RADAR_DISABLE_AUTO_MOUNT__ || typeof fetch !== "function") return;
+        try {
+          var meta = document.querySelector('meta[name="radar-base"]');
+          var rawBase = (meta && meta.getAttribute("content")) || "./";
+          var base = new URL(rawBase, location.href);
+          if (base.origin !== location.origin) return;
+          var baseHref = base.href.endsWith("/") ? base.href : base.href + "/";
+          var SAFE_SNAP = /^data\/snapshots\/[A-Za-z0-9._-]{1,120}\/snapshot\.json$/;
+          var headers = { accept: "application/json" };
+          var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+          var reqSignal = ctrl ? ctrl.signal : undefined;
+          var snapMap = Object.create(null);
+          function kickSnapshot(ptr) {
+            if (ctrl && ctrl.signal && ctrl.signal.aborted) return;
+            if (
+              ptr &&
+              ptr.schemaVersion === 2 &&
+              ptr.mode === "v2" &&
+              typeof ptr.snapshotPath === "string" &&
+              SAFE_SNAP.test(ptr.snapshotPath) &&
+              ptr.snapshotPath.indexOf("..") === -1
+            ) {
+              var snapUrl = new URL(ptr.snapshotPath, baseHref).href;
+              if (!snapMap[snapUrl]) {
+                snapMap[snapUrl] = fetch(snapUrl, {
+                  cache: "default",
+                  headers: headers,
+                  signal: reqSignal
+                }).catch(function () {
+                  return null;
+                });
+              }
+            }
+          }
+          var PULSE_TIMEOUT_MS = 5000;
+          function fetchJson(url, timeoutMs) {
+            var localCtrl = typeof AbortController === "function" ? new AbortController() : null;
+            var timer = null;
+            var onParentAbort = null;
+            if (localCtrl) {
+              if (ctrl && ctrl.signal) {
+                if (ctrl.signal.aborted) {
+                  localCtrl.abort();
+                } else {
+                  onParentAbort = function () {
+                    try {
+                      localCtrl.abort();
+                    } catch {}
+                  };
+                  ctrl.signal.addEventListener("abort", onParentAbort, { once: true });
+                }
+              }
+              if (timeoutMs > 0) {
+                timer = setTimeout(function () {
+                  try {
+                    localCtrl.abort();
+                  } catch {}
+                }, timeoutMs);
+              }
+            }
+            var cleanup = function () {
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (onParentAbort && ctrl && ctrl.signal) {
+                ctrl.signal.removeEventListener("abort", onParentAbort);
+                onParentAbort = null;
+              }
+            };
+            return fetch(url, {
+              cache: "no-cache",
+              headers: headers,
+              signal: localCtrl ? localCtrl.signal : reqSignal
+            })
+              .then(function (r) {
+                if (!r || !r.ok) {
+                  cleanup();
+                  return { ok: false, status: r ? r.status : null, data: null };
+                }
+                return r.json().then(
+                  function (d) {
+                    cleanup();
+                    return { ok: true, status: 200, data: d };
+                  },
+                  function () {
+                    cleanup();
+                    return { ok: false, status: r.status, data: null };
+                  }
+                );
+              })
+              .catch(function () {
+                cleanup();
+                return { ok: false, status: null, data: null };
+              });
+          }
+          var pointerPromise = fetchJson(
+            new URL("api/v1/pulse", baseHref).href,
+            PULSE_TIMEOUT_MS
+          ).then(function (res) {
+            if (ctrl && ctrl.signal && ctrl.signal.aborted) {
+              return { ok: false, pulseReached: false, data: null };
+            }
+            if (res && res.ok) {
+              kickSnapshot(res.data);
+              return { ok: true, pulseReached: true, data: res.data };
+            }
+            return fetchJson(new URL("data/v2/latest.json", baseHref).href, PULSE_TIMEOUT_MS).then(
+              function (lat) {
+                if (lat && lat.ok) {
+                  kickSnapshot(lat.data);
+                  return { ok: true, pulseReached: false, data: lat.data };
+                }
+                return { ok: false, pulseReached: false, data: null };
+              }
+            );
+          });
+          window.__RADAR_PREFETCH__ = {
+            baseHref: baseHref,
+            startedAt: Date.now(),
+            pointerPromise: pointerPromise,
+            snapshots: snapMap,
+            abort: function () {
+              try {
+                if (ctrl) ctrl.abort();
+              } catch {}
+            }
+          };
+        } catch {}
+      })();
+    </script>
   </head>
   <body>
     <a class="skip-link" href="#main-workspace">跳至主工作区</a>

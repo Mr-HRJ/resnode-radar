@@ -436,7 +436,8 @@ test("serve:static builds and serves Vue workbench, compiled modules, and existi
 });
 
 test("createStaticServer disables .gz on mutable data/products.json, allows top-level data symlink, prefers data/llms.txt, and serves IndexNow key files", async () => {
-  const { gzipSync } = await import("node:zlib");
+  const { brotliCompressSync, gzipSync } = await import("node:zlib");
+  const { request: httpRequest } = await import("node:http");
   const root = mkdtempSync(join(tmpdir(), "resnode-static-hardening-"));
   const externalData = mkdtempSync(join(tmpdir(), "resnode-external-data-"));
   let server;
@@ -458,6 +459,10 @@ test("createStaticServer disables .gz on mutable data/products.json, allows top-
     const snapBody = JSON.stringify({ snapshotId: "snap_123" });
     writeFileSync(join(externalData, "snapshots/snap_123/snapshot.json"), snapBody);
     writeFileSync(join(externalData, "snapshots/snap_123/snapshot.json.gz"), gzipSync(Buffer.from(snapBody)));
+    writeFileSync(
+      join(externalData, "snapshots/snap_123/snapshot.json.br"),
+      brotliCompressSync(Buffer.from(snapBody))
+    );
 
     // Plant a symlink INSIDE the resolved data root -> MUST still be rejected with 403!
     writeFileSync(join(root, ".env"), "TOP_SECRET=1");
@@ -473,13 +478,94 @@ test("createStaticServer disables .gz on mutable data/products.json, allows top-
     assert.equal(prodRes.headers.get("content-encoding"), null);
     assert.deepEqual(await prodRes.json(), { fresh: true });
 
-    // M11: immutable data/snapshots/* keeps .gz sidecar serving
+    // M11: immutable data/snapshots/* keeps .gz and prefers .br when accepted
     const snapRes = await fetch(`${base}/data/snapshots/snap_123/snapshot.json`, {
       headers: { "accept-encoding": "gzip" }
     });
     assert.equal(snapRes.status, 200);
     assert.equal(snapRes.headers.get("vary"), "Accept-Encoding");
     assert.deepEqual(await snapRes.json(), { snapshotId: "snap_123" });
+
+    const snapBrRes = await fetch(`${base}/data/snapshots/snap_123/snapshot.json`, {
+      headers: { "accept-encoding": "br, gzip" }
+    });
+    assert.equal(snapBrRes.status, 200);
+    assert.equal(snapBrRes.headers.get("vary"), "Accept-Encoding");
+    assert.deepEqual(await snapBrRes.json(), { snapshotId: "snap_123" });
+
+    // Verify raw Content-Encoding header selects br over gzip when client advertises both,
+    // respects q=0 exclusion, honors explicit identity weights (RFC 9110 §12.5.3),
+    // returns 406 when all representations are q=0, and always emits Vary on negotiable paths
+    const rawResponseFor = (acceptEncoding, method = "GET") =>
+      new Promise((resolveResp, rejectResp) => {
+        const req = httpRequest(
+          `${base}/data/snapshots/snap_123/snapshot.json`,
+          { method, headers: { "accept-encoding": acceptEncoding } },
+          (res) => {
+            res.resume();
+            resolveResp({ statusCode: res.statusCode, headers: res.headers });
+          }
+        );
+        req.on("error", rejectResp);
+        req.end();
+      });
+
+    assert.equal((await rawResponseFor("gzip, br")).headers["content-encoding"], "br");
+    const qZeroResp = await rawResponseFor("br;q=0, gzip;q=1");
+    assert.equal(qZeroResp.statusCode, 200);
+    assert.equal(qZeroResp.headers["content-encoding"], "gzip");
+    assert.equal(qZeroResp.headers["vary"], "Accept-Encoding");
+    const identityResp = await rawResponseFor("identity");
+    assert.equal(identityResp.statusCode, 200);
+    assert.equal(identityResp.headers["content-encoding"], undefined);
+    assert.equal(identityResp.headers["vary"], "Accept-Encoding");
+    const preferIdentityResp = await rawResponseFor("br;q=0.1, identity;q=1", "HEAD");
+    assert.equal(preferIdentityResp.statusCode, 200);
+    assert.equal(preferIdentityResp.headers["content-encoding"], undefined);
+    assert.equal(preferIdentityResp.headers["vary"], "Accept-Encoding");
+    const implicitIdentityFallbackResp = await rawResponseFor("br;q=0.5", "HEAD");
+    assert.equal(implicitIdentityFallbackResp.statusCode, 200);
+    assert.equal(implicitIdentityFallbackResp.headers["content-encoding"], "br");
+    const rejectAllResp = await rawResponseFor("identity;q=0, gzip;q=0, br;q=0", "HEAD");
+    assert.equal(rejectAllResp.statusCode, 406);
+    assert.equal(rejectAllResp.headers["vary"], "Accept-Encoding");
+    const rejectWildcardResp = await rawResponseFor("*;q=0", "GET");
+    assert.equal(rejectWildcardResp.statusCode, 406);
+    assert.equal(rejectWildcardResp.headers["vary"], "Accept-Encoding");
+
+    // Mutable files never serve .gz/.br sidecars, yet still enforce RFC 9110 §12.5.3 406 when identity is disallowed
+    const rawMutableResp = (relPath, acceptEncoding, method = "HEAD") =>
+      new Promise((resolveResp, rejectResp) => {
+        const req = httpRequest(
+          `${base}${relPath}`,
+          { method, headers: { "accept-encoding": acceptEncoding } },
+          (res) => {
+            res.resume();
+            resolveResp({ statusCode: res.statusCode, headers: res.headers });
+          }
+        );
+        req.on("error", rejectResp);
+        req.end();
+      });
+
+    mkdirSync(join(externalData, "v2"), { recursive: true });
+    writeFileSync(join(externalData, "v2/latest.json"), JSON.stringify({ mode: "v1-fallback" }));
+    for (const mutablePath of ["/data/products.json", "/data/v2/latest.json"]) {
+      const okMutable = await rawMutableResp(mutablePath, "gzip, br", "HEAD");
+      assert.equal(okMutable.statusCode, 200);
+      assert.equal(okMutable.headers["content-encoding"], undefined);
+      assert.equal(okMutable.headers["vary"], "Accept-Encoding");
+      const rejectWildMutable = await rawMutableResp(mutablePath, "*;q=0", "HEAD");
+      assert.equal(rejectWildMutable.statusCode, 406);
+      assert.equal(rejectWildMutable.headers["vary"], "Accept-Encoding");
+      const rejectExplicitMutable = await rawMutableResp(
+        mutablePath,
+        "identity;q=0, gzip;q=0, br;q=0",
+        "GET"
+      );
+      assert.equal(rejectExplicitMutable.statusCode, 406);
+      assert.equal(rejectExplicitMutable.headers["vary"], "Accept-Encoding");
+    }
 
     // M12: nested symlink beneath resolved data root is still blocked with 403
     assert.equal((await fetch(`${base}/data/fx.json`)).status, 403);

@@ -1294,3 +1294,47 @@ test("Domain 4 v15 re-audit: standalone /go service honors MONITOR_DATA_DIR alon
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("createPulseReader with ttlMs=0 coalesces concurrent hot requests into a single in-flight stat", async () => {
+  const { stat: statAsync } = await import("node:fs/promises");
+  const dir = mkdtempSync(join(tmpdir(), "resnode-pulse-coalesce-"));
+  const live = join(dir, "latest.json");
+  try {
+    writeFileSync(
+      live,
+      JSON.stringify({
+        schemaVersion: 2,
+        mode: "v1-fallback",
+        updatedAt: "2026-12-03T02:00:00.000Z",
+        fallbackPath: "data/products.json"
+      }),
+      "utf8"
+    );
+
+    let statCalls = 0;
+    const readPulse = createPulseReader({
+      latestJsonPath: live,
+      ttlMs: 0,
+      fsOps: {
+        async stat(p) {
+          statCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return statAsync(p);
+        }
+      }
+    });
+
+    // Warm cache
+    const first = await readPulse();
+    assert.equal(first?.mode, "v1-fallback");
+    assert.equal(statCalls, 0);
+
+    // 50 concurrent hot requests must coalesce into a single stat() call
+    const results = await Promise.all(Array.from({ length: 50 }, () => readPulse()));
+    assert.equal(results.length, 50);
+    assert.ok(results.every((r) => r?.mode === "v1-fallback"));
+    assert.equal(statCalls, 1, `Expected 1 coalesced stat() call for 50 concurrent readers, got ${statCalls}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

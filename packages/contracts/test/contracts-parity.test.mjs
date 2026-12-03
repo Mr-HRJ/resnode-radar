@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import {
+  CompactSnapshotSchema,
+  SourceAuditSchema,
   assertLosslessParity,
   buildEventIndex,
   decodeCompactSnapshot,
@@ -14,7 +16,11 @@ import {
   matchesRoute,
   monthlyCny,
   normalizeProduct,
+  normalizeSearch,
+  parseLatestPointerStrict,
+  parseSourceAuditStrict,
   parseUrlState,
+  plain,
   priceQuote,
   projectToCompact,
   resolveSiteAssetUrl,
@@ -326,4 +332,157 @@ test("resolveSiteAssetUrl resolves root, /reviews/*.html, and subpath deployment
     () => resolveSiteAssetUrl("../etc/passwd", { doc: rootDoc, locationHref: "https://vpsld.com/" }),
     /Disallowed site asset path/
   );
+});
+
+test("slim v2 projection omits redundant fields while preserving 100% decoded business parity and strict validators fail closed", () => {
+  const generatedAt = "2026-12-03T02:00:00.000Z";
+  const payload = {
+    schemaVersion: 1,
+    generatedAt,
+    publishedAt: generatedAt,
+    sourceCount: 1,
+    summary: { total: 2, available: 2, unavailable: 0, unknown: 0, blocked: 0, error: 0 },
+    eventTracking: { startedAt: generatedAt, retentionDays: 7, limit: 300 },
+    events: [],
+    products: [
+      {
+        id: "demo-1",
+        sourceId: "src-demo",
+        provider: "Demo",
+        providerId: "dmit",
+        category: "vps",
+        adapter: "public_catalog",
+        sourceUrl: "https://www.dmit.io/",
+        fetchedAt: generatedAt,
+        observedAt: generatedAt,
+        status: "available",
+        statusLabel: "有货",
+        price: "$10/month",
+        priceValue: 10,
+        currency: "USD",
+        evidence: "official",
+        evidenceLevel: { value: "official-order", label: "官方订购入口", className: "is-official", rank: 2 },
+        riskTags: [{ value: "no-extra-risk", label: "未见额外风险", severity: "low" }],
+        verification: {
+          state: "verified",
+          priceKind: "observed",
+          observedAt: generatedAt,
+          attemptedAt: generatedAt,
+          verifiedAt: generatedAt,
+          lastKnownStatus: "available",
+          lastVerifiedQuote: { price: "$10/month", priceValue: 10, currency: "USD", at: generatedAt }
+        },
+        collection: { pagesChecked: 1, pageLimitReached: false, failedPages: 0 }
+      },
+      {
+        id: "demo-2",
+        sourceId: "src-demo",
+        provider: "Demo",
+        providerId: "dmit",
+        category: "vps",
+        adapter: "public_catalog",
+        sourceUrl: "https://www.dmit.io/",
+        fetchedAt: generatedAt,
+        status: "available",
+        statusLabel: "有货",
+        evidence: "official",
+        evidenceLevel: { value: "official-order", label: "官方订购入口", className: "is-official", rank: 2 },
+        riskTags: [{ value: "no-extra-risk", label: "未见额外风险", severity: "low" }],
+        verification: { state: "unverified", priceKind: "reference", verifiedAt: null },
+        collection: { pagesChecked: 5, pageLimitReached: true, failedPages: 0 }
+      }
+    ]
+  };
+  const v1Sha256 = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  const { snapshot, audits } = projectToCompact(payload, { v1Sha256 });
+
+  // Slim snapshot omits dead quote, non-limit collection, and bloated audit-only verification subfields,
+  // while keeping baseline-compatible savedKey and slim VerificationSchema object (state/priceKind/verifiedAt)
+  assert.equal(snapshot.products[0].quote, undefined);
+  assert.equal(snapshot.products[0].savedKey, 'id:["src-demo","demo-1"]');
+  assert.equal(snapshot.products[0].collection, undefined);
+  assert.equal(snapshot.products[0].vf, undefined);
+  assert.deepEqual(snapshot.products[0].verification, {
+    state: "verified",
+    priceKind: "observed",
+    verifiedAt: generatedAt
+  });
+
+  // Non-standard verification and pageLimitReached:true are preserved faithfully
+  assert.deepEqual(snapshot.products[1].verification, {
+    state: "unverified",
+    priceKind: "reference",
+    verifiedAt: null
+  });
+  assert.deepEqual(snapshot.products[1].collection, { pageLimitReached: true });
+
+  // Audit shard still retains full verification & collection metadata
+  assert.equal(
+    audits.get("src-demo").records["demo-1"].verification.lastVerifiedQuote.price,
+    "$10/month"
+  );
+  assert.equal(audits.get("src-demo").records["demo-1"].collection.pagesChecked, 1);
+
+  // Validated by BOTH Zod CompactSnapshotSchema and native decodeCompactSnapshot
+  assert.equal(CompactSnapshotSchema.safeParse(snapshot).success, true);
+  const decoded = decodeCompactSnapshot(JSON.parse(JSON.stringify(snapshot)));
+  assert.equal(decoded.products[0].savedKey, 'id:["src-demo","demo-1"]');
+  assert.deepEqual(decoded.products[0].verification, {
+    state: "verified",
+    priceKind: "observed",
+    verifiedAt: generatedAt
+  });
+  assert.equal(assertLosslessParity(payload, JSON.stringify(snapshot)), true);
+
+  // Parity matrix: malformed inputs rejected by Zod MUST ALSO be rejected by native validators
+  const invalidCases = [
+    (s) => { delete s.products[0].savedKey; },
+    (s) => { s.products[0].diagnostic = "false"; },
+    (s) => { s.products[0].regions = "US"; },
+    (s) => { s.products[0].quote = {}; },
+    (s) => { s.products[0].httpStatus = 1e20; },
+    (s) => {
+      s.events = [{
+        id: "ev-1",
+        type: "restock",
+        at: generatedAt,
+        productId: "demo-1",
+        provider: "Demo",
+        providerId: "dmit",
+        name: "Demo",
+        region: null,
+        price: null,
+        priceValue: null,
+        previousPriceValue: -1,
+        currency: null,
+        stockCount: null,
+        orderUrl: null
+      }];
+    }
+  ];
+  for (const mutate of invalidCases) {
+    const mutated = structuredClone(snapshot);
+    mutate(mutated);
+    assert.equal(CompactSnapshotSchema.safeParse(mutated).success, false);
+    assert.throws(() => decodeCompactSnapshot(mutated));
+  }
+
+  // Strict client validators fail closed on path traversal, unsafe integer bounds, & schema mismatches
+  assert.equal(parseLatestPointerStrict({ schemaVersion: 2, mode: "v2", dictVersion: 1, snapshotId: "../bad" }).success, false);
+  assert.equal(parseLatestPointerStrict({ schemaVersion: 2, mode: "v1-fallback", updatedAt: generatedAt, fallbackPath: "data/products.json" }).success, true);
+  const badAuditStatus = {
+    schemaVersion: 2,
+    snapshotId: "s",
+    sourceId: "x",
+    generatedAt,
+    records: { a: { id: "a", status: "available", evidence: "ok", httpStatus: 1e20 } }
+  };
+  assert.equal(SourceAuditSchema.safeParse(badAuditStatus).success, false);
+  assert.throws(() => parseSourceAuditStrict(badAuditStatus));
+  assert.throws(() => parseSourceAuditStrict({ schemaVersion: 2, snapshotId: "s", sourceId: "x", generatedAt, records: { a: { id: "a", status: "bogus", evidence: "" } } }));
+
+  // Fast-path plain() and normalizeSearch() match NFKC/HTML/fullwidth edge cases
+  assert.equal(plain("  <b>Hello</b>&nbsp;￥100  "), "Hello ¥100");
+  assert.equal(plain("1 vCPU / 2 GB RAM · CN2 GIA"), "1 vCPU / 2 GB RAM · CN2 GIA");
+  assert.equal(normalizeSearch("ＡＢＣ￥100 CN2"), "abc¥100 cn2");
 });
