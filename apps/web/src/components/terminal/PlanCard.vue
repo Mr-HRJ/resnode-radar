@@ -160,14 +160,14 @@ function handleCardClick(event) {
         <span v-if="hasRestockLead" class="tag-badge is-restock" title="近 72h 观测到补货上架">
           补货
         </span>
-        <strong>{{ plan._providerName }}</strong>
-        <span>·</span>
+        <strong :title="plan._providerName">{{ plan._providerName }}</strong>
+        <span class="vendor-dot" aria-hidden="true">·</span>
         <span
           class="region-tag"
           :title="regionLabel.pending ? undefined : regionLabel.title"
         >
           <span class="iso-code">{{ regionLabel.code }}</span>
-          {{ regionLabel.label }}
+          <span class="region-tag-text">{{ regionLabel.label }}</span>
         </span>
       </div>
 

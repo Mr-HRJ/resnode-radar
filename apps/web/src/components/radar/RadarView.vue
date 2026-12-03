@@ -388,57 +388,59 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
         </div>
 
         <div class="radar-deck-metrics" aria-label="实时现货横截面快跳">
-          <button
-            type="button"
-            class="deck-stat-chip"
-            data-action="quick-stat"
-            data-stat="available"
-            title="点击筛选全部在售现货"
-            @click="handleQuickJump('available')"
-          >
-            <span>在售现货</span>
-            <strong class="market-mini-val num" style="color: var(--accent)">
-              {{ marketCrossSection.availCount }}
-            </strong>
-          </button>
-          <button
-            type="button"
-            class="deck-stat-chip"
-            data-action="quick-stat"
-            data-stat="home"
-            title="点击仅看真家宽 / 双ISP"
-            @click="handleQuickJump('home')"
-          >
-            <span>真家宽</span>
-            <strong class="market-mini-val num" style="color: var(--home-fg)">
-              {{ marketCrossSection.homeAvail }}
-            </strong>
-          </button>
-          <button
-            type="button"
-            class="deck-stat-chip"
-            data-action="market-jump-cnopt"
-            title="点击筛选回国优化线路"
-            @click="handleQuickJump('cnopt')"
-          >
-            <span>CN优化</span>
-            <strong class="market-mini-val num" style="color: var(--purple-fg)">
-              {{ marketCrossSection.cnOptAvail }}
-            </strong>
-          </button>
-          <button
-            type="button"
-            class="deck-stat-chip"
-            data-action="quick-stat"
-            data-stat="exact"
-            title="点击仅看精确库存"
-            @click="handleQuickJump('exact')"
-          >
-            <span>精确库存</span>
-            <strong class="market-mini-val num" style="color: var(--ok-fg)">
-              {{ marketCrossSection.exactAvail }}
-            </strong>
-          </button>
+          <div class="deck-stat-grid">
+            <button
+              type="button"
+              class="deck-stat-chip"
+              data-action="quick-stat"
+              data-stat="available"
+              title="点击筛选全部在售现货"
+              @click="handleQuickJump('available')"
+            >
+              <span>在售现货</span>
+              <strong class="market-mini-val num" style="color: var(--accent)">
+                {{ marketCrossSection.availCount }}
+              </strong>
+            </button>
+            <button
+              type="button"
+              class="deck-stat-chip"
+              data-action="quick-stat"
+              data-stat="home"
+              title="点击仅看真家宽 / 双ISP"
+              @click="handleQuickJump('home')"
+            >
+              <span>真家宽</span>
+              <strong class="market-mini-val num" style="color: var(--home-fg)">
+                {{ marketCrossSection.homeAvail }}
+              </strong>
+            </button>
+            <button
+              type="button"
+              class="deck-stat-chip"
+              data-action="market-jump-cnopt"
+              title="点击筛选回国优化线路"
+              @click="handleQuickJump('cnopt')"
+            >
+              <span>CN优化</span>
+              <strong class="market-mini-val num" style="color: var(--purple-fg)">
+                {{ marketCrossSection.cnOptAvail }}
+              </strong>
+            </button>
+            <button
+              type="button"
+              class="deck-stat-chip"
+              data-action="quick-stat"
+              data-stat="exact"
+              title="点击仅看精确库存"
+              @click="handleQuickJump('exact')"
+            >
+              <span>精确库存</span>
+              <strong class="market-mini-val num" style="color: var(--ok-fg)">
+                {{ marketCrossSection.exactAvail }}
+              </strong>
+            </button>
+          </div>
           <span class="deck-vsep" aria-hidden="true"></span>
           <div class="deck-region-pills" aria-label="热门地区现货快跳">
             <button
@@ -606,37 +608,39 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             @change="store.patchRadar({ region: $event })"
           />
 
-          <label class="radar-inline-switch">
-            <ElSwitch
+          <div class="radar-filter-tail">
+            <label class="radar-inline-switch">
+              <ElSwitch
+                size="small"
+                data-radar-toggle="savedOnly"
+                :model-value="r.savedOnly"
+                @change="store.patchRadar({ savedOnly: Boolean($event) })"
+              />
+              <span>★ 收藏</span>
+            </label>
+
+            <ElButton
+              v-if="
+                r.type !== 'all' ||
+                r.window !== '7d' ||
+                r.region !== 'all' ||
+                r.savedOnly ||
+                r.q
+              "
+              class="radar-el-btn"
               size="small"
-              data-radar-toggle="savedOnly"
-              :model-value="r.savedOnly"
-              @change="store.patchRadar({ savedOnly: Boolean($event) })"
-            />
-            <span>★ 收藏</span>
-          </label>
+              text
+              data-action="reset-radar"
+              @click="store.resetRadar()"
+            >
+              <ElIcon style="margin-right: 3px"><RefreshLeft /></ElIcon>
+              重置
+            </ElButton>
 
-          <ElButton
-            v-if="
-              r.type !== 'all' ||
-              r.window !== '7d' ||
-              r.region !== 'all' ||
-              r.savedOnly ||
-              r.q
-            "
-            class="radar-el-btn"
-            size="small"
-            text
-            data-action="reset-radar"
-            @click="store.resetRadar()"
-          >
-            <ElIcon style="margin-right: 3px"><RefreshLeft /></ElIcon>
-            重置
-          </ElButton>
-
-          <span class="radar-hit-count num">
-            命中 <strong>{{ filteredEvents.length }}</strong>
-          </span>
+            <span class="radar-hit-count num">
+              命中 <strong>{{ filteredEvents.length }}</strong>
+            </span>
+          </div>
         </div>
       </div>
     </section>

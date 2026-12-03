@@ -268,6 +268,10 @@ html[data-theme="dark"] .radar-select-popper .el-select-dropdown__item.is-select
   --el-input-placeholder-color: var(--ink-muted);
 }
 
+.radar-el-input.el-input .el-input__inner {
+  text-overflow: ellipsis;
+}
+
 .radar-el-input.el-input .el-input__inner::placeholder {
   color: var(--ink-muted);
   opacity: 1;
@@ -1119,5 +1123,141 @@ html[data-theme="dark"] .el-message.radar-el-message.el-message--warning.is-plai
 
   .compare-dock .dock-pill.el-tag {
     display: none;
+  }
+}
+
+.header-theme-icon {
+  margin-right: 4px;
+}
+
+.header-clear-icon {
+  margin-right: 3px;
+}
+
+@media (max-width: 640px) {
+  .cmd-utils .cmd-search-trigger.el-button {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .cmd-utils .cmd-search-trigger.el-button > span {
+    justify-content: center;
+    gap: 0;
+  }
+
+  .cmd-utils .header-saved-btn.el-button {
+    height: 28px;
+    padding: 0 7px;
+    margin-left: 0;
+  }
+
+  .cmd-utils .header-theme-btn.el-button {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    margin-left: 0;
+  }
+
+  .header-theme-label {
+    display: none;
+  }
+
+  .header-theme-icon {
+    margin-right: 0;
+  }
+
+  .telemetry-left .tele-pill-btn.el-button {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+
+  .telemetry-left .tele-pill-btn.el-button > span {
+    gap: 5px;
+  }
+
+  .radar-filter-cluster [data-radar-select="region"].radar-select {
+    flex: 1 1 128px;
+    min-width: 0;
+  }
+
+  .radar-filter-cluster [data-provider-select="tag"].radar-select,
+  .radar-filter-cluster [data-provider-select="feature"].radar-select {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+  }
+
+  .radar-filter-cluster [data-provider-sort].radar-select {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .radar-el-drawer .el-drawer__header {
+    padding: 12px 14px !important;
+  }
+
+  .radar-el-drawer .el-drawer__body {
+    padding: 12px 14px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+    gap: 10px;
+  }
+
+  .radar-el-dialog.el-dialog {
+    margin-top: 3vh !important;
+    margin-bottom: 3vh !important;
+  }
+
+  .radar-el-dialog .el-dialog__header {
+    padding: 12px 14px !important;
+  }
+
+  .radar-el-dialog .el-dialog__body {
+    padding: 12px 14px !important;
+    max-height: 80vh;
+    max-height: 80dvh;
+  }
+
+  .radar-palette-dialog.el-dialog {
+    margin-top: 5vh !important;
+    max-height: min(82vh, calc(100vh - 7vh - 16px));
+    max-height: min(82dvh, calc(100dvh - 7dvh - 16px));
+  }
+
+  .radar-el-input.is-palette .el-input__inner {
+    font-size: 16px;
+  }
+
+  .radar-el-input.is-palette .el-input__inner::placeholder {
+    font-size: 13.5px;
+  }
+
+  .compare-modal-controls .radar-el-btn.el-button[data-action="close-compare"],
+  .partner-head-controls .radar-el-btn.el-button[data-action="close-partner"] {
+    margin-left: auto;
+  }
+
+  .el-message.radar-el-message {
+    max-width: calc(100vw - 24px);
+  }
+}
+
+@media (max-width: 420px) {
+  .header-clear-label {
+    display: none;
+  }
+
+  .header-clear-icon {
+    margin-right: 0;
+  }
+
+  .cmd-utils .header-clear-btn.el-button {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    margin-left: 0;
   }
 }

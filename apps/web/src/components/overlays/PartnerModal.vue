@@ -356,7 +356,15 @@ async function handleOpenAutoFocus() {
   const dialog = doc?.querySelector?.("[data-partner-modal] .el-dialog");
   const active = doc?.activeElement;
   if (dialog && active && dialog.contains(active) && active !== dialog) return;
-  doc?.querySelector?.("[data-partner-modal] [data-field='providerName']")?.focus?.();
+  const isStackedMobile = Boolean(
+    globalThis.window?.matchMedia?.("(max-width: 900px)")?.matches ||
+      (Number.isFinite(globalThis.window?.innerWidth) && globalThis.window.innerWidth <= 900)
+  );
+  if (isStackedMobile) {
+    doc?.querySelector?.("[data-partner-modal] [data-action='close-partner']")?.focus?.();
+  } else {
+    doc?.querySelector?.("[data-partner-modal] [data-field='providerName']")?.focus?.();
+  }
 }
 
 function handleTrapTabKeydown(event) {
@@ -417,7 +425,7 @@ function handleTrapTabKeydown(event) {
               欢迎具备公开透明目录的海外机房与家宽商家免费接入巡检 · 提供克制透明的联名优惠码与原生推荐席位
             </p>
           </div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div class="partner-head-controls">
             <div class="partner-mode-tabs" role="group" aria-label="切换收录或合作视图">
               <button
                 type="button"

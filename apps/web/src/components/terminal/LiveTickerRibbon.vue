@@ -64,6 +64,7 @@ function chipTag(ev) {
   <div
     v-if="tickerData"
     class="live-ticker-ribbon"
+    :class="{ 'is-filtered': activeFilterCount > 0 }"
     aria-label="实时库存与价格异动跑马灯"
     data-live-ribbon
   >

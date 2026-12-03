@@ -9,6 +9,8 @@ import {
 import { isValidVisitStats } from "./visits-client.js";
 
 export const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+export const RETRY_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000];
+export const FOCUS_RETRY_COOLDOWN_MS = 5_000;
 export const SNAPSHOT_TIMEOUT_MS = 20_000;
 export const PULSE_TIMEOUT_MS = 5_000;
 export const FRAME_SLICE_BUDGET_MS = 8;

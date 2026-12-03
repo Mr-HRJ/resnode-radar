@@ -348,7 +348,7 @@ onBeforeUnmount(() => {
 
         <ElButton
           v-if="activeQuery"
-          class="radar-el-btn"
+          class="radar-el-btn header-clear-btn"
           size="small"
           type="primary"
           plain
@@ -356,12 +356,12 @@ onBeforeUnmount(() => {
           title="清除当前关键词过滤"
           @click="store.updateFilters({ q: '' })"
         >
-          <ElIcon style="margin-right: 3px"><Close /></ElIcon>
-          清词
+          <ElIcon class="header-clear-icon"><Close /></ElIcon>
+          <span class="header-clear-label">清词</span>
         </ElButton>
 
         <ElButton
-          class="radar-el-btn"
+          class="radar-el-btn header-saved-btn"
           size="small"
           :type="store.state.savedKeys.size > 0 ? 'warning' : 'default'"
           :plain="store.state.savedKeys.size > 0"
@@ -418,18 +418,18 @@ onBeforeUnmount(() => {
         </ElButton>
 
         <ElButton
-          class="radar-el-btn"
+          class="radar-el-btn header-theme-btn"
           size="small"
           text
           data-action="toggle-theme"
           aria-label="切换明暗主题"
           @click="store.toggleTheme()"
         >
-          <ElIcon style="margin-right: 4px">
+          <ElIcon class="header-theme-icon">
             <Sunny v-if="store.state.theme === 'dark'" />
             <Moon v-else />
           </ElIcon>
-          <span>{{ store.state.theme === "dark" ? "亮色" : "暗色" }}</span>
+          <span class="header-theme-label">{{ store.state.theme === "dark" ? "亮色" : "暗色" }}</span>
         </ElButton>
       </div>
     </div>
@@ -542,9 +542,14 @@ onBeforeUnmount(() => {
               type="button"
               class="spotlight-cta"
               data-nav-view="radar"
+              :aria-label="
+                headlineStats.events24h > 0
+                  ? `异动榜 +${headlineStats.events24h}`
+                  : `异动榜 ${store.events.value.length}`
+              "
               @click="store.setView('radar')"
             >
-              <span>异动榜</span>
+              <span class="spotlight-cta-label">异动榜</span>
               <strong class="num">
                 {{
                   headlineStats.events24h > 0

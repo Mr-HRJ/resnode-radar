@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ElAlert, ElButton, ElIcon } from "element-plus";
 import { Refresh } from "@element-plus/icons-vue";
 import { formatDateTime, fxFreshness, monitorFreshness } from "@resnode-radar/contracts";
@@ -11,6 +11,45 @@ const props = defineProps({
   }
 });
 
+const countdownNow = ref(Date.now());
+let countdownTimer = null;
+
+function stopCountdownTimer() {
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+watch(
+  () => props.store.state.nextRetryAt,
+  (nextRetryAt) => {
+    stopCountdownTimer();
+    if (!Number.isFinite(nextRetryAt)) return;
+    countdownNow.value = Date.now();
+    countdownTimer = setInterval(() => {
+      countdownNow.value = Date.now();
+    }, 1000);
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  stopCountdownTimer();
+});
+
+const retryInSeconds = computed(() => {
+  const nextRetryAt = props.store.state.nextRetryAt;
+  if (!Number.isFinite(nextRetryAt)) return 0;
+  return Math.max(0, Math.ceil((nextRetryAt - countdownNow.value) / 1000));
+});
+
+function formatErrorReason(errorDetail) {
+  if (!errorDetail) return "";
+  if (errorDetail.code === "TIMEOUT") return "请求超时";
+  return errorDetail.detail || errorDetail.message || "网络异常";
+}
+
 const warnings = computed(() => {
   const s = props.store.state;
   const payload = props.store.rawPayload.value;
@@ -21,9 +60,16 @@ const warnings = computed(() => {
   const fx = fxFreshness(payload.exchangeRates, props.store.nowMs.value);
 
   if (s.errorDetail) {
-    list.push(
-      `后台刷新失败（${s.errorDetail.detail || s.errorDetail.message}），当前仍展示上一次已加载快照。`
-    );
+    const reason = formatErrorReason(s.errorDetail);
+    if (s.refreshing) {
+      list.push(`后台刷新失败（${reason}），正在自动重新读取最新快照…`);
+    } else if (retryInSeconds.value > 0) {
+      list.push(
+        `后台刷新失败（${reason}），将在 ${retryInSeconds.value} 秒后自动重试，当前仍展示上一次已加载快照。`
+      );
+    } else {
+      list.push(`后台刷新失败（${reason}），当前仍展示上一次已加载快照。`);
+    }
   }
   if (freshness.stale) {
     list.push(
@@ -68,7 +114,7 @@ const isDanger = computed(() => Boolean(props.store.state.errorDetail));
           @click="store.refreshSnapshot({ force: true })"
         >
           <ElIcon style="margin-right: 4px"><Refresh /></ElIcon>
-          立即重新读取
+          {{ store.state.refreshing ? "正在重新读取…" : "立即重新读取" }}
         </ElButton>
       </template>
     </ElAlert>

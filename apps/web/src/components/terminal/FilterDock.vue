@@ -287,6 +287,14 @@ function handleBudgetPill(val) {
   props.store.updateFilters({ budget: next, minPrice: "", maxPrice: "" });
 }
 
+function clearBadgeFilter(badgeKey) {
+  if (badgeKey === "priceRange") {
+    props.store.updateFilters({ minPrice: "", maxPrice: "" });
+  } else if (Object.hasOwn(DEFAULT_FILTERS, badgeKey)) {
+    props.store.updateFilters({ [badgeKey]: DEFAULT_FILTERS[badgeKey] });
+  }
+}
+
 let suppressMobileEscBubble = false;
 let suppressDesktopEscBubble = false;
 
@@ -623,6 +631,27 @@ function handleMobileRailKeydownBubble(event) {
         @click="store.updateFilters({ track: 'landing' })"
       >
         纯落地 <span class="num">{{ facets.tracks.landing }}</span>
+      </button>
+    </div>
+
+    <div v-if="activeBadges.length > 0" class="mobile-active-chips" data-mobile-active-chips>
+      <span v-for="badge in activeBadges" :key="badge.key" class="filter-chip">
+        <span class="filter-chip-text">{{ badge.label }}</span>
+        <button
+          type="button"
+          :aria-label="`移除筛选：${badge.label}`"
+          @click="clearBadgeFilter(badge.key)"
+        >
+          ×
+        </button>
+      </span>
+      <button
+        type="button"
+        class="mobile-reset-inline"
+        data-action="mobile-reset-filters"
+        @click="store.resetFilters()"
+      >
+        清空筛选
       </button>
     </div>
   </div>

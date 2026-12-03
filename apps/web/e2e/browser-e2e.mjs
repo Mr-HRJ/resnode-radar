@@ -145,16 +145,35 @@ async function runBrowserE2E() {
       stockCount: 4,
       orderUrl: "https://bwh81.net/cart.php?a=add&pid=151"
     };
+    const deterministicAaitrEvent = {
+      id: `${deterministicEventAt}|restock|e2e-fixed-aaitr-hk`,
+      type: "restock",
+      at: deterministicEventAt,
+      productId: "e2e-fixed-aaitr-hk",
+      provider: "AaITR",
+      providerId: "aaitr",
+      name: "AaITR E2E Deterministic HK Residential",
+      region: "中国香港",
+      price: "$18/month",
+      priceValue: 18,
+      currency: "USD",
+      stockCount: 6,
+      orderUrl: "https://www.aaitr.com/"
+    };
     const seededProducts = [deterministicTaggedPlan, deterministicAaitrPlan, ...repoProducts.products];
     const seededEvents = [
       deterministicTaggedEvent,
-      ...(repoProducts.events || []).filter((e) => e.id !== deterministicTaggedEvent.id)
+      deterministicAaitrEvent,
+      ...(repoProducts.events || []).filter(
+        (e) => e.id !== deterministicTaggedEvent.id && e.id !== deterministicAaitrEvent.id
+      )
     ]
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, 300);
     assert.ok(
-      seededEvents.some((e) => e.id === deterministicTaggedEvent.id),
-      "Deterministic 24h evidence event must remain in final seededEvents after truncation"
+      seededEvents.some((e) => e.id === deterministicTaggedEvent.id) &&
+        seededEvents.some((e) => e.id === deterministicAaitrEvent.id),
+      "Deterministic 24h evidence events must remain in final seededEvents after truncation"
     );
     const seededProductsPayload = {
       ...repoProducts,
@@ -3800,6 +3819,236 @@ async function runBrowserE2E() {
     await mobilePage.keyboard.press("Escape");
     await mobilePage.waitForFunction(() => Boolean(document.querySelector("[data-inspector-backdrop]")?.hidden));
 
+    // Mobile responsive layout & overflow regressions across AppHeader, Terminal, Radar, Providers, Guide, Overlays, Dossier & SEO pages
+    // 1. RadarView at 390px: full-width metrics below brand, transparent unavailable <td> bg, and aligned price/action footer row
+    await mobilePage.locator(".radar-window-toggle [data-window='7d']").click();
+    const radarMobileLayout = await mobilePage.evaluate(() => {
+      const brandRect = document.querySelector(".radar-deck-brand")?.getBoundingClientRect();
+      const metricsRect = document.querySelector(".radar-deck-metrics")?.getBoundingClientRect();
+      const firstRow = document.querySelector("tr.tape-row");
+      const rowRect = firstRow?.getBoundingClientRect();
+      const priceRect = firstRow?.querySelector("td.col-tape-price")?.getBoundingClientRect();
+      const actRect = firstRow?.querySelector("td.col-tape-act")?.getBoundingClientRect();
+      const unavailTd = document.querySelector("tr.tape-row.is-currently-unavailable td");
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        metricsStackedBelowBrand: Boolean(brandRect && metricsRect && metricsRect.top >= brandRect.bottom - 2),
+        metricsWidth: metricsRect ? Math.round(metricsRect.width) : 0,
+        priceActAligned: Boolean(priceRect && actRect && Math.abs(priceRect.top - actRect.top) <= 16),
+        actRightFlush: Boolean(rowRect && actRect && actRect.right >= rowRect.right - 22),
+        unavailTdBg: unavailTd ? getComputedStyle(unavailTd).backgroundColor : "rgba(0, 0, 0, 0)"
+      };
+    });
+    assert.equal(radarMobileLayout.scrollWidth <= radarMobileLayout.innerWidth, true, `Radar 390px overflow: ${JSON.stringify(radarMobileLayout)}`);
+    assert.equal(radarMobileLayout.metricsStackedBelowBrand, true, `Radar 390px metrics must stack below brand: ${JSON.stringify(radarMobileLayout)}`);
+    assert.ok(radarMobileLayout.metricsWidth >= 300, `Radar 390px metrics must span full card width: ${JSON.stringify(radarMobileLayout)}`);
+    assert.equal(radarMobileLayout.priceActAligned, true, `Radar 390px price & actions must share aligned footer row: ${JSON.stringify(radarMobileLayout)}`);
+    assert.equal(radarMobileLayout.actRightFlush, true, `Radar 390px actions must align flush right: ${JSON.stringify(radarMobileLayout)}`);
+    assert.equal(
+      radarMobileLayout.unavailTdBg,
+      "rgba(0, 0, 0, 0)",
+      `Radar 390px unavailable <td> must not paint floating patch background: ${JSON.stringify(radarMobileLayout)}`
+    );
+
+    // 2. ProvidersView & GuideView at 390px: full-width provider search, 1-col guide presets, and non-truncated scene-fit notes
+    await mobilePage.locator(".ws-nav [data-nav-view='providers']").click();
+    await mobilePage.waitForSelector("[data-view-panel='providers'] .provider-card");
+    const providersMobileLayout = await mobilePage.evaluate(() => {
+      const searchWrap = document.querySelector("[data-view-panel='providers'] .prov-search-wrap")?.getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        searchWidth: searchWrap ? Math.round(searchWrap.width) : 0
+      };
+    });
+    assert.equal(providersMobileLayout.scrollWidth <= providersMobileLayout.innerWidth, true);
+    assert.ok(
+      providersMobileLayout.searchWidth >= 300,
+      `ProvidersView 390px search input must expand full width (not 220px): ${JSON.stringify(providersMobileLayout)}`
+    );
+
+    await mobilePage.locator(".ws-nav [data-nav-view='guide']").click();
+    await mobilePage.waitForSelector("[data-view-panel='guide'] .scene-fit-note");
+    const guideMobileLayout = await mobilePage.evaluate(() => {
+      const preset = document.querySelector("[data-view-panel='guide'] .guide-preset-card")?.getBoundingClientRect();
+      const noteEl = document.querySelector("[data-view-panel='guide'] .scene-fit-note");
+      const noteRect = noteEl?.getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        presetWidth: preset ? Math.round(preset.width) : 0,
+        noteWidth: noteRect ? Math.round(noteRect.width) : 0,
+        noteWhiteSpace: noteEl ? getComputedStyle(noteEl).whiteSpace : ""
+      };
+    });
+    assert.equal(guideMobileLayout.scrollWidth <= guideMobileLayout.innerWidth, true);
+    assert.ok(guideMobileLayout.presetWidth >= 300, `GuideView 390px presets must use 1 column: ${JSON.stringify(guideMobileLayout)}`);
+    assert.equal(guideMobileLayout.noteWhiteSpace, "normal", `GuideView 390px scene-fit-note must wrap cleanly: ${JSON.stringify(guideMobileLayout)}`);
+    assert.ok(guideMobileLayout.noteWidth >= 260, `GuideView 390px scene-fit-note must span full row width: ${JSON.stringify(guideMobileLayout)}`);
+
+    // 3. TerminalView at 390px & 360px (light + dark): single-row compact AppHeader, active filter chip bar, non-crushed brand name, PartnerModal top scroll & CompareModal close alignment
+    await mobilePage.locator(".ws-nav [data-nav-view='terminal']").click();
+    await mobilePage.waitForSelector(".plan-card[data-product-id]");
+    const terminalUnfilteredMobile = await mobilePage.evaluate(() => {
+      const headerRect = document.querySelector(".cmd-header")?.getBoundingClientRect();
+      const brandRect = document.querySelector(".brand-link")?.getBoundingClientRect();
+      const utilsRect = document.querySelector(".cmd-utils")?.getBoundingClientRect();
+      const teleRect = document.querySelector(".telemetry-inner")?.getBoundingClientRect();
+      const ticker = document.querySelector("[data-live-ribbon]");
+      const spotlightBtn = document.querySelector(".spotlight-cta");
+      const bwhStrong = document.querySelector(".plan-card[data-product-id='e2e-fixed-tagged-bwh-ams'] .plan-card-vendor strong")
+        || document.querySelector(".plan-card .plan-card-vendor strong");
+      const stockStack = document.querySelector(".plan-card .stock-stack");
+      const stockPill = stockStack?.querySelector(".pill");
+      const stackRect = stockStack?.getBoundingClientRect();
+      const pillRect = stockPill?.getBoundingClientRect();
+      return {
+        headerHeight: headerRect ? Math.round(headerRect.height) : 999,
+        headerSingleRow: Boolean(brandRect && utilsRect && Math.abs(brandRect.top - utilsRect.top) <= 10),
+        telemetryHeight: teleRect ? Math.round(teleRect.height) : 999,
+        tickerMounted: Boolean(ticker),
+        unfilteredTickerDisplay: ticker ? getComputedStyle(ticker).display : "missing",
+        spotlightAriaLabel: spotlightBtn?.getAttribute("aria-label") || "",
+        activeChipsPresent: Boolean(document.querySelector("[data-mobile-active-chips]")),
+        vendorNotCrushed: Boolean(bwhStrong && bwhStrong.scrollWidth <= bwhStrong.clientWidth + 1),
+        stockRightAligned: Boolean(stackRect && pillRect && Math.abs(stackRect.right - pillRect.right) <= 2)
+      };
+    });
+    assert.equal(terminalUnfilteredMobile.headerSingleRow, true, `AppHeader 390px brand + utils must stay on 1 row: ${JSON.stringify(terminalUnfilteredMobile)}`);
+    assert.ok(terminalUnfilteredMobile.headerHeight <= 125, `AppHeader 390px height must be <= 125px: ${JSON.stringify(terminalUnfilteredMobile)}`);
+    assert.ok(terminalUnfilteredMobile.telemetryHeight <= 36, `Telemetry strip 390px must stay single-row <= 36px: ${JSON.stringify(terminalUnfilteredMobile)}`);
+    assert.equal(terminalUnfilteredMobile.tickerMounted, true, "LiveTickerRibbon [data-live-ribbon] must be mounted in DOM when unfiltered");
+    assert.equal(terminalUnfilteredMobile.unfilteredTickerDisplay, "none", "Unfiltered duplicate LiveTickerRibbon must hide on <=640px");
+    assert.equal(terminalUnfilteredMobile.spotlightAriaLabel.includes("异动榜"), true, `Mobile .spotlight-cta must retain accessible '异动榜' label: ${JSON.stringify(terminalUnfilteredMobile)}`);
+    assert.equal(
+      await mobilePage.locator(".market-spotlight").getByRole("button", { name: /异动榜/ }).count(),
+      1,
+      "Chromium a11y tree at 390px must expose .spotlight-cta button named 异动榜"
+    );
+    assert.equal(terminalUnfilteredMobile.activeChipsPresent, false);
+    assert.equal(terminalUnfilteredMobile.vendorNotCrushed, true, `PlanCard 390px provider brand name must not crush: ${JSON.stringify(terminalUnfilteredMobile)}`);
+    assert.equal(terminalUnfilteredMobile.stockRightAligned, true, `PlanCard stock-stack pill must right-align: ${JSON.stringify(terminalUnfilteredMobile)}`);
+
+    // Apply quick mobile filter -> active chips + reset button + filtered ticker appear; reset clears them
+    await mobilePage.locator(".mobile-quick-row button", { hasText: "真家宽" }).click();
+    await mobilePage.waitForSelector("[data-mobile-active-chips] [data-action='mobile-reset-filters']");
+    const terminalFilteredMobile = await mobilePage.evaluate(() => {
+      const ticker = document.querySelector("[data-live-ribbon]");
+      return {
+        tickerMounted: Boolean(ticker),
+        filteredTickerVisible: Boolean(ticker && getComputedStyle(ticker).display !== "none"),
+        chipCount: document.querySelectorAll("[data-mobile-active-chips] .filter-chip").length
+      };
+    });
+    assert.ok(terminalFilteredMobile.chipCount >= 1, "Active mobile filter must surface removable .filter-chip");
+    assert.equal(terminalFilteredMobile.tickerMounted, true, "Filtered LiveTickerRibbon [data-live-ribbon] must exist in DOM via deterministicAaitrEvent");
+    assert.equal(terminalFilteredMobile.filteredTickerVisible, true, "Filtered LiveTickerRibbon must stay visible on mobile");
+    await mobilePage.locator("[data-action='mobile-reset-filters']").click();
+    await mobilePage.waitForFunction(() => !document.querySelector("[data-mobile-active-chips]"));
+
+    // Verify 360px narrow screen + dark theme keeps single-row header & zero horizontal overflow across all 4 views, plus 768px tablet
+    await mobilePage.locator("[data-app-header] [data-action='toggle-theme']").click();
+    await mobilePage.waitForFunction(() => document.documentElement.classList.contains("dark"));
+    for (const width of [360, 768]) {
+      await mobilePage.setViewportSize({ width, height: 800 });
+      for (const view of ["terminal", "radar", "providers", "guide"]) {
+        await mobilePage.locator(`.ws-nav [data-nav-view='${view}']`).click();
+        const vpCheck = await mobilePage.evaluate(() => {
+          const brandRect = document.querySelector(".brand-link")?.getBoundingClientRect();
+          const utilsRect = document.querySelector(".cmd-utils")?.getBoundingClientRect();
+          return {
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            headerSingleRow: Boolean(brandRect && utilsRect && Math.abs(brandRect.top - utilsRect.top) <= 10)
+          };
+        });
+        assert.equal(
+          vpCheck.scrollWidth <= vpCheck.innerWidth,
+          true,
+          `Horizontal overflow on ${view} at ${width}px dark: ${JSON.stringify(vpCheck)}`
+        );
+        assert.equal(
+          vpCheck.headerSingleRow,
+          true,
+          `AppHeader wrapped into 2 rows on ${view} at ${width}px dark: ${JSON.stringify(vpCheck)}`
+        );
+      }
+    }
+    await mobilePage.setViewportSize({ width: 390, height: 844 });
+    await mobilePage.locator(".ws-nav [data-nav-view='terminal']").click();
+    await mobilePage.waitForSelector(".plan-card[data-product-id]");
+
+    // Verify PartnerModal at 390px stays scrolled to top (focusing close-partner instead of scrolling halfway down to providerName), while 1440px focuses providerName
+    await mobilePage.locator("[data-app-header] [data-action='open-partner']").click();
+    await mobilePage.getByRole("dialog", { name: "免费源收录与原生商务合作" }).waitFor({ state: "visible" });
+    await mobilePage.waitForFunction(
+      () => document.activeElement?.getAttribute?.("data-action") === "close-partner"
+    );
+    const partnerMobileCheck = await mobilePage.evaluate(() => ({
+      scrollTop: document.querySelector("[data-partner-modal] .el-dialog__body")?.scrollTop ?? -1,
+      activeAction: document.activeElement?.getAttribute?.("data-action") || ""
+    }));
+    assert.equal(partnerMobileCheck.scrollTop, 0, `PartnerModal 390px must open at scrollTop=0: ${JSON.stringify(partnerMobileCheck)}`);
+    assert.equal(partnerMobileCheck.activeAction, "close-partner");
+    await mobilePage.keyboard.press("Escape");
+    await mobilePage.waitForFunction(() => Boolean(document.querySelector("[data-partner-modal]")?.hidden));
+
+    await mobilePage.setViewportSize({ width: 1440, height: 900 });
+    await mobilePage.locator("[data-app-header] [data-action='open-partner']").click();
+    await mobilePage.waitForFunction(
+      () => document.activeElement?.getAttribute?.("data-field") === "providerName"
+    );
+    await mobilePage.keyboard.press("Escape");
+    await mobilePage.waitForFunction(() => Boolean(document.querySelector("[data-partner-modal]")?.hidden));
+    await mobilePage.setViewportSize({ width: 390, height: 844 });
+    await mobilePage.waitForSelector(".plan-card[data-product-id]");
+
+    // Verify CompareModal at 390px uses compact <=96px metric col and right-aligned close button
+    await mobilePage.locator(".plan-card[data-product-id] button.el-button[data-action='toggle-compare']").nth(0).click();
+    await mobilePage.locator(".plan-card[data-product-id] button.el-button[data-action='toggle-compare']").nth(1).click();
+    await mobilePage.locator("[data-compare-dock] [data-action='open-compare']").click();
+    await mobilePage.getByRole("dialog", { name: "多方案关键指标横向对比" }).waitFor({ state: "visible" });
+    const compareMobileLayout = await mobilePage.evaluate(() => {
+      const headRect = document.querySelector("[data-compare-modal] .compare-modal-head")?.getBoundingClientRect();
+      const closeRect = document.querySelector("[data-compare-modal] [data-action='close-compare']")?.getBoundingClientRect();
+      const metricColRect = document.querySelector("[data-compare-modal] .cmp-metric-col")?.getBoundingClientRect();
+      return {
+        metricColWidth: metricColRect ? Math.round(metricColRect.width) : 999,
+        closeRightAligned: Boolean(headRect && closeRect && closeRect.right >= headRect.right - 8)
+      };
+    });
+    assert.ok(compareMobileLayout.metricColWidth <= 96, `CompareModal 390px sticky metric col must be <=96px: ${JSON.stringify(compareMobileLayout)}`);
+    assert.equal(compareMobileLayout.closeRightAligned, true, `CompareModal 390px close button must align right: ${JSON.stringify(compareMobileLayout)}`);
+    await mobilePage.keyboard.press("Escape");
+    await mobilePage.waitForFunction(() => Boolean(document.querySelector("[data-compare-modal]")?.hidden));
+    await mobilePage.locator("[data-compare-dock] [data-action='clear-compare']").click();
+    await mobilePage.waitForFunction(() => Boolean(document.querySelector("[data-compare-dock]")?.hidden));
+
+    // Verify static SEO topic page mobile responsive topbar & zero document overflow at 360px & 390px
+    await mobilePage.goto(`${baseUrl}/topic/us-isp-vps/`, { waitUntil: "networkidle" });
+    for (const width of [390, 360]) {
+      await mobilePage.setViewportSize({ width, height: 844 });
+      const seoMobileCheck = await mobilePage.evaluate(() => {
+        const navRect = document.querySelector(".topbar .nav-links")?.getBoundingClientRect();
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          navHeight: navRect ? Math.round(navRect.height) : 999
+        };
+      });
+      assert.equal(
+        seoMobileCheck.scrollWidth <= seoMobileCheck.innerWidth,
+        true,
+        `Static SEO page horizontal overflow at ${width}px: ${JSON.stringify(seoMobileCheck)}`
+      );
+      assert.ok(
+        seoMobileCheck.navHeight <= 40,
+        `Static SEO page .nav-links must stay single-row scrollable at ${width}px: ${JSON.stringify(seoMobileCheck)}`
+      );
+    }
+    await mobilePage.setViewportSize({ width: 390, height: 844 });
+
     // Verify standalone Review Dossier page shows ElSkeleton while loading, then hydrates deterministic AaITR plan into .dossier-live-row with ZERO error banners
     let releaseDossierPulse = null;
     const dossierPulseGate = new Promise((resolve) => {
@@ -3834,6 +4083,31 @@ async function runBrowserE2E() {
       dossierCheck.rowTexts.some((t) => t.includes("AaITR E2E Deterministic HK Residential")),
       `Review dossier must render deterministic AaITR plan row: ${JSON.stringify(dossierCheck)}`
     );
+    for (const width of [390, 360]) {
+      await mobilePage.setViewportSize({ width, height: 844 });
+      const dossierMobileLayout = await mobilePage.evaluate(() => {
+        const brandRect = document.querySelector(".brand-link")?.getBoundingClientRect();
+        const utilsRect = document.querySelector(".cmd-utils")?.getBoundingClientRect();
+        const banner = document.querySelector(".dossier-draft-banner");
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          headerSingleRow: Boolean(brandRect && utilsRect && Math.abs(brandRect.top - utilsRect.top) <= 10),
+          bannerDirection: banner ? getComputedStyle(banner).flexDirection : ""
+        };
+      });
+      assert.equal(
+        dossierMobileLayout.scrollWidth <= dossierMobileLayout.innerWidth,
+        true,
+        `Review dossier horizontal overflow at ${width}px: ${JSON.stringify(dossierMobileLayout)}`
+      );
+      assert.equal(
+        dossierMobileLayout.headerSingleRow,
+        true,
+        `Review dossier header wrapped at ${width}px: ${JSON.stringify(dossierMobileLayout)}`
+      );
+      assert.equal(dossierMobileLayout.bannerDirection, "column");
+    }
 
     assert.deepEqual(mobileErrors, [], `Unexpected mobile page errors: ${mobileErrors.join("; ")}`);
     await mobileCtx.close();

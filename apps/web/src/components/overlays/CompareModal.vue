@@ -183,25 +183,17 @@ function handleTrapTabKeydown(event) {
       title="多方案关键指标横向对比"
     >
       <template #header="{ titleId }">
-        <div
-          style="
-            display: flex;
-            align-items: flex-start;
-            justify-content: space-between;
-            gap: 12px;
-            flex-wrap: wrap;
-          "
-        >
+        <div class="modal-flex-head compare-modal-head">
           <div>
-            <h2 :id="titleId" style="margin: 0; font-size: var(--text-lg); font-weight: 700">
+            <h2 :id="titleId" class="modal-main-title">
               多方案关键指标横向对比（{{ items.length }}/{{ MAX_COMPARE }}）
             </h2>
-            <p style="margin: 3px 0 0; font-size: var(--text-xs); color: var(--ink-muted)">
+            <p class="modal-sub-desc">
               保留原币种账单与证据等级；仅对明码固定周期且汇率在 7 天有效期内的方案标注参考月均最低项。
             </p>
           </div>
 
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <div class="compare-modal-controls">
             <label class="radar-inline-switch">
               <ElSwitch
                 size="small"

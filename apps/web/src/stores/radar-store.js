@@ -21,7 +21,9 @@ import {
   sortProducts
 } from "@resnode-radar/contracts";
 import {
+  FOCUS_RETRY_COOLDOWN_MS,
   REFRESH_INTERVAL_MS,
+  RETRY_BACKOFF_MS,
   fetchSourceAudit,
   loadRadarSnapshot,
   normalizeSnapshotPayloadSync
@@ -56,6 +58,8 @@ export function createRadarStore(options = {}) {
     loadState: "loading", // "loading" | "ready" | "error"
     refreshing: false,
     errorDetail: null,
+    nextRetryAt: null,
+    retryCount: 0,
     auditNotice: null,
     protocolMode: "v2", // "v2" | "v1"
     snapshotId: null,
@@ -112,7 +116,13 @@ export function createRadarStore(options = {}) {
   const activeAudit = shallowRef(null);
   const auditLoading = ref(false);
 
+  const retryBackoffMs =
+    Array.isArray(options.retryBackoffMs) && options.retryBackoffMs.length
+      ? options.retryBackoffMs
+      : RETRY_BACKOFF_MS;
+
   let disposed = false;
+  let lifecycleStarted = false;
   let refreshAbort = null;
   let pendingRefreshPromise = null;
   let auditAbort = null;
@@ -122,10 +132,69 @@ export function createRadarStore(options = {}) {
   let recordedVisitDay = null;
   let pollTimer = null;
   let clockTimer = null;
+  let retryTimer = null;
   let fxBoundaryTimer = null;
   let toastTimer = null;
+  let lastAttemptAt = 0;
   let lastFxExpiredState = null;
   let lastAuditExpiredSnapId = null;
+
+  function isRetryableError(err) {
+    return Boolean(err && err.code !== "ABORTED" && err.code !== "SCHEMA");
+  }
+
+  function clearRetryTimer() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    state.nextRetryAt = null;
+  }
+
+  function scheduleAutoRetry() {
+    clearRetryTimer();
+    if (disposed || !lifecycleStarted) return;
+    const delayMs = retryBackoffMs[Math.min(state.retryCount, retryBackoffMs.length - 1)];
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    state.retryCount += 1;
+    state.nextRetryAt = Date.now() + delayMs;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      state.nextRetryAt = null;
+      if (disposed) return;
+      if (doc?.visibilityState === "hidden") return;
+      void refreshSnapshot();
+    }, delayMs);
+  }
+
+  function hasPendingRetryBackoff(now = Date.now()) {
+    return (
+      isRetryableError(state.errorDetail) &&
+      Number.isFinite(state.nextRetryAt) &&
+      now < state.nextRetryAt
+    );
+  }
+
+  function shouldAutoRefreshNow(
+    now = Date.now(),
+    { allowErrorRetry = true, minGapMs = 0, staleThresholdMs = REFRESH_INTERVAL_MS } = {}
+  ) {
+    if (pendingRefreshPromise) return false;
+    if (state.errorDetail) {
+      if (!isRetryableError(state.errorDetail)) return false;
+      if (allowErrorRetry) {
+        return !lastAttemptAt || now - lastAttemptAt >= minGapMs;
+      }
+      if (Number.isFinite(state.nextRetryAt)) {
+        return now >= state.nextRetryAt;
+      }
+      return !lastAttemptAt || now - lastAttemptAt >= staleThresholdMs;
+    }
+    if (state.lastFetchAt && now - state.lastFetchAt >= staleThresholdMs) {
+      return !lastAttemptAt || now - lastAttemptAt >= minGapMs;
+    }
+    return false;
+  }
 
   function syncUrl(replace = true) {
     if (!win?.history) return;
@@ -202,6 +271,8 @@ export function createRadarStore(options = {}) {
     if (!force && pendingRefreshPromise) return pendingRefreshPromise;
 
     refreshAbort?.abort();
+    clearRetryTimer();
+    lastAttemptAt = Date.now();
     const ctrl = new AbortController();
     refreshAbort = ctrl;
 
@@ -225,6 +296,8 @@ export function createRadarStore(options = {}) {
 
         state.lastFetchAt = Date.now();
         state.errorDetail = null;
+        state.retryCount = 0;
+        clearRetryTimer();
         state.protocolMode = result.mode;
 
         if (result.stats) {
@@ -277,6 +350,11 @@ export function createRadarStore(options = {}) {
         // Retain last valid snapshot on background refresh failure; only enter error empty-state on initial load failure!
         if (!hadSnapshot) {
           state.loadState = "error";
+        }
+        if (lifecycleStarted && isRetryableError(err)) {
+          scheduleAutoRetry();
+        } else {
+          clearRetryTimer();
         }
       } finally {
         if (pendingRefreshPromise === run) {
@@ -829,28 +907,79 @@ export function createRadarStore(options = {}) {
   };
 
   const onVisibilityChange = () => {
-    if (doc?.visibilityState === "visible") {
-      tickClock(Date.now());
-      if (
-        state.lastFetchAt &&
-        Date.now() - state.lastFetchAt >= REFRESH_INTERVAL_MS
-      ) {
-        void refreshSnapshot();
-      }
+    if (disposed || doc?.visibilityState !== "visible") return;
+    const now = Date.now();
+    tickClock(now);
+    if (shouldAutoRefreshNow(now, { allowErrorRetry: true, minGapMs: 0 })) {
+      void refreshSnapshot();
+    }
+  };
+
+  const onOnline = () => {
+    if (disposed || doc?.visibilityState === "hidden") return;
+    const now = Date.now();
+    tickClock(now);
+    if (shouldAutoRefreshNow(now, { allowErrorRetry: true, minGapMs: 0 })) {
+      void refreshSnapshot();
+    }
+  };
+
+  const onFocus = () => {
+    if (disposed || doc?.visibilityState === "hidden") return;
+    const now = Date.now();
+    tickClock(now);
+    if (
+      shouldAutoRefreshNow(now, {
+        allowErrorRetry: true,
+        minGapMs: FOCUS_RETRY_COOLDOWN_MS
+      })
+    ) {
+      void refreshSnapshot();
+    }
+  };
+
+  const onPageShow = (event) => {
+    if (disposed || !event?.persisted || doc?.visibilityState === "hidden") return;
+    const now = Date.now();
+    tickClock(now);
+    if (shouldAutoRefreshNow(now, { allowErrorRetry: true, minGapMs: 0 })) {
+      void refreshSnapshot();
     }
   };
 
   function startLifecycle() {
+    lifecycleStarted = true;
     win?.addEventListener?.("popstate", onPopState);
+    win?.addEventListener?.("online", onOnline);
+    win?.addEventListener?.("focus", onFocus);
+    win?.addEventListener?.("pageshow", onPageShow);
     doc?.addEventListener?.("visibilitychange", onVisibilityChange);
 
     clockTimer = setInterval(() => {
-      tickClock(Date.now());
+      const now = Date.now();
+      tickClock(now);
+      if (
+        (!doc || doc.visibilityState !== "hidden") &&
+        shouldAutoRefreshNow(now, {
+          allowErrorRetry: false,
+          minGapMs: FOCUS_RETRY_COOLDOWN_MS,
+          staleThresholdMs: REFRESH_INTERVAL_MS + FOCUS_RETRY_COOLDOWN_MS
+        })
+      ) {
+        void refreshSnapshot();
+      }
     }, 30_000);
 
     pollTimer = setInterval(() => {
       if (!doc || doc.visibilityState !== "hidden") {
-        void refreshSnapshot();
+        const now = Date.now();
+        if (
+          !pendingRefreshPromise &&
+          !hasPendingRetryBackoff(now) &&
+          (!lastAttemptAt || now - lastAttemptAt >= FOCUS_RETRY_COOLDOWN_MS)
+        ) {
+          void refreshSnapshot();
+        }
         if (statsEnabled) void syncVisitCounterOnce();
       }
     }, REFRESH_INTERVAL_MS);
@@ -864,15 +993,20 @@ export function createRadarStore(options = {}) {
 
   function dispose() {
     disposed = true;
+    lifecycleStarted = false;
     refreshAbort?.abort();
     auditAbort?.abort();
     statsAbort?.abort();
     auditCache.clear();
+    clearRetryTimer();
     if (pollTimer) clearInterval(pollTimer);
     if (clockTimer) clearInterval(clockTimer);
     if (fxBoundaryTimer) clearTimeout(fxBoundaryTimer);
     if (toastTimer) clearTimeout(toastTimer);
     win?.removeEventListener?.("popstate", onPopState);
+    win?.removeEventListener?.("online", onOnline);
+    win?.removeEventListener?.("focus", onFocus);
+    win?.removeEventListener?.("pageshow", onPageShow);
     doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
   }
 

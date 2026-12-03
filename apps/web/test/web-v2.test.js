@@ -1490,4 +1490,315 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     await flushUi();
     expect(document.querySelector("[data-review-live-box] .el-empty")).not.toBeNull();
   });
+
+  it("auto-retries background refresh failures with backoff, renders friendly timeout countdown in StatusBanner, and recovers on online/focus/visibility/wake events", async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = Date.parse("2026-11-30T03:00:00.000Z");
+      vi.setSystemTime(t0);
+      setupHostDom("https://vpsld.com/");
+
+      const initialPayload = makeBasePayload(t0);
+      const updatedPayload = makeBasePayload(t0 + 60_000);
+      updatedPayload.products[0].stockCount = 9;
+
+      let mode = "ok";
+      let calls = 0;
+      const fetchMock = vi.fn(async () => {
+        calls += 1;
+        if (mode === "timeout") {
+          const err = new DOMException("signal timed out", "TimeoutError");
+          throw err;
+        }
+        if (mode === "503") {
+          return new Response("Unavailable", { status: 503 });
+        }
+        if (mode === "schema") {
+          return Response.json({ schemaVersion: 99 });
+        }
+        return Response.json(mode === "updated" ? updatedPayload : initialPayload);
+      });
+
+      const app = mountApp({
+        endpoint: "data/products.json",
+        fetchImpl: fetchMock,
+        initialNowMs: t0,
+        statsEndpoint: "",
+        retryBackoffMs: [15_000, 30_000]
+      });
+      activeApps.push(app);
+      await vi.advanceTimersByTimeAsync(0);
+      await nextTick();
+      expect(app.store.state.loadState).toBe("ready");
+      expect(calls).toBe(1);
+
+      // 1) Simulate background refresh timeout -> StatusBanner shows friendly timeout + auto-retry countdown
+      mode = "503";
+      await app.store.refreshSnapshot({ force: true });
+      await nextTick();
+      expect(app.store.state.errorDetail?.code).toBe("HTTP");
+      expect(app.store.state.retryCount).toBe(1);
+      expect(app.store.state.nextRetryAt).toBe(t0 + 15_000);
+      const bannerText1 = document.querySelector("[data-status-banner]")?.textContent || "";
+      expect(bannerText1).toContain("将在 15 秒后自动重试");
+
+      // Advance 5 seconds -> countdown updates smoothly to 10s
+      await vi.advanceTimersByTimeAsync(5_000);
+      await nextTick();
+      expect(document.querySelector("[data-status-banner]")?.textContent || "").toContain("将在 10 秒后自动重试");
+
+      // 2) First auto-retry fires at +15s and fails again -> backs off to 30s
+      await vi.advanceTimersByTimeAsync(10_000);
+      await nextTick();
+      expect(calls).toBe(3);
+      expect(app.store.state.retryCount).toBe(2);
+      expect(app.store.state.nextRetryAt).toBe(t0 + 15_000 + 30_000);
+
+      // 3) Network comes back before 30s backoff expires -> `online` event immediately recovers & clears banner!
+      mode = "updated";
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(0);
+      await nextTick();
+      expect(calls).toBe(4);
+      expect(app.store.state.errorDetail).toBeNull();
+      expect(app.store.state.retryCount).toBe(0);
+      expect(app.store.state.nextRetryAt).toBeNull();
+      expect(document.querySelector("[data-status-banner]")).toBeNull();
+      expect(document.querySelector("tr[data-product-id='home-att']")?.textContent).toContain("余 9");
+
+      // 4) SCHEMA errors must NOT schedule fast auto-retry
+      mode = "schema";
+      await app.store.refreshSnapshot({ force: true });
+      await nextTick();
+      expect(app.store.state.errorDetail?.code).toBe("SCHEMA");
+      expect(app.store.state.nextRetryAt).toBeNull();
+
+      // 5) Friendly TIMEOUT message renders "请求超时" instead of raw "signal timed out"
+      app.store.state.errorDetail = {
+        code: "TIMEOUT",
+        status: null,
+        message: "库存快照读取超时，请重试",
+        detail: "signal timed out"
+      };
+      await nextTick();
+      const timeoutBanner = document.querySelector("[data-status-banner]")?.textContent || "";
+      expect(timeoutBanner).toContain("请求超时");
+      expect(timeoutBanner).not.toContain("signal timed out");
+
+      // 6) `focus` triggers recovery once cooldown (5s) has elapsed
+      mode = "updated";
+      const callsBeforeFocus = calls;
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(callsBeforeFocus); // blocked by 5s focus cooldown
+      await vi.advanceTimersByTimeAsync(5_000);
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(0);
+      await nextTick();
+      expect(calls).toBe(callsBeforeFocus + 1);
+      expect(app.store.state.errorDetail).toBeNull();
+
+      // 7) Wake-from-sleep wall-clock jump (>5m) triggers auto-refresh via clockTimer within 30s
+      const callsBeforeWake = calls;
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await nextTick();
+      expect(calls).toBeGreaterThan(callsBeforeWake);
+
+      // 8) Dispose cleans up timers and window listeners cleanly
+      const callsAfterDispose = calls;
+      app.dispose();
+      activeApps.pop();
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toBe(callsAfterDispose);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents SCHEMA 30s retry storms, preserves active backoff & in-flight requests across 5m polls, fires overdue backoff after sleep, and keeps mobile spotlight CTA accessible", async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = Date.parse("2026-11-30T04:00:00.000Z");
+      vi.setSystemTime(t0);
+      setupHostDom("https://vpsld.com/");
+
+      const okPayload = makeBasePayload(t0);
+      const recoveredPayload = makeBasePayload(t0 + 120_000);
+      recoveredPayload.products[0].stockCount = 11;
+
+      // Part A: Radar store (mountApp) — SCHEMA non-retryable isolation, 5m poll backoff respect, overdue sleep retry, and spotlight CTA aria-label
+      let storeMode = "ok";
+      const storeCallSec = [];
+      const storeFetch = vi.fn(async () => {
+        storeCallSec.push(Math.round((Date.now() - t0) / 1000));
+        if (storeMode === "schema") return Response.json({ schemaVersion: 99 });
+        if (storeMode === "503") return new Response("Unavailable", { status: 503 });
+        return Response.json(storeMode === "recovered" ? recoveredPayload : okPayload);
+      });
+
+      const app = mountApp({
+        endpoint: "data/products.json",
+        fetchImpl: storeFetch,
+        initialNowMs: t0,
+        statsEndpoint: ""
+      });
+      activeApps.push(app);
+      await vi.advanceTimersByTimeAsync(0);
+      await nextTick();
+      expect(storeCallSec).toEqual([0]);
+
+      // Accessible name on .spotlight-cta must retain "异动榜" even when label is visually hidden on <=640px
+      const spotlightCta = document.querySelector(".spotlight-cta");
+      expect(spotlightCta?.getAttribute("aria-label") || "").toContain("异动榜");
+
+      // A1) SCHEMA error at 300s poll must NOT trigger 30s clockTimer or online/focus/pageshow recovery storm
+      storeMode = "schema";
+      await vi.advanceTimersByTimeAsync(300_000); // t = 300s
+      await nextTick();
+      expect(app.store.state.errorDetail?.code).toBe("SCHEMA");
+      expect(storeCallSec).toEqual([0, 300]);
+
+      await vi.advanceTimersByTimeAsync(90_000); // t = 330s, 360s, 390s clockTimer ticks
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(storeCallSec).toEqual([0, 300]);
+
+      // Regular 5m poll at t = 600s still runs and recovers cleanly
+      storeMode = "recovered";
+      await vi.advanceTimersByTimeAsync(210_000); // t = 600s
+      await nextTick();
+      expect(storeCallSec).toEqual([0, 300, 600]);
+      expect(app.store.state.errorDetail).toBeNull();
+
+      app.dispose();
+      activeApps.pop();
+
+      // A2) Continuous 503 from tB: 5m pollTimer at +300s must NOT preempt active +345s backoff; sleep jump during +120s backoff fires on next 30s clockTimer
+      const tB = Date.parse("2026-11-30T05:00:00.000Z");
+      vi.setSystemTime(tB);
+      setupHostDom("https://vpsld.com/");
+      let backoffMode = "503";
+      const backoffSec = [];
+      const appBackoff = mountApp({
+        endpoint: "data/products.json",
+        fetchImpl: async () => {
+          backoffSec.push(Math.round((Date.now() - tB) / 1000));
+          if (backoffMode === "503") return new Response("Unavailable", { status: 503 });
+          return Response.json(recoveredPayload);
+        },
+        initialNowMs: tB,
+        statsEndpoint: ""
+      });
+      activeApps.push(appBackoff);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(backoffSec).toEqual([0]);
+
+      // Backoff sequence [15, 30, 60, 120] -> attempts at 0, 15, 45, 105, 225; nextRetryAt = 345s
+      await vi.advanceTimersByTimeAsync(225_000);
+      expect(backoffSec).toEqual([0, 15, 45, 105, 225]);
+      expect(appBackoff.store.state.nextRetryAt).toBe(tB + 345_000);
+
+      // Advance to +300s (5m pollTimer): must skip because backoff deadline is +345s
+      await vi.advanceTimersByTimeAsync(75_000);
+      expect(backoffSec).toEqual([0, 15, 45, 105, 225]);
+
+      // Advance to +345s: scheduled backoff retry fires -> schedules nextRetryAt = +465s (120s delay)
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(backoffSec).toEqual([0, 15, 45, 105, 225, 345]);
+      expect(appBackoff.store.state.nextRetryAt).toBe(tB + 465_000);
+
+      // Simulate OS sleep jumping wall clock +10m while 120s retryTimer has not monotonically elapsed
+      backoffMode = "recovered";
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000); // next 30s clockTimer detects overdue nextRetryAt
+      await nextTick();
+      expect(backoffSec.length).toBe(7);
+      expect(appBackoff.store.state.errorDetail).toBeNull();
+      expect(appBackoff.store.state.nextRetryAt).toBeNull();
+
+      appBackoff.dispose();
+      activeApps.pop();
+
+      // Part B: Review dossier (mountReviewDossier) — SCHEMA isolation, backoff respect, overdue sleep retry, and in-flight request dedup at 599s -> 600s
+      const tC = Date.parse("2026-11-30T06:00:00.000Z");
+      vi.setSystemTime(tC);
+      document.head.innerHTML = `<meta name="radar-base" content="../" />`;
+      document.body.innerHTML = `<div data-review-live-box data-provider-id="usvps24"></div>`;
+
+      let dossierMode = "ok";
+      const dossierSec = [];
+      let pendingDeferredResolve = null;
+      let deferredAborted = false;
+      const dossier = await mountReviewDossier({
+        endpoint: "data/products.json",
+        initialNowMs: tC,
+        fetchImpl: async (_url, init) => {
+          dossierSec.push(Math.round((Date.now() - tC) / 1000));
+          if (dossierMode === "schema") return Response.json({ schemaVersion: 99 });
+          if (dossierMode === "503") return new Response("Unavailable", { status: 503 });
+          if (dossierMode === "deferred") {
+            init?.signal?.addEventListener("abort", () => {
+              deferredAborted = true;
+            });
+            return new Promise((resolve) => {
+              pendingDeferredResolve = () => resolve(Response.json(recoveredPayload));
+            });
+          }
+          return Response.json(okPayload);
+        }
+      });
+      activeApps.push(dossier);
+      expect(dossierSec).toEqual([0]);
+
+      // B1) SCHEMA at 300s must NOT trigger 330/360/390s or online requests
+      dossierMode = "schema";
+      await vi.advanceTimersByTimeAsync(300_000); // t = 300s
+      expect(dossierSec).toEqual([0, 300]);
+      await vi.advanceTimersByTimeAsync(90_000); // t = 390s
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(dossierSec).toEqual([0, 300]);
+
+      // B2) At t = 599s, manual/event recovery starts a slow in-flight request; 600s pollTimer must NOT abort or duplicate it
+      await vi.advanceTimersByTimeAsync(209_000); // t = 599s
+      dossierMode = "503";
+      await dossier.refresh({ force: true }); // enters retryable error at 599s (nextRetryAt = 614s)
+      expect(dossierSec).toEqual([0, 300, 599]);
+
+      dossierMode = "deferred";
+      window.dispatchEvent(new Event("online")); // starts non-forced recovery at 599s
+      await vi.advanceTimersByTimeAsync(0);
+      expect(dossierSec).toEqual([0, 300, 599, 599]);
+      expect(typeof pendingDeferredResolve).toBe("function");
+
+      await vi.advanceTimersByTimeAsync(1_000); // t = 600s pollTimer ticks while 599s request is in flight!
+      expect(deferredAborted).toBe(false);
+      expect(dossierSec).toEqual([0, 300, 599, 599]);
+
+      pendingDeferredResolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await nextTick();
+
+      // B3) Sleep jump during dossier 120s backoff fires on next 30s clockTimer
+      dossierMode = "503";
+      await dossier.refresh({ force: true }); // retry 1 scheduled (+15s)
+      await vi.advanceTimersByTimeAsync(225_000); // advances through +15, +45, +105, +225 -> nextRetryAt is +120s ahead
+      const countBeforeSleep = dossierSec.length;
+      dossierMode = "ok";
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(dossierSec.length).toBe(countBeforeSleep + 1);
+
+      dossier.dispose();
+      activeApps.pop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

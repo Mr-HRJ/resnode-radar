@@ -390,7 +390,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
         </div>
 
         <div class="radar-filter-cluster">
-          <div class="input-wrap" style="width: 220px">
+          <div class="input-wrap prov-search-wrap">
             <ElInput
               class="radar-el-input"
               size="small"
