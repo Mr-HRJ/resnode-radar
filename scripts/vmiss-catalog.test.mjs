@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseVmissCatalog } from "./adapters/vmiss-catalog.mjs";
 import { monitorPublicCatalog } from "./adapters/public-catalog.mjs";
+import { catalogUrlAllowed } from "./adapters/catalog-pages.mjs";
+import { validateSafeFetchUrl } from "../apps/collector/src/transport/safe-fetch.js";
+import { runCollection } from "@resnode-radar/collector";
 import { priceQuote } from "../pricing.js";
 
-const source = JSON.parse(readFileSync(new URL("../apps/collector/config/sources.json", import.meta.url))).find((s) => s.id === "catalog-vmiss");
+const configuredSource = JSON.parse(readFileSync(new URL("../apps/collector/config/sources.json", import.meta.url))).find((s) => s.id === "catalog-vmiss");
+const source = {
+  ...configuredSource,
+  url: "https://app.vmiss.com/store/jp-osaka-iij",
+  discover: true,
+  maxPages: 20
+};
 const helpers = { baseRecord: (s, r, row) => ({ sourceId: s.id, ...row }),
   blockedRecord: (s, r, evidence) => ({ status: "blocked", evidence }), errorRecord: (s, error) => ({ status: "error", error: error.message }) };
 const card = ({ pid = "25", qty = "0 Available", disabled = true, amount = "$5.00 CAD", name = "JP.OSA.IIJ.Basic" } = {}) => `<div class="package" id="product${pid}">
@@ -66,4 +77,91 @@ test("VMISS public catalog dispatch parses all thirteen groups without the old t
 test("VMISS challenge pages remain blocked diagnostics rather than empty inventory", async () => {
   const rows = await monitorPublicCatalog(source, { ...helpers, fetchHtml: async () => ({ ...result('<title>Just a moment...</title>'), statusCode: 403, ok: false }) });
   assert.equal(rows.length, 1); assert.equal(rows[0].status, "blocked"); assert.equal(rows[0].diagnostic, true);
+});
+
+test("VMISS official inventory API (api.as967.com/v1/inventory) maps live stock, excludes DS dedicated servers, and rejects schema drift", () => {
+  const apiUrl = "https://api.as967.com/v1/inventory";
+  const apiSource = { ...configuredSource, url: apiUrl };
+  const payload = {
+    ok: true,
+    items: [
+      { pid: 108, name: "DS.US.LA.9929", gid: 19, stockcontrol: "true", in_stock: true },
+      { pid: 25, name: " JP.OSA.IIJ.Basic", gid: 7, stockcontrol: "true", in_stock: false },
+      { pid: 55, name: "CN.HK.BGP.Elite", gid: 4, stockcontrol: null, in_stock: true },
+      { pid: 47, name: "US.LA.CMIN2.Elite", gid: 13, stockcontrol: "true", in_stock: true },
+      { pid: 65, name: "KR.SEL.INTL.Elite", gid: 8, stockcontrol: null, in_stock: true }
+    ]
+  };
+  const rows = parseVmissCatalog(apiSource, { html: JSON.stringify(payload), finalUrl: apiUrl, statusCode: 200, ok: true, headers: {} }, helpers);
+  assert.equal(rows.length, 4);
+  const [jp, hk, us, kr] = rows;
+  assert.equal(jp.id, "catalog-vmiss:pid:25");
+  assert.equal(jp.name, "JP.OSA.IIJ.Basic");
+  assert.equal(jp.region, "日本");
+  assert.equal(jp.route, "IIJ");
+  assert.equal(jp.status, "unavailable");
+  assert.equal(jp.stockCount, 0);
+  assert.equal(jp.orderUrl, "https://app.vmiss.com/cart.php?a=add&pid=25");
+  assert.equal(jp.price, null);
+  assert.equal(jp.priceValue, null);
+
+  assert.equal(hk.id, "catalog-vmiss:pid:55");
+  assert.equal(hk.region, "香港");
+  assert.equal(hk.route, "BGP");
+  assert.equal(hk.status, "available");
+  assert.equal(hk.stockCount, null);
+  assert.equal(hk.orderUrl, "https://app.vmiss.com/cart.php?a=add&pid=55");
+
+  assert.equal(us.region, "美国");
+  assert.equal(us.route, "CMIN2");
+  assert.equal(kr.region, "韩国");
+  assert.equal(kr.route, "INTL");
+
+  assert.throws(() => parseVmissCatalog(apiSource, { html: "<html>", finalUrl: apiUrl, statusCode: 200, ok: true, headers: {} }, helpers), /not JSON/);
+  assert.throws(() => parseVmissCatalog(apiSource, { html: JSON.stringify({ ok: false, items: [] }), finalUrl: apiUrl, statusCode: 200, ok: true, headers: {} }, helpers), /VMISS inventory API schema changed/);
+  assert.throws(() => parseVmissCatalog(apiSource, { html: JSON.stringify({ ok: true, items: [{ pid: 1, name: "CN.HK.BGP.Basic", in_stock: "yes" }] }), finalUrl: apiUrl, statusCode: 200, ok: true, headers: {} }, helpers), /VMISS inventory API schema changed/);
+
+  // Lock official HTTPS origins on both API and HTML modes + URL validators
+  assert.throws(() => parseVmissCatalog(apiSource, { html: JSON.stringify(payload), finalUrl: "http://api.as967.com/v1/inventory", statusCode: 200, ok: true, headers: {} }, helpers), /requires the official/);
+  assert.throws(() => parseVmissCatalog(source, { html: card(), finalUrl: "http://app.vmiss.com/store/jp-osaka-iij", statusCode: 200, ok: true, headers: {} }, helpers), /official https:\/\/app\.vmiss\.com/);
+  assert.equal(catalogUrlAllowed("http://api.as967.com/v1/inventory", apiSource), false);
+  assert.throws(
+    () => validateSafeFetchUrl("http://api.as967.com/v1/inventory", { initialUrl: apiUrl, source: apiSource }),
+    /protocol downgrade/i
+  );
+});
+
+test("VMISS single-request budget prevents retries on HTTP 503 and redirect hops", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmiss-budget-"));
+  try {
+    let calls503 = 0;
+    await runCollection({
+      env: {
+        MONITOR_ONLY: "catalog-vmiss",
+        MONITOR_OUTPUT: join(dir, "out-503.json"),
+        MONITOR_FETCH_RETRIES: "2"
+      },
+      fetchImpl: async () => {
+        calls503 += 1;
+        return new Response("service unavailable", { status: 503, headers: { "content-type": "text/plain" } });
+      }
+    });
+    assert.equal(calls503, 1);
+
+    let callsRedirect = 0;
+    await runCollection({
+      env: {
+        MONITOR_ONLY: "catalog-vmiss",
+        MONITOR_OUTPUT: join(dir, "out-302.json"),
+        MONITOR_FETCH_RETRIES: "2"
+      },
+      fetchImpl: async () => {
+        callsRedirect += 1;
+        return new Response(null, { status: 302, headers: { location: "https://api.as967.com/v1/inventory?retry=1" } });
+      }
+    });
+    assert.equal(callsRedirect, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

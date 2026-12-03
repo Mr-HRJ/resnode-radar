@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { parseCatalogPage, cleanPublicUrl, canonicalCatalogPageKey, discoverCatalogLinks } from "./adapters/catalog-pages.mjs";
+import { parseCatalogPage, cleanPublicUrl, catalogUrlAllowed, canonicalCatalogPageKey, discoverCatalogLinks } from "./adapters/catalog-pages.mjs";
 import { monitorPublicCatalog, parseUsvps24 } from "./adapters/public-catalog.mjs";
-import { parseCatalogApi, parseJdidcApi, parseNodeMach } from "./adapters/catalog-api.mjs";
+import { parseCatalogApi, parseJdidcApi, parseNodeMach, parseBlossomHostApi, parseHkcloudxOrder } from "./adapters/catalog-api.mjs";
+import { validateSafeFetchUrl } from "../apps/collector/src/transport/safe-fetch.js";
 import { providers } from "../providers.js";
-import { providerHealth } from "@resnode-radar/contracts";
+import { providerHealth, isTrustedProviderUrl } from "@resnode-radar/contracts";
 import { priceQuote, comparePrices } from "../pricing.js";
 const source = { id: "vendor", providerId: "vendor", provider: "Vendor", url: "https://vendor.example/store/vps", adapter: "public_catalog" };
 const baseRecord = (s, r, x) => ({ sourceId: s.id, provider: s.provider, sourceUrl: s.url, ...x });
@@ -397,4 +398,431 @@ test("catalog card classification excludes optional dual-ISP add-ons, baremetal,
   const [hkt] = parseCatalogPage(source, htmlResult(hktHtml, { finalUrl: "https://vendor.example/store/hong-kong-shared-bandwidth" }), { baseRecord });
   assert.equal(hkt.category, "home");
   assert.equal(hkt.region, "香港");
+});
+
+test("BlossomHost public catalog API maps live ISP stock, preorders, quarterly minimums, and excludes physical servers", () => {
+  const bhSource = {
+    id: "catalog-blossomhost",
+    providerId: "blossomhost",
+    provider: "BlossomHost",
+    category: "home",
+    adapter: "public_catalog",
+    catalogFormat: "blossomhost",
+    url: "https://blossomhost.us/api/catalog",
+    website: "https://blossomhost.us/"
+  };
+  const payload = {
+    plans: [
+      {
+        key: "isp-seattle-xs",
+        name: "ISP-XS",
+        vcpu: 2,
+        ram_gb: 2,
+        disk_gb: 20,
+        hdd_gb: 0,
+        bandwidth_gbps: 1,
+        region: "seattle",
+        family: "isp",
+        offer_key: "isp-seattle",
+        location: "Seattle, WA",
+        carrier: "Astound/Wave",
+        network_label: "1 Gbps",
+        coming_soon: false,
+        preorder: null,
+        fulfillment: "automatic",
+        queue_required: false,
+        storage_label: "SSD-only",
+        stock_count: 26,
+        availability_status: "available",
+        in_stock: true,
+        physical: false,
+        transfer_gb: 1000,
+        monthly_usd: { linux: 19, windows: null },
+        term_prices: { "1": 19, "12": 228 },
+        os_images: [{ key: "ubuntu-22", name: "Ubuntu 24.04", kind: "linux" }]
+      },
+      {
+        key: "isp-texas-s",
+        name: "ISP-S",
+        vcpu: 4,
+        ram_gb: 6,
+        disk_gb: 40,
+        hdd_gb: 0,
+        bandwidth_gbps: 1,
+        region: "texas",
+        family: "isp",
+        offer_key: "isp-texas",
+        location: "Odessa, TX",
+        carrier: "NetWest",
+        network_label: "1 Gbps",
+        coming_soon: false,
+        preorder: { available: false, notice: "Texas preorder: new capacity is expected within 1–2 days." },
+        fulfillment: "preorder",
+        queue_required: false,
+        storage_label: "SSD-only",
+        stock_count: 1,
+        availability_status: "available",
+        in_stock: true,
+        physical: false,
+        transfer_gb: 2000,
+        monthly_usd: { linux: 27, windows: null },
+        term_prices: { "1": 27, "12": 324 },
+        os_images: [{ key: "ubuntu-22", name: "Ubuntu 24.04", kind: "linux" }]
+      },
+      {
+        key: "isp-att-l",
+        name: "ISP-L",
+        vcpu: 6,
+        ram_gb: 12,
+        disk_gb: 80,
+        hdd_gb: 0,
+        bandwidth_gbps: 2,
+        region: "los-angeles",
+        family: "isp",
+        offer_key: "isp-att",
+        location: "Los Angeles, CA",
+        carrier: "AT&T",
+        network_label: "2 Gbps shared circuit",
+        coming_soon: false,
+        preorder: { available: false, remaining: 0, notice: "AT&T Los Angeles PREORDER" },
+        fulfillment: "preorder",
+        queue_required: false,
+        storage_label: "SSD-only",
+        stock_count: 0,
+        availability_status: "preorder_closed",
+        in_stock: false,
+        physical: false,
+        transfer_gb: 3000,
+        monthly_usd: { linux: 49, windows: null },
+        term_prices: { "3": 124.95, "6": 235.2, "12": 441 },
+        os_images: [{ key: "ubuntu-22", name: "Ubuntu 24.04", kind: "linux" }]
+      },
+      {
+        key: "metal-ryzen",
+        name: "Metal Ryzen",
+        vcpu: 16,
+        ram_gb: 64,
+        disk_gb: 1000,
+        hdd_gb: 0,
+        bandwidth_gbps: 10,
+        region: "seattle",
+        family: "metal",
+        offer_key: "metal-seattle",
+        location: "Seattle, WA",
+        carrier: "BGP",
+        network_label: "10 Gbps",
+        coming_soon: false,
+        preorder: null,
+        stock_count: 2,
+        availability_status: "available",
+        in_stock: true,
+        physical: true,
+        transfer_gb: 20000,
+        monthly_usd: { linux: 199, windows: 199 },
+        term_prices: { "1": 199 },
+        os_images: []
+      }
+    ]
+  };
+  const rows = parseBlossomHostApi(bhSource, htmlResult(JSON.stringify(payload), { finalUrl: bhSource.url }), { baseRecord });
+  assert.equal(rows.length, 3);
+  const [seattle, texas, att] = rows;
+  assert.equal(seattle.id, "catalog-blossomhost:plan:isp-seattle-xs");
+  assert.equal(seattle.category, "home");
+  assert.equal(seattle.region, "美国");
+  assert.equal(seattle.route, "Astound/Wave");
+  assert.equal(seattle.status, "available");
+  assert.equal(seattle.stockCount, 26);
+  assert.equal(seattle.price, "USD 19.00/月");
+  assert.equal(seattle.orderUrl, "https://blossomhost.us/#/buy/isp-seattle-xs?term=1&os=ubuntu-22");
+
+  // Unprovisioned preorder must remain unknown rather than claiming instant stock
+  assert.equal(texas.status, "unknown");
+  assert.equal(texas.statusLabel, "预售待交付");
+  assert.equal(texas.stockCount, null);
+
+  // Closed quarterly-minimum preorder stays unknown/预售待交付 while preserving 3-month cycle price
+  assert.equal(att.status, "unknown");
+  assert.equal(att.statusLabel, "预售待交付");
+  assert.equal(att.stockCount, null);
+  assert.equal(att.price, "USD 124.95/季");
+  assert.equal(Math.round(priceQuote(att).monthly * 100) / 100, 41.65);
+  assert.match(att.note, /预售名额已关闭/);
+
+  // BlossomHost available branch requires automatic fulfillment, no queue, and positive integer stock_count
+  const [manualFulfillment] = parseBlossomHostApi(
+    bhSource,
+    htmlResult(JSON.stringify({ plans: [{ ...payload.plans[0], fulfillment: "manual" }] }), { finalUrl: bhSource.url }),
+    { baseRecord }
+  );
+  assert.equal(manualFulfillment.status, "unknown");
+  assert.equal(manualFulfillment.stockCount, null);
+  assert.doesNotMatch(manualFulfillment.note, /自动交付/);
+  assert.match(manualFulfillment.note, /人工交付/);
+
+  // BlossomHost checking and reserved/queue states stay unknown/null even when in_stock=false and stock_count=null
+  const [checkingPlan, reservedPlan] = parseBlossomHostApi(
+    bhSource,
+    htmlResult(JSON.stringify({
+      plans: [
+        { ...payload.plans[0], key: "isp-checking", availability_status: "checking", in_stock: false, stock_count: null },
+        { ...payload.plans[0], key: "isp-reserved", availability_status: "reserved", queue_required: true, in_stock: false, stock_count: null }
+      ]
+    }), { finalUrl: bhSource.url }),
+    { baseRecord }
+  );
+  assert.equal(checkingPlan.status, "unknown");
+  assert.equal(checkingPlan.statusLabel, "库存核验中");
+  assert.equal(checkingPlan.stockCount, null);
+  assert.equal(reservedPlan.status, "unknown");
+  assert.equal(reservedPlan.statusLabel, "排队候选");
+  assert.equal(reservedPlan.stockCount, null);
+
+  const [nullStock] = parseBlossomHostApi(
+    bhSource,
+    htmlResult(JSON.stringify({ plans: [{ ...payload.plans[0], stock_count: null }] }), { finalUrl: bhSource.url }),
+    { baseRecord }
+  );
+  assert.equal(nullStock.status, "unknown");
+  assert.equal(nullStock.stockCount, null);
+
+  // BlossomHost reads official storage_label instead of guessing from offer_key
+  const [hddStorage] = parseBlossomHostApi(
+    bhSource,
+    htmlResult(JSON.stringify({ plans: [{ ...payload.plans[0], storage_label: "HDD" }] }), { finalUrl: bhSource.url }),
+    { baseRecord }
+  );
+  assert.match(hddStorage.hardware, /20 GB HDD/);
+  assert.doesNotMatch(hddStorage.hardware, /SSD/);
+  const [unknownStorage] = parseBlossomHostApi(
+    bhSource,
+    htmlResult(JSON.stringify({ plans: [{ ...payload.plans[0], storage_label: null }] }), { finalUrl: bhSource.url }),
+    { baseRecord }
+  );
+  assert.equal(unknownStorage.hardware, "2 vCPU / 2 GB RAM / 20 GB");
+
+  // BlossomHost rejects malformed lowest declared billing term instead of skipping to a longer term
+  assert.throws(
+    () => parseBlossomHostApi(
+      bhSource,
+      htmlResult(JSON.stringify({ plans: [{ ...payload.plans[0], term_prices: { "1": "unknown", "12": 228 } }] }), { finalUrl: bhSource.url }),
+      { baseRecord }
+    ),
+    /schema changed/
+  );
+
+  // BlossomHost locks official HTTPS origin
+  assert.throws(
+    () => parseBlossomHostApi(bhSource, htmlResult(JSON.stringify(payload), { finalUrl: "http://blossomhost.us/api/catalog" }), { baseRecord }),
+    /requires the official/
+  );
+  assert.equal(catalogUrlAllowed("http://blossomhost.us/api/catalog", bhSource), false);
+  assert.throws(
+    () => validateSafeFetchUrl("http://blossomhost.us/api/catalog", { initialUrl: bhSource.url, source: bhSource }),
+    /protocol downgrade/i
+  );
+
+  assert.throws(() => parseBlossomHostApi(bhSource, htmlResult("<html>", { finalUrl: bhSource.url }), { baseRecord }), /not JSON/);
+  assert.throws(() => parseBlossomHostApi(bhSource, htmlResult(JSON.stringify({ plans: [] }), { finalUrl: bhSource.url }), { baseRecord }), /schema changed/);
+  assert.throws(() => parseBlossomHostApi(bhSource, htmlResult(JSON.stringify(payload), { finalUrl: "https://blossomhost.us/" }), { baseRecord }), /requires the official/);
+});
+
+test("HKCloudX order page parses live stock counts, keeps stable IDs across sellouts, and excludes baremetal", () => {
+  const hkxSource = {
+    id: "catalog-hkcloudx",
+    providerId: "hkcloudx",
+    provider: "HKCloudX",
+    category: "vps",
+    adapter: "public_catalog",
+    catalogFormat: "hkcloudx",
+    url: "https://my.hkcloudx.com/order",
+    website: "https://hkcloudx.com/"
+  };
+  const inStockHtml = `
+    <ul class="plans">
+      <li class="plan">
+        <h3 class="plan__name">香港云主机 Intel-2H2G</h3>
+        <p class="plan__tag">Intel 铂金 · SSD 硬盘</p>
+        <p class="plan__price"><b>$4.00</b><span>/ 月付</span></p>
+        <ul class="plan__specs"><li>2 核 CPU 8259CL/8269CY</li><li>2 G 内存</li><li>40 G 硬盘</li><li>10 Mbps 带宽</li><li>流量不限</li></ul>
+        <p class="plan__stock">库存 6 台</p>
+        <a class="btn btn--primary plan__buy" href="/order/273">立即购买</a>
+      </li>
+      <li class="plan">
+        <h3 class="plan__name">美国独立服务器 双路金牌6138</h3>
+        <p class="plan__tag">独立服务器 · 自动装机</p>
+        <p class="plan__price"><b>$200.00</b><span>/ 月付</span></p>
+        <ul class="plan__specs"><li>40 核</li></ul>
+        <p class="plan__stock">库存 2 台</p>
+        <a class="btn btn--primary plan__buy" href="/order/287">立即购买</a>
+      </li>
+    </ul>`;
+  const soldOutHtml = inStockHtml
+    .replace('<p class="plan__stock">库存 6 台</p>', '<p class="plan__stock plan__stock--out">已售罄</p>')
+    .replace('<a class="btn btn--primary plan__buy" href="/order/273">立即购买</a>', '<span class="btn btn--ghost plan__buy is-disabled" aria-disabled="true">已售罄</span>');
+
+  const [open] = parseHkcloudxOrder(hkxSource, htmlResult(inStockHtml, { finalUrl: hkxSource.url }), { baseRecord });
+  const [sold] = parseHkcloudxOrder(hkxSource, htmlResult(soldOutHtml, { finalUrl: hkxSource.url }), { baseRecord });
+  assert.equal(open.id, sold.id);
+  assert.equal(open.region, "香港");
+  assert.equal(open.status, "available");
+  assert.equal(open.stockCount, 6);
+  assert.equal(open.price, "USD 4.00/月");
+  assert.equal(open.orderUrl, "https://my.hkcloudx.com/order/273");
+  assert.equal(sold.status, "unavailable");
+  assert.equal(sold.stockCount, 0);
+  assert.equal(sold.orderUrl, null);
+
+  // Exclude 独服 alias, reject malformed comma price ($4,50), keep ambiguous stock text unknown, lock HTTPS origin
+  const edgeHtml = `
+    <ul class="plans">
+      <li class="plan">
+        <h3 class="plan__name">香港独服 E5-2680</h3>
+        <p class="plan__tag">物理服务器</p>
+        <p class="plan__price"><b>$99.00</b><span>/ 月付</span></p>
+        <ul class="plan__specs"><li>16 核</li></ul>
+        <p class="plan__stock">库存 2 台</p>
+        <a class="btn plan__buy" href="/order/900">立即购买</a>
+      </li>
+      <li class="plan">
+        <h3 class="plan__name">香港云主机 待核验款</h3>
+        <p class="plan__tag">Intel 铂金</p>
+        <p class="plan__price"><b>$4.50</b><span>/ 月付</span></p>
+        <ul class="plan__specs"><li>2 核 CPU</li><li>2 G 内存</li><li>40 G 硬盘</li></ul>
+        <p class="plan__stock plan__stock--out">库存待核验</p>
+        <a class="btn plan__buy" href="/order/901">立即购买</a>
+      </li>
+    </ul>`;
+  const edgeRows = parseHkcloudxOrder(hkxSource, htmlResult(edgeHtml, { finalUrl: hkxSource.url }), { baseRecord });
+  assert.equal(edgeRows.length, 1);
+  assert.equal(edgeRows[0].name, "香港云主机 待核验款");
+  assert.equal(edgeRows[0].status, "unknown");
+  assert.equal(edgeRows[0].stockCount, null);
+  assert.equal(edgeRows[0].orderUrl, null);
+
+  const badPriceHtml = inStockHtml.replace("$4.00", "$4,50");
+  assert.throws(
+    () => parseHkcloudxOrder(hkxSource, htmlResult(badPriceHtml, { finalUrl: hkxSource.url }), { baseRecord }),
+    /price schema changed/
+  );
+  assert.throws(
+    () => parseHkcloudxOrder(hkxSource, htmlResult(inStockHtml, { finalUrl: "http://my.hkcloudx.com/order" }), { baseRecord }),
+    /requires the official/
+  );
+  assert.equal(catalogUrlAllowed("http://my.hkcloudx.com/order", hkxSource), false);
+  assert.throws(
+    () => validateSafeFetchUrl("http://my.hkcloudx.com/order", { initialUrl: hkxSource.url, source: hkxSource }),
+    /protocol downgrade/i
+  );
+});
+
+test("catalog parser handles negative stock sentinels, per-card starting-from pricing, non-numeric .qty labels, and scoped title/region rules", () => {
+  const goodlyHtml = `
+    <div id="products">
+      <div class="product clearfix" id="product21">
+        <header><span id="product21-name">美国双ISP-4837</span><span class="qty">154 可用</span></header>
+        <div class="product-desc"><p>原生IP，4837优化线路，双isp属性<br/>配置：1H1G<br/>系统盘：15GB<br/>带宽：1000Mbits<br/>流量：1T</p></div>
+        <footer><div class="product-pricing" id="product21-price">从开始<br/><span class="price">￥55.00元</span><br/>月缴</div>
+        <a href="/index.php?rp=/store/goodly-legacy-group-2/mei-guo-shuang-isp-4837" class="btn btn-success">立即购买</a></footer>
+      </div>
+      <div class="product clearfix" id="product22">
+        <header><span id="product22-name">美国双ISP-4837-固定价</span><span class="qty">12 可用</span></header>
+        <div class="product-desc"><p>配置：2H2G<br/>系统盘：30GB<br/>带宽：1000Mbits<br/>流量：2T</p></div>
+        <footer><div class="product-pricing" id="product22-price"><span class="price">￥88.00元</span><br/>月缴</div>
+        <a href="/index.php?rp=/store/goodly-legacy-group-2/mei-guo-shuang-isp-4837-fixed" class="btn btn-success">立即购买</a></footer>
+      </div>
+    </div>`;
+  const [gcStart, gcFixed] = parseCatalogPage(
+    { ...source, url: "https://goodlyclouds.com/cart.php", currency: "CNY" },
+    htmlResult(goodlyHtml, { finalUrl: "https://goodlyclouds.com/index.php?rp=/store/goodly-legacy-group-2" }),
+    { baseRecord }
+  );
+  assert.equal(gcStart.name, "美国双ISP-4837");
+  assert.equal(gcStart.category, "home");
+  assert.equal(gcStart.region, "美国");
+  assert.equal(gcStart.status, "available");
+  assert.equal(gcStart.stockCount, 154);
+  assert.match(gcStart.hardware, /1H1G/);
+  assert.match(gcStart.hardware, /系统盘：15GB/);
+  assert.equal(priceQuote(gcStart).baseOnly, true);
+  assert.equal(priceQuote(gcStart).monthly, null);
+  assert.equal(priceQuote(gcFixed).baseOnly, false);
+  assert.equal(priceQuote(gcFixed).monthly, 88);
+
+  // BuyVM: negative stock sentinel (-1 Available) stays unknown/null; per-card Starting from sets baseOnly without affecting fixed-price sibling
+  const buyvmHtml = `
+    <h1>New York - AMD RYZEN KVM</h1>
+    <div class="package" id="product3">
+      <h3 class="package-name">NY RYZEN KVM 2GB</h3>
+      <div class="package-price"><div class="package-starting-from">Starting from</div><div class="price">$5.00 USD<span class="price-cycle">/mo</span></div></div>
+      <ul><li>1 CPU Core</li><li>2048MB DDR4 RAM</li><li>40GB NVMe</li></ul>
+      <div class="package-footer"><a href="cart.php?a=add&pid=1414">Order Now</a><div class="package-qty">-1 Available</div></div>
+    </div>
+    <div class="package" id="product4">
+      <h3 class="package-name">NY RYZEN KVM 512MB</h3>
+      <div class="package-price"><div class="price">$2.00 USD<span class="price-cycle">/mo</span></div></div>
+      <ul><li>1 CPU Core</li><li>512MB DDR4 RAM</li><li>10GB NVMe</li></ul>
+      <div class="package-footer"><a href="cart.php?a=add&pid=1415">Order Now</a><div class="package-qty">3 Available</div></div>
+    </div>`;
+  const [nyNeg, nyFixed] = parseCatalogPage(
+    { ...source, id: "catalog-buyvm", providerId: "buyvm", url: "https://my.frantech.ca/cart.php?gid=38", currency: "USD" },
+    htmlResult(buyvmHtml, { finalUrl: "https://my.frantech.ca/cart.php?gid=38" }),
+    { baseRecord }
+  );
+  assert.equal(nyNeg.status, "unknown");
+  assert.equal(nyNeg.stockCount, null);
+  assert.equal(priceQuote(nyNeg).baseOnly, true);
+  assert.equal(priceQuote(nyNeg).monthly, null);
+  assert.equal(nyFixed.status, "available");
+  assert.equal(nyFixed.stockCount, 3);
+  assert.equal(priceQuote(nyFixed).baseOnly, false);
+  assert.equal(priceQuote(nyFixed).monthly, 2);
+
+  // Generic non-numeric .qty label must not mask an explicit 0 Available zero-stock line
+  const qtyLabelHtml = `<div class="package"><h3 class="package-title">Zero Stock Plan</h3><span class="qty">Quantity</span><span class="price">$8.00</span><span class="price-cycle">Monthly</span><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><p>0 Available</p><a href="/store/vps/zero-plan">Order Now</a></div>`;
+  const [zeroPlan] = parse(qtyLabelHtml);
+  assert.equal(zeroPlan.status, "unavailable");
+  assert.equal(zeroPlan.stockCount, 0);
+
+  // Split-line zero-stock fields (<dt>库存</dt><dd>0</dd> and 库存：<br>0) must stay unavailable/0 even with an order link
+  const dtZeroHtml = `<div class="package"><h3 class="package-title">Split DT Zero</h3><span class="price">$8.00</span><span class="price-cycle">Monthly</span><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><dl><dt>库存</dt><dd>0</dd></dl><a href="/store/vps/dt-zero">Order Now</a></div>`;
+  const [dtZero] = parse(dtZeroHtml);
+  assert.equal(dtZero.status, "unavailable");
+  assert.equal(dtZero.stockCount, 0);
+
+  const brZeroHtml = `<div class="package"><h3 class="package-title">Split BR Zero</h3><span class="price">$8.00</span><span class="price-cycle">Monthly</span><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><p>库存：<br>0</p><a href="/store/vps/br-zero">Order Now</a></div>`;
+  const [brZero] = parse(brZeroHtml);
+  assert.equal(brZero.status, "unavailable");
+  assert.equal(brZero.stockCount, 0);
+
+  const remainBrZeroHtml = `<div class="package"><h3 class="package-title">Remain BR Zero</h3><span class="price">$8.00</span><span class="price-cycle">Monthly</span><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><p>剩余库存：<br>0</p><a href="/store/vps/remain-zero">Order Now</a></div>`;
+  const [remainBrZero] = parse(remainBrZeroHtml);
+  assert.equal(remainBrZero.status, "unavailable");
+  assert.equal(remainBrZero.stockCount, 0);
+
+  const currentDtZeroHtml = `<div class="package"><h3 class="package-title">Current DT Zero</h3><span class="price">$8.00</span><span class="price-cycle">Monthly</span><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><dl><dt>当前库存</dt><dd>0 台</dd></dl><a href="/store/vps/current-zero">Order Now</a></div>`;
+  const [currentDtZero] = parse(currentDtZeroHtml);
+  assert.equal(currentDtZero.status, "unavailable");
+  assert.equal(currentDtZero.stockCount, 0);
+
+  // Non-product id="cpu-name" must not hijack plan title, and Riga LV must not map to US
+  const deCard = `<div class="package"><h3>Germany VPS</h3><span id="cpu-name">AMD EPYC</span><span class="price">$9.00</span><span class="price-cycle">Monthly</span><ul><li>2 vCPU</li><li>4 GB RAM</li></ul><a href="/store/de/epyc">Order</a></div>`;
+  const [de] = parse(deCard);
+  assert.equal(de.name, "Germany VPS");
+  assert.equal(de.region, "德国");
+
+  const rigaCard = `<div class="package"><h3 class="package-title">Riga, LV VPS</h3><span class="price">$9.00</span><span class="price-cycle">Monthly</span><ul><li>2 vCPU</li><li>4 GB RAM</li></ul><a href="/store/eu/riga">Order</a></div>`;
+  const [riga] = parse(rigaCard);
+  assert.equal(riga.region, null);
+
+  const [jpn] = parse(`<div class="package"><h3 class="package-title">🗻JPN.Pulse.Nano</h3><span class="price">$29.00</span><span class="price-cycle">Monthly</span><ul><li>40GB NVME SSD</li><li>1 vCPU</li></ul><a href="/store/jpn-pulse/jpnpulsenano">Order</a></div>`);
+  assert.equal(jpn.region, "日本");
+
+  const [lv] = parse(`<div class="package"><h3 class="package-title">LV RYZEN KVM 512MB</h3><span class="price">$3.00</span><span class="price-cycle">/mo</span><ul><li>1 CPU Core</li><li>512MB DDR4 RAM</li></ul><p>0 Available</p><a href="https://my.frantech.ca/cart.php?a=add&pid=1439">Order</a></div>`);
+  assert.equal(lv.region, "美国");
+
+  const [ch] = parse(`<div class="package"><h3 class="package-title">CH RYZEN KVM 512MB</h3><span class="price">$3.00</span><span class="price-cycle">/mo</span><ul><li>1 CPU Core</li><li>512MB DDR4 RAM</li></ul><p>2 Available</p><a href="https://my.frantech.ca/cart.php?a=add&pid=1440">Order</a></div>`);
+  assert.equal(ch.region, "瑞士");
+
+  assert.equal(isTrustedProviderUrl("https://my.frantech.ca/cart.php?a=add&pid=1439", "buyvm"), true);
 });

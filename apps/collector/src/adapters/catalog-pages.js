@@ -16,10 +16,10 @@ const EXPLICIT_CARD_LOCATION_RE =
   /(?:datacenter|data\s*center|server\s*location|location|机房|機房|数据中心|數據中心|位置|地区|地區|节点|節點)\s*[:：]\s*([^\n/|;；]+)/i;
 
 const pricePattern = /(?:US\$|CA\$|C\$|HK\$|NT\$|A\$|[¥￥$€£]|\b(?:USD|CNY|CAD|EUR|GBP|HKD|RMB)\b)\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*(?:€|£|元|USD\b|CNY\b|CAD\b|EUR\b|GBP\b|HKD\b)/i;
-const specsPattern = /\b(?:vCPUs?|vCores?|CPUs?|Cores?|RAM|Memory|Storage|DDR[345]|KVM|VDS|VPS|NVMe|SSD|HDD)\b|\d\s*(?:GB|MB|TB|G)[\s/]|内存|記憶體|云服务器|雲伺服器|虚拟服务器/i;
+const specsPattern = /\b(?:vCPUs?|vCores?|CPUs?|Cores?|RAM|Memory|Storage|DDR[345]|KVM|VDS|VPS|NVMe|SSD|HDD)\b|\b\d+\s*H\s*\d+\s*G\b|\d\s*(?:GB|MB|TB|G)[\s/]|内存|記憶體|系统盘|云服务器|雲伺服器|虚拟服务器/i;
 const excludedPattern = /独立服务器|獨立伺服器|独服|獨服|裸金属|bare\s*metal|dedicated\s*server|\b(?:[A-Z]{3}\.Forge\.[A-Za-z0-9]+|bms\.[a-z0-9]+)\b|域名注册|域名註冊|domain\s*registration|reseller\s*hosting|shared\s*hosting|cpanel\s*hosting|SSL\s*certificates/i;
 const nonProductNamePattern = /^(?:Additional Services|Simple pricing|Popular Plans|Configuration|VPS Plans & Pricing)$/i;
-const hardwarePattern = /\d+\s*(?:[x×*]\s*)?(?:vCPUs?|vCores?|CPUs?|Cores?\b|核)|(?:CPU|内存|RAM|Memory)\s*[:：]?\s*\d+|\d+\s*(?:GB|MB|G)\s*(?:RAM|Memory|DDR|内存)|\d+\s*(?:GB|MB)\s+(?:Memory|内存)/i;
+const hardwarePattern = /\d+\s*(?:[x×*]\s*)?(?:vCPUs?|vCores?|CPUs?|Cores?\b|核)|\b\d+\s*H\s*\d+\s*G\b|(?:CPU|内存|RAM|Memory)\s*[:：]?\s*\d+|\d+\s*(?:GB|MB|G)\s*(?:RAM|Memory|DDR|内存)|\d+\s*(?:GB|MB)\s+(?:Memory|内存)/i;
 const orderPattern = /订购|訂購|购买|購買|立即开通|部署|選購|Order|Buy|Purchase|Deploy|Configure|Get started/i;
 const cardSelector = ".package, .product, .product-card, .card-product, .fh-product-card, .pricing-card, .pricing-box, .pricing-plan, .plan, .plan-card, .price-box, #products .card, [data-product-id], [itemtype*='Product']";
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
@@ -41,6 +41,7 @@ export function cleanPublicUrl(href, base, { preserveOrderRoute = false } = {}) 
 export function catalogUrlAllowed(url, source) {
   const target = new URL(url);
   const original = new URL(source.url);
+  if (original.protocol === "https:" && target.protocol !== "https:") return false;
   const baseHost = original.hostname.replace(/^(?:www|my|billing|store|client|clients|portal|app|console|account|buy|cloud)\./, "");
   return target.hostname === baseHost || target.hostname.endsWith(`.${baseHost}`) || (source.allowedOrigins ?? []).includes(target.origin);
 }
@@ -135,7 +136,8 @@ function regionFrom(rawValue) {
     ["台湾", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|Taipei|Taiwan|Changhua|Miaoli|Taichung|\bTPE\d*\b|\bTW\b|\bTWG\d*\b|\bTWPX\b|\bHiNet\b|\bSeedNet\b|\bAPOL\b|\bKbro\b/i],
     ["日本", /日本|东京|東京|大阪|Tokyo|Osaka|Japan|\bJPN\d*\b|\bJP\b|\bTYO\d*\b|\bNRT\d*\b|\bKIX\d*\b|\bOSA\d*\b/i],
     ["新加坡", /新加坡|Singapore|\bSIN\b|\bSGP\b|\bSG\b/i],
-    ["美国", /美国|美國|洛杉矶|洛杉磯|圣何塞|聖荷西|西雅图|西雅圖|达拉斯|達拉斯|凤凰城|鳳凰城|纽约|紐約|芝加哥|硅谷|迈阿密|阿什本|盐湖城|堪萨斯|夏威夷|加州|美西|美东|Los[- ]?Angeles|San[- ]?Jose|Seattle|Dallas|Phoenix|New[- ]?York|United[- ]?States|New[- ]?Jersey|Manassas|Miami|Ashburn|Irvine|Odessa|Hawaii|Washington,?\s+D\.?C\.?|\bUSA?\b|\bLAX\d*\b|\bSJC\d*\b|\bWDC\b|(?:^|[\s/\-_])LA(?:$|[\s/\-_0-9])/i],
+    ["美国", /美国|美國|洛杉矶|洛杉磯|圣何塞|聖荷西|西雅图|西雅圖|达拉斯|達拉斯|凤凰城|鳳凰城|纽约|紐約|芝加哥|硅谷|迈阿密|拉斯维加斯|阿什本|盐湖城|堪萨斯|夏威夷|加州|美西|美东|Los[- ]?Angeles|San[- ]?Jose|Seattle|Dallas|Phoenix|New[- ]?York|Las[- ]?Vegas|United[- ]?States|New[- ]?Jersey|Manassas|Miami|Ashburn|Irvine|Odessa|Hawaii|Washington,?\s+D\.?C\.?|\bUSA?\b|\b(?:LV|MIA|NY)\s+(?:RYZEN\s+)?KVM\b|\bLAX\d*\b|\bSJC\d*\b|\bWDC\b|(?:^|[\s/\-_])LA(?:$|[\s/\-_0-9])/i],
+    ["瑞士", /Switzerland|Zurich|Geneva|瑞士|苏黎世|\bZRH\b|\bCH\s+(?:RYZEN\s+)?KVM\b/i],
     ["英国", /英国|英國|伦敦|倫敦|考文垂|纽卡斯尔|曼彻斯特|London|Coventry|Newcastle|Manchester|Britain|England|United[- ]?Kingdom|\bUK\b|\bLON\d*\b|\bLHR\d*\b|[?&]region=gb\b|^GB$/i],
     ["德国", /德国|德國|法兰克福|法蘭克福|柏林|纽伦堡|Germany|Frankfurt|Berlin|Nuremberg|\bDE\b|\bFRA\d*\b/i],
     ["荷兰", /荷兰|荷蘭|阿姆斯特丹|Netherlands|Amsterdam|\bAMS\d*\b/i],
@@ -258,32 +260,67 @@ export function parseCatalogPage(source, result, helpers) {
     const value = clean(lines.join(" "));
     const configurable = source.configurableFamilies === true && /\b(?:VPS|VDS|KVM)\b/i.test(value) && /配置自由选择|自选配置|自選配置|configurable/i.test(value);
     if ((!hardwarePattern.test(value) && !configurable) || value.length > 4000) continue;
-    const nameNode = [source.nameSelector, ".package-title", ".product-title", ".product-name", ".plan-name", ".aether-plan-title", "[itemprop='name']", "h2", "h3", "h4", "h5"].filter(Boolean).map((selector) => node.querySelector(selector)).find((n) => n && !pricePattern.test(clean(n.text)) && !/^\d+(\.\d+)?$/.test(clean(n.text)));
-    let name = clean(nameNode?.text || node.querySelector("td")?.text || lines.find((line) => !/^(?:\d+\s*(?:可用|Available)|Sold Out|缺货中)/i.test(line)));
-    name = name.replace(/^(?:Sold Out|缺货中)\s*/i, "").replace(/\s*\d+\s*(?:Available|可用)\s*$/i, "").trim();
+    const nameNode = [source.nameSelector, ".package-title", ".product-title", ".product-name", ".plan-name", ".aether-plan-title", "[id^='product'][id$='-name']", "[itemprop='name']", "h2", "h3", "h4", "h5"].filter(Boolean).map((selector) => node.querySelector(selector)).find((n) => n && !pricePattern.test(clean(n.text)) && !/^\d+(\.\d+)?$/.test(clean(n.text)));
+    let name = clean(nameNode?.text || node.querySelector("td")?.text || lines.find((line) => !/^(?:[+-]?\d+\s*(?:可用|Available)|Sold Out|缺货中)/i.test(line)));
+    name = name.replace(/^(?:Sold Out|缺货中)\s*/i, "").replace(/\s*[+-]?\d+\s*(?:Available|可用)\s*$/i, "").trim();
     if (!name || name.length > 140 || nonProductNamePattern.test(name) || /[?？]$/.test(name) || pricePattern.test(name) || /^(?:News|place new order|choose your plan|全方位解决方案|购买产品|ESTIMATE|Order Summary)/i.test(name) || excludedPattern.test(name) || (excludedPattern.test(`${pageTitle} ${source.pageLabel || ""}`) && !/\b(?:VPS|VDS|KVM)\b/i.test(name))) continue;
     const priceNode = [source.priceSelector, ".price-ammount", ".price-amount", ".price-cls", ".price", ".package-price", ".product-price", ".pricing-price"].filter(Boolean).map((selector) => node.querySelector(selector)).find(Boolean);
+    const priceContainer = [source.priceSelector, ".package-price", ".product-pricing", ".product-price", ".pricing-price", ".price-box", "[id^='product'][id$='-price']"].filter(Boolean).map((selector) => node.querySelector(selector)).find(Boolean) || priceNode;
     const priceText = clean(`${source.priceSelector && source.currency ? `${source.currency} ` : ""}${priceNode?.text ?? ""}`);
     const priceMatch = (pricePattern.test(priceText) ? priceText : value).match(pricePattern);
     if (!priceMatch) continue;
     const numeric = priceMatch[0].match(/[0-9][0-9,.]*/)?.[0] ?? "";
     const amount = parseLocalizedAmount(numeric);
     if (!Number.isFinite(amount) || amount <= 0) continue;
+    const priceContainerText = clean(priceContainer?.text ?? "");
+    const priceMatchIdx = value.indexOf(priceMatch[0]);
+    const beforePrice = priceMatchIdx >= 0 ? value.slice(Math.max(0, priceMatchIdx - 24), priceMatchIdx) : "";
+    const startingFrom =
+      /(?:starting\s+(?:from|at)|(?:^|\s)from(?=\s*(?:US\$|CA\$|C\$|HK\$|NT\$|A\$|[¥￥$€£]|\d|\b(?:USD|CNY|CAD|EUR|GBP|HKD|RMB)\b))|从开始|起步价?|起价|(?:\d|元|\/\s*(?:月|年|季))\s*起(?:\s|$))/i.test(priceContainerText) ||
+      /(?:starting\s+(?:from|at)|(?:^|\s)from|从开始|起步价?|起价)\s*$/i.test(beforePrice);
     const cycleNode = clean(node.querySelector(source.cycleSelector || ".price-cycle, .cycle, .billing-cycle, .price-period, .text-small.text-muted")?.text);
     const priceNote = source.priceNoteSelector ? clean(node.querySelector(source.priceNoteSelector)?.text) : "";
     const nearPrice = value.slice(value.indexOf(priceMatch[0]), value.indexOf(priceMatch[0]) + priceMatch[0].length + 55);
     const period = cycleNode || (nearPrice.match(/(?:\/\s*(?:mo(?:nth)?|yr|year|月|年|季|小时|hour)|per\s+(?:month|year|hour)|monthly|quarterly|annually|yearly|每月|每年|每季|月付|月缴|月繳|年付|年缴|季付)/i)?.[0] ?? "");
     const orders = orderLinks(node, documentBase);
     const order = orders.find((a) => !a.node.hasAttribute("disabled") && a.node.getAttribute("aria-disabled") !== "true" && !a.node.classList.contains("disabled"));
+    const stockQtyRe = /(?:库存|庫存)\s*[:：]?\s*([+-]?\d+)|(?<![\d.])([+-]?\d+)\s*(?:可用|Available\b|in stock\b)/i;
+    const qtyNodeMatch = node
+      .querySelectorAll(".qty, .package-qty, .stock")
+      .map((el) => clean(el.text).match(stockQtyRe))
+      .find(Boolean);
+    const lineStockMatch = qtyNodeMatch || lines.map((line) => line.match(stockQtyRe)).find(Boolean);
     const soldOut = /Sold Out|Out of Stock|售罄|已售完|缺货|無庫存|无库存/i.test(value);
-    const stock = value.match(/(?:库存|庫存)\s*[:：]?\s*(\d+)|(\d+)\s*(?:可用|Available\b|in stock\b)/i);
-    const count = soldOut ? 0 : stock ? Number(stock[1] ?? stock[2]) : null;
+    let parsedStock = lineStockMatch ? Number(lineStockMatch[1] ?? lineStockMatch[2]) : null;
+    if (parsedStock === null) {
+      for (let i = 0; i < lines.length - 1; i += 1) {
+        const cur = lines[i];
+        const next = lines[i + 1];
+        if (/(?:库存|庫存)(?:数量|數量|余量|餘量)?\s*[:：]?$/i.test(cur)) {
+          const m = next.match(/^([+-]?\d+)(?:\s*(?:可用|台|件|个|個))?$/i);
+          if (m) {
+            parsedStock = Number(m[1]);
+            break;
+          }
+        }
+        if (/^(?:可用|Available\b|in stock\b)$/i.test(next)) {
+          const m = cur.match(/^([+-]?\d+)$/);
+          if (m) {
+            parsedStock = Number(m[1]);
+            break;
+          }
+        }
+      }
+    }
+    const negativeStockSentinel = parsedStock !== null && parsedStock < 0;
+    const count = negativeStockSentinel ? null : soldOut ? 0 : parsedStock;
     const specificOrder = !source.sharedOrderEntry && order && /(?:pid=|product_id=|plan_id=|\/(?:store|products|cart)\/[^/]+\/[^/?#]+|\/order\/[^/?#]+|\/configure\/[^/?#]+)/i.test(order.url.split("#")[0]);
     if (configurable && !specificOrder) continue;
     const isRootHomepageTeaser =
       source.discover !== false &&
       !specificOrder &&
       !soldOut &&
+      !negativeStockSentinel &&
       count === null &&
       (() => {
         try {
@@ -295,11 +332,11 @@ export function parseCatalogPage(source, result, helpers) {
         }
       })();
     if (isRootHomepageTeaser) continue;
-    const status = soldOut || count === 0 ? "unavailable" : (count > 0 || specificOrder) ? "available" : "unknown";
+    const status = negativeStockSentinel ? "unknown" : soldOut || count === 0 ? "unavailable" : (count > 0 || specificOrder) ? "available" : "unknown";
     const features = node.querySelectorAll("li, .package-features div, .product-features div").map((n) => clean(n.text)).filter((x) => specsPattern.test(x) || /流量|带宽|頻寬|\b(?:transfer|traffic|bandwidth|IPv[46]|Gbps|Mbps)\b/i.test(x));
     const cellFeatures = node.tagName === "TR" ? node.querySelectorAll("td").slice(1).map((n) => clean(n.text)).filter((x) => specsPattern.test(x) || /Gbps|Mbps|IPv[46]/i.test(x)) : [];
     const specs = [...new Set([...features, ...cellFeatures, ...lines.filter((x) => specsPattern.test(x) || /Gbps|Mbps|流量|带宽/i.test(x))])].filter((x) => x.length < 180);
-    const hardware = specs.filter((x) => /v?CPUs?|vCores?|Cores?\b|RAM|Memory|DDR|SSD|NVMe|HDD|Storage|内存|記憶體|硬盘|磁碟|核心/i.test(x)).slice(0,5).join(" / ");
+    const hardware = specs.filter((x) => /v?CPUs?|vCores?|Cores?\b|RAM|Memory|DDR|SSD|NVMe|HDD|Storage|内存|記憶體|硬盘|系统盘|磁碟|核心|\b\d+\s*H\s*\d+\s*G\b/i.test(x)).slice(0,5).join(" / ");
     const bandwidth = specs.filter((x) => /流量|带宽|頻寬|transfer|traffic|bandwidth|IPv[46]|Gbps|Mbps/i.test(x)).slice(0,3).join(" / ");
     const bodyValue = clean(lines.filter((line) => line !== name).join(" "));
     const bodyRoutes = extractRouteClausesFromText(bodyValue);
@@ -349,11 +386,11 @@ export function parseCatalogPage(source, result, helpers) {
       route: routes || null,
       hardware: hardware || null, bandwidth: bandwidth || null,
       note: `官方产品页信息；${priceNote ? `${priceNote}；` : ""}购买前请确认当前库存与计费周期`,
-      price: `${configurable ? "起价 " : ""}${priceMatch[0]}${period ? ` ${period}` : ""}`, priceValue: amount, currency: source.currency || null,
-      status, statusLabel: status === "available" ? (count !== null ? `库存 ${count}` : "可订购入口") : status === "unavailable" ? "不可订购" : "库存未公开",
+      price: `${configurable || startingFrom ? "起价 " : ""}${priceMatch[0]}${period ? ` ${period}` : ""}`, priceValue: amount, currency: source.currency || null,
+      status, statusLabel: status === "available" ? (count !== null ? `库存 ${count}` : "可订购入口") : status === "unavailable" ? "不可订购" : negativeStockSentinel ? "库存待核验" : "库存未公开",
       stockCount: count, orderUrl: order?.url || (count > 0 ? base : null),
-      evidence: `Official catalog page; stock=${count ?? "not stated"}; order=${specificOrder ? "yes" : "not product-specific"}`,
-      raw: { catalogPage: base, name, priceText: priceMatch[0], billingCycle: period || null, ...(configurable ? { configurable: true } : {}) }
+      evidence: `Official catalog page; stock=${negativeStockSentinel ? `negative-sentinel(${parsedStock})` : (count ?? "not stated")}; order=${specificOrder ? "yes" : "not product-specific"}`,
+      raw: { catalogPage: base, name, priceText: priceMatch[0], billingCycle: period || null, ...(configurable ? { configurable: true } : {}), ...(startingFrom ? { startingFrom: true } : {}) }
     }));
   }
   return [...new Map(records.map((record) => [record.id, record])).values()];

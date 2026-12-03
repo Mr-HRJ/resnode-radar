@@ -71,14 +71,14 @@ import {
   validateSafeFetchDestination
 } from "../src/transport/safe-fetch.js";
 
-test("all 161 configured sources (7 adapters x 34 catalogFormats) map cleanly in registry", () => {
+test("all 161 configured sources (7 adapters x 36 catalogFormats) map cleanly in registry", () => {
   const sources = JSON.parse(
     readFileSync(new URL("../config/sources.json", import.meta.url), "utf8")
   );
   const report = verifySourcesCoverage(sources);
   assert.equal(report.sourceCount, 161);
   assert.equal(report.adapters.length, 7);
-  assert.equal(report.catalogFormats.length, 34);
+  assert.equal(report.catalogFormats.length, 36);
 });
 
 test("OriginPacer guarantees strict >= intervalMs spacing after delayed wakeup and skips aborted waiters", async () => {

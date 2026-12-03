@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parse } from "node-html-parser";
 import {
   extractRouteClausesFromText,
@@ -276,4 +277,292 @@ export function parseJdidcApi(source, result, { baseRecord }) {
     }
   }
   return [...new Map(records.map((r) => [r.id, r])).values()];
+}
+
+const blossomTermLabels = { 1: "月", 3: "季", 6: "半年", 12: "年" };
+
+export function parseBlossomHostApi(source, result, { baseRecord }) {
+  const pageUrl = result.finalUrl || source.url;
+  const page = new URL(pageUrl);
+  if (!["https://blossomhost.us", "https://www.blossomhost.us"].includes(page.origin) || page.pathname !== "/api/catalog") {
+    throw new Error("BlossomHost parser requires the official https://blossomhost.us/api/catalog endpoint");
+  }
+  let payload;
+  try {
+    payload = JSON.parse(result.html);
+  } catch {
+    throw new Error("BlossomHost public catalog API response is not JSON");
+  }
+  if (!Array.isArray(payload?.plans) || payload.plans.length === 0) {
+    throw new Error("BlossomHost public catalog API schema changed: plans missing");
+  }
+  const seen = new Set();
+  const records = [];
+  for (const plan of payload.plans) {
+    if (!plan || typeof plan !== "object" || typeof plan.physical !== "boolean") {
+      throw new Error("BlossomHost public catalog API schema changed: invalid plan object");
+    }
+    if (plan.physical === true || plan.family !== "isp") continue;
+    const key = parseStrictScalarId(plan.key);
+    const name = typeof plan.name === "string" ? clean(plan.name) : "";
+    const location = typeof plan.location === "string" ? clean(plan.location) : "";
+    const carrier = typeof plan.carrier === "string" ? clean(plan.carrier) : "";
+    const vcpu = parseStrictInt(plan.vcpu);
+    const ramGb = parseStrictFiniteNumber(plan.ram_gb);
+    const diskGb = parseStrictFiniteNumber(plan.disk_gb);
+    const hddGb = plan.hdd_gb == null ? 0 : parseStrictFiniteNumber(plan.hdd_gb);
+    const transferGb = parseStrictFiniteNumber(plan.transfer_gb);
+    if (
+      !key ||
+      seen.has(key) ||
+      !name ||
+      !location ||
+      !carrier ||
+      vcpu === null ||
+      vcpu <= 0 ||
+      ramGb === null ||
+      ramGb <= 0 ||
+      diskGb === null ||
+      diskGb <= 0 ||
+      hddGb === null ||
+      hddGb < 0 ||
+      transferGb === null ||
+      transferGb <= 0 ||
+      typeof plan.in_stock !== "boolean" ||
+      typeof plan.coming_soon !== "boolean" ||
+      !plan.term_prices ||
+      typeof plan.term_prices !== "object" ||
+      Array.isArray(plan.term_prices)
+    ) {
+      throw new Error(`BlossomHost public catalog API schema changed: plan ${String(plan.key ?? "?")}`);
+    }
+    seen.add(key);
+
+    const declaredTerms = Object.keys(plan.term_prices)
+      .map((k) => (/^[1-9]\d*$/.test(k) ? Number(k) : NaN))
+      .filter((n) => Number.isSafeInteger(n) && n > 0)
+      .sort((a, b) => a - b);
+    if (declaredTerms.length === 0) {
+      throw new Error(`BlossomHost public catalog API schema changed: missing term_prices for ${key}`);
+    }
+    const minTerm = declaredTerms[0];
+    const amount = parseStrictFiniteNumber(plan.term_prices[String(minTerm)]);
+    if (amount === null || amount <= 0) {
+      throw new Error(`BlossomHost public catalog API schema changed: invalid min term price for ${key}`);
+    }
+    const cycleLabel = blossomTermLabels[minTerm] || `${minTerm}个月`;
+
+    const rawStock = plan.stock_count == null ? null : parseStrictInt(plan.stock_count);
+    if (plan.stock_count != null && (rawStock === null || rawStock < 0)) {
+      throw new Error(`BlossomHost public catalog API schema changed: invalid stock_count for ${key}`);
+    }
+    const hasPreorder = Boolean(plan.preorder && typeof plan.preorder === "object");
+    const availStatus = typeof plan.availability_status === "string" ? clean(plan.availability_status) : "";
+    const fulfillment = typeof plan.fulfillment === "string" ? clean(plan.fulfillment).toLowerCase() : "";
+    const preorderClosed =
+      hasPreorder &&
+      (availStatus === "preorder_closed" ||
+        plan.preorder.available === false ||
+        plan.preorder.remaining === 0);
+    let status;
+    let statusLabel;
+    let stockCount;
+    if (hasPreorder) {
+      status = "unknown";
+      statusLabel = "预售待交付";
+      stockCount = null;
+    } else if (availStatus === "checking") {
+      status = "unknown";
+      statusLabel = "库存核验中";
+      stockCount = null;
+    } else if (availStatus === "reserved" || plan.queue_required === true) {
+      status = "unknown";
+      statusLabel = "排队候选";
+      stockCount = null;
+    } else if (plan.coming_soon) {
+      status = "unavailable";
+      statusLabel = "即将上线";
+      stockCount = 0;
+    } else if (!plan.in_stock || availStatus === "sold_out" || rawStock === 0) {
+      status = "unavailable";
+      statusLabel = "已售罄";
+      stockCount = 0;
+    } else if (
+      availStatus === "available" &&
+      plan.in_stock === true &&
+      fulfillment === "automatic" &&
+      plan.queue_required === false &&
+      rawStock !== null &&
+      Number.isSafeInteger(rawStock) &&
+      rawStock > 0
+    ) {
+      status = "available";
+      stockCount = rawStock;
+      statusLabel = `库存 ${stockCount}`;
+    } else {
+      status = "unknown";
+      statusLabel = "库存待核验";
+      stockCount = null;
+    }
+
+    const primaryStorage = typeof plan.storage_label === "string" ? clean(plan.storage_label.split("+")[0]) : "";
+    const mediaMatch = primaryStorage.match(/\b(NVMe|SSD|HDD)\b/i);
+    const diskKind = mediaMatch
+      ? mediaMatch[1].toLowerCase() === "nvme"
+        ? "NVMe"
+        : mediaMatch[1].toUpperCase()
+      : "";
+    const diskText = `${diskGb} GB${diskKind ? ` ${diskKind}` : ""}${hddGb > 0 ? ` + ${hddGb} GB HDD` : ""}`;
+    const networkLabel = typeof plan.network_label === "string" ? clean(plan.network_label) : "";
+    const linuxImage = Array.isArray(plan.os_images)
+      ? plan.os_images.find((o) => o?.key === "ubuntu-22") || plan.os_images.find((o) => o?.kind === "linux") || plan.os_images[0]
+      : null;
+    const osQuery = linuxImage?.key ? `&os=${encodeURIComponent(String(linuxImage.key))}` : "";
+    const orderUrl = `https://blossomhost.us/#/buy/${encodeURIComponent(key)}?term=${minTerm}${osQuery}`;
+    const preorderNotice =
+      hasPreorder && typeof plan.preorder?.notice === "string" ? clean(plan.preorder.notice) : null;
+    const note = hasPreorder
+      ? [preorderNotice || "官方预售套餐，尚未交付现货。", preorderClosed ? "当前预售名额已关闭。" : null]
+          .filter(Boolean)
+          .join(" ")
+      : fulfillment === "automatic"
+        ? "官方公开 ISP 目录接口；自动交付美国原生 ISP IPv4。"
+        : fulfillment === "manual"
+          ? "官方公开 ISP 目录接口；人工交付套餐，请以官网交付说明为准。"
+          : "官方公开 ISP 目录接口；交付方式与实时库存请以官网下单页为准。";
+
+    records.push(
+      baseRecord(source, result, {
+        id: `${source.id}:plan:${key}`,
+        sourceUrl: "https://blossomhost.us/",
+        name: `${name} · ${location} (${carrier})`,
+        category: "home",
+        region: "美国",
+        route: carrier,
+        hardware: `${vcpu} vCPU / ${ramGb} GB RAM / ${diskText}`,
+        bandwidth: [networkLabel || (plan.bandwidth_gbps ? `${plan.bandwidth_gbps} Gbps` : null), `${transferGb} GB/月`].filter(Boolean).join(" / "),
+        price: `USD ${amount.toFixed(2)}/${cycleLabel}`,
+        priceValue: amount,
+        currency: "USD",
+        status,
+        statusLabel,
+        stockCount,
+        orderUrl: status === "available" || (status === "unknown" && (!hasPreorder || !preorderClosed)) ? orderUrl : null,
+        note,
+        evidence: `Official BlossomHost /api/catalog; key=${key}; availability_status=${availStatus}; fulfillment=${fulfillment || "unspecified"}; queue_required=${String(plan.queue_required ?? "unspecified")}; in_stock=${plan.in_stock}; stock_count=${rawStock ?? "not stated"}; preorder=${hasPreorder}`,
+        raw: {
+          key,
+          offerKey: plan.offer_key ?? null,
+          location,
+          carrier,
+          minTermMonths: minTerm,
+          availabilityStatus: availStatus,
+          fulfillment: fulfillment || null,
+          preorder: hasPreorder,
+          preorderClosed
+        }
+      })
+    );
+  }
+  if (!records.length) {
+    throw new Error("BlossomHost public catalog API returned no ISP plans");
+  }
+  return records;
+}
+
+export function parseHkcloudxOrder(source, result, { baseRecord }) {
+  const pageUrl = result.finalUrl || source.url;
+  const page = new URL(pageUrl);
+  if (page.origin !== "https://my.hkcloudx.com" || page.pathname !== "/order") {
+    throw new Error("HKCloudX parser requires the official https://my.hkcloudx.com/order storefront");
+  }
+  const root = parse(result.html);
+  const cards = root.querySelectorAll("li.plan");
+  if (!cards.length) {
+    throw new Error("HKCloudX public order page schema changed: plan cards missing");
+  }
+  const seenNames = new Set();
+  const records = [];
+  for (const card of cards) {
+    const name = clean(card.querySelector(".plan__name")?.text);
+    const tag = clean(card.querySelector(".plan__tag")?.text);
+    if (!name) {
+      throw new Error("HKCloudX public order page schema changed: plan name missing");
+    }
+    if (/独立服务器|獨立伺服器|独服|獨服|站群服务器|宿主机|物理机|物理服务器|裸金属|dedicated\s*server|bare\s*metal/i.test(`${name} ${tag}`)) continue;
+    if (seenNames.has(name)) {
+      throw new Error(`HKCloudX duplicate plan name: ${name}`);
+    }
+    seenNames.add(name);
+
+    const priceRaw = clean(card.querySelector(".plan__price")?.text);
+    const priceMatch = priceRaw.match(/^\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*\/\s*(月付|年付|季付)$/);
+    if (!priceMatch) {
+      throw new Error(`HKCloudX price schema changed on ${name}: ${priceRaw}`);
+    }
+    const amount = Number(priceMatch[1].replace(/,/g, ""));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error(`HKCloudX invalid price on ${name}`);
+    }
+    const cycleMap = { 月付: "月", 季付: "季", 年付: "年" };
+    const cycleLabel = cycleMap[priceMatch[2]];
+
+    const specs = card.querySelectorAll(".plan__specs li").map((li) => clean(li.text)).filter(Boolean);
+    const hardware = specs.filter((s) => /CPU|核|内存|硬盘|SSD|NVMe/i.test(s)).join(" / ") || null;
+    const bandwidth = specs.filter((s) => /带宽|流量|Mbps|Gbps|IP/i.test(s)).join(" / ") || null;
+
+    const stockText = clean(card.querySelector(".plan__stock")?.text);
+    if (!stockText) {
+      throw new Error(`HKCloudX stock schema changed on ${name}: empty stock`);
+    }
+    const explicitSoldOut = /^(?:已售罄|售罄|已售完|缺货|无库存|無庫存|无货|Sold Out|Out of Stock)$/i.test(stockText);
+    const stockMatch = stockText.match(/^库存\s*(\d+)\s*台$/);
+    const parsedQty = stockMatch ? Number(stockMatch[1]) : null;
+    const buyHref = card.querySelector("a.plan__buy[href]")?.getAttribute("href");
+    let orderUrl = null;
+    if (!explicitSoldOut && parsedQty !== null && parsedQty > 0 && buyHref) {
+      const resolved = new URL(buyHref, pageUrl);
+      if (resolved.origin !== "https://my.hkcloudx.com" || !/^\/order\/\d+$/.test(resolved.pathname)) {
+        throw new Error(`HKCloudX unexpected order link on ${name}: ${buyHref}`);
+      }
+      orderUrl = resolved.href;
+    }
+    const status =
+      explicitSoldOut || parsedQty === 0
+        ? "unavailable"
+        : parsedQty !== null && parsedQty > 0 && orderUrl
+          ? "available"
+          : "unknown";
+    const stockCount = status === "unavailable" ? 0 : status === "available" ? parsedQty : null;
+    const region = /香港/i.test(name) ? "香港" : /美国/i.test(name) ? "美国" : null;
+    const route = /CloudFlare/i.test(`${name} ${tag}`) ? "Cloudflare 高防" : null;
+    const idHash = createHash("sha256").update(name).digest("hex").slice(0, 16);
+
+    records.push(
+      baseRecord(source, result, {
+        id: `${source.id}:plan:${idHash}`,
+        sourceUrl: pageUrl,
+        name,
+        category: "vps",
+        region,
+        route,
+        hardware,
+        bandwidth,
+        price: `USD ${amount.toFixed(2)}/${cycleLabel}`,
+        priceValue: amount,
+        currency: "USD",
+        status,
+        statusLabel: status === "unavailable" ? "已售罄" : status === "available" ? `库存 ${stockCount}` : "库存待核验",
+        stockCount,
+        orderUrl: status === "available" ? orderUrl : null,
+        note: tag ? `官方公开订购目录（${tag}）。` : "官方公开订购目录。",
+        evidence: `Official HKCloudX order catalog; stockText=${stockText}; orderUrl=${Boolean(orderUrl)}`,
+        raw: { name, tag: tag || null, stockText }
+      })
+    );
+  }
+  if (!records.length) {
+    throw new Error("HKCloudX public order page returned no VPS plans");
+  }
+  return records;
 }

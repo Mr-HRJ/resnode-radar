@@ -1,4 +1,4 @@
-import { parseCatalogApi, parseJdidcApi, parseNodeMach } from "./catalog-api.js";
+import { parseCatalogApi, parseJdidcApi, parseNodeMach, parseBlossomHostApi, parseHkcloudxOrder } from "./catalog-api.js";
 import { parseMarketingCatalog } from "./marketing-catalogs.js";
 import { parseAdditionalCatalog } from "./additional-catalogs.js";
 import { parseDynamicCatalog } from "./dynamic-catalogs.js";
@@ -74,7 +74,9 @@ export async function monitorPublicCatalog(source, helpers) {
         : source.catalogFormat === "usvps24" ? parseUsvps24(source, result, helpers)
         : source.catalogFormat === "nodemach" ? parseNodeMach(source, result, helpers)
           : source.catalogFormat === "jdidc" ? parseJdidcApi(source, result, helpers)
-            : ["miraigrid", "100tb"].includes(source.catalogFormat) ? parseCatalogApi(source, result, helpers)
+            : source.catalogFormat === "blossomhost" ? parseBlossomHostApi(source, result, helpers)
+              : source.catalogFormat === "hkcloudx" ? parseHkcloudxOrder(source, result, helpers)
+                : ["miraigrid", "100tb"].includes(source.catalogFormat) ? parseCatalogApi(source, result, helpers)
               : source.catalogFormat === "greencloud" ? parseGreenCloudCatalog(source, result, helpers)
                 : ["evoxt", "vps"].includes(source.catalogFormat) ? parseMarketingCatalog(source, result, helpers)
                   : ["zgovps", "berohost", "spartan", "nosla", "bwh"].includes(source.catalogFormat) ? parseAdditionalCatalog(source, result, helpers)

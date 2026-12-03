@@ -262,8 +262,30 @@ export function validateSafeFetchUrl(
   }
 
   const targetHost = stripHostBrackets(target.hostname);
-  const initialHost = initialUrl ? stripHostBrackets(new URL(initialUrl).hostname) : targetHost;
+  const initialParsed = initialUrl ? new URL(initialUrl) : null;
+  const sourceParsed = (() => {
+    if (!source?.url) return null;
+    try {
+      return new URL(source.url);
+    } catch {
+      return null;
+    }
+  })();
+  const initialHost = initialParsed ? stripHostBrackets(initialParsed.hostname) : targetHost;
   const initialIsLoopback = Boolean(allowLoopback && isLoopbackHost(initialHost));
+
+  const enforceHttpsOrigin =
+    source?.strictHttpsOrigin === true ||
+    source?.adapter === "public_catalog" ||
+    ["vmiss", "blossomhost", "hkcloudx"].includes(source?.catalogFormat);
+  if (
+    enforceHttpsOrigin &&
+    !initialIsLoopback &&
+    (initialParsed?.protocol === "https:" || (!initialParsed && sourceParsed?.protocol === "https:")) &&
+    target.protocol !== "https:"
+  ) {
+    throw new Error(`Refused insecure protocol downgrade to ${target.protocol} for ${target.host}`);
+  }
 
   if (isPrivateOrInternalHost(targetHost)) {
     if (!(initialIsLoopback && isLoopbackHost(targetHost) && targetHost === initialHost)) {

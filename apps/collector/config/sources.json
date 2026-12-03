@@ -1170,13 +1170,19 @@
     "id": "catalog-vmiss",
     "providerId": "vmiss",
     "provider": "VMISS",
-    "category": "unclassified",
+    "category": "vps",
     "adapter": "public_catalog",
-    "url": "https://app.vmiss.com/store/jp-osaka-iij",
+    "url": "https://api.as967.com/v1/inventory",
+    "website": "https://app.vmiss.com/",
+    "allowedOrigins": [
+      "https://api.as967.com",
+      "https://app.vmiss.com"
+    ],
     "catalogFormat": "vmiss",
+    "discover": false,
     "requestIntervalMs": 8000,
-    "maxPages": 20,
-    "excludePaths": ["dedicated-server", "/store/others"]
+    "maxPages": 1,
+    "maxHttpRequests": 1
   },
   {
     "id": "catalog-skyline",
@@ -1445,9 +1451,12 @@
     "provider": "BlossomHost",
     "category": "home",
     "adapter": "public_catalog",
-    "url": "https://blossomhost.us/",
+    "catalogFormat": "blossomhost",
+    "url": "https://blossomhost.us/api/catalog",
+    "website": "https://blossomhost.us/",
+    "discover": false,
     "requestIntervalMs": 2000,
-    "maxPages": 8
+    "maxPages": 1
   },
   {
     "id": "catalog-cloudsilk",
@@ -1519,7 +1528,8 @@
     "provider": "GoodlyCloud(吉云)",
     "category": "unclassified",
     "adapter": "public_catalog",
-    "url": "https://goodlyclouds.com/",
+    "url": "https://goodlyclouds.com/cart.php",
+    "currency": "CNY",
     "requestIntervalMs": 2000,
     "maxPages": 12
   },
@@ -1995,9 +2005,19 @@
     "provider": "BuyVM",
     "category": "vps",
     "adapter": "public_catalog",
-    "url": "https://buyvm.net/",
+    "url": "https://my.frantech.ca/cart.php?gid=37",
+    "catalogUrls": [
+      "https://my.frantech.ca/cart.php?gid=38",
+      "https://my.frantech.ca/cart.php?gid=48",
+      "https://my.frantech.ca/cart.php?gid=39"
+    ],
+    "allowedOrigins": [
+      "https://my.frantech.ca"
+    ],
+    "currency": "USD",
+    "discover": false,
     "requestIntervalMs": 2000,
-    "maxPages": 12
+    "maxPages": 4
   },
   {
     "id": "catalog-coffeehost",
@@ -2065,11 +2085,14 @@
     "id": "catalog-hkcloudx",
     "providerId": "hkcloudx",
     "provider": "HKCloudX",
-    "category": "unclassified",
+    "category": "vps",
     "adapter": "public_catalog",
-    "url": "https://hkcloudx.com/",
+    "catalogFormat": "hkcloudx",
+    "url": "https://my.hkcloudx.com/order",
+    "website": "https://hkcloudx.com/",
+    "discover": false,
     "requestIntervalMs": 2000,
-    "maxPages": 12
+    "maxPages": 1
   },
   {
     "id": "catalog-hosthatch",

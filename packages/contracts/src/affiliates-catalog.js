@@ -14,7 +14,8 @@ export const EXTRA_TRUSTED_HOSTS = Object.freeze({
   greencloud: Object.freeze(["greencloudvps.com"]),
   rfc: Object.freeze(["my.rfchost.com", "rfchost.com"]),
   saltyfish: Object.freeze(["portal.saltyfish.io", "saltyfish.io"]),
-  zorocloud: Object.freeze(["my.zorocloud.com", "zorocloud.com"])
+  zorocloud: Object.freeze(["my.zorocloud.com", "zorocloud.com"]),
+  buyvm: Object.freeze(["my.frantech.ca", "frantech.ca"])
 });
 
 /**

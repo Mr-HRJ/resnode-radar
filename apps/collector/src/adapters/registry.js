@@ -15,6 +15,7 @@ export const REGISTERED_ADAPTERS = Object.freeze([
 export const REGISTERED_CATALOG_FORMATS = Object.freeze([
   "100tb",
   "berohost",
+  "blossomhost",
   "breacloud",
   "bwh",
   "dmit",
@@ -24,6 +25,7 @@ export const REGISTERED_CATALOG_FORMATS = Object.freeze([
   "greencloud",
   "halocloud",
   "hhost",
+  "hkcloudx",
   "hostbill-onestep",
   "hosthatch",
   "jdidc",

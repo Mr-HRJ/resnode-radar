@@ -573,8 +573,17 @@ export async function runCollection({
       }
     }
 
+    const maxHttpRequests =
+      Number.isSafeInteger(source.maxHttpRequests) && source.maxHttpRequests > 0
+        ? source.maxHttpRequests
+        : null;
+    let httpRequestsMade = 0;
+    const effectiveRetries = maxHttpRequests !== null ? Math.min(fetchRetries, maxHttpRequests - 1) : fetchRetries;
     let lastError;
-    for (let attempt = 0; attempt <= fetchRetries; attempt += 1) {
+    for (let attempt = 0; attempt <= effectiveRetries; attempt += 1) {
+      if (maxHttpRequests !== null && httpRequestsMade >= maxHttpRequests) {
+        break;
+      }
       await waitForRequestSlot(initialUrl, source.requestIntervalMs, source.signal);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), fetchTimeoutMs);
@@ -619,6 +628,7 @@ export async function runCollection({
           }
           const useSafeSocketHttp =
             source.transport !== "http2" && !source.proxyUrl && usesRealNetwork;
+          httpRequestsMade += 1;
           response = await (source.transport === "http2"
             ? fetchHttp2
             : source.proxyUrl
@@ -659,6 +669,9 @@ export async function runCollection({
           if (publicRequest) {
             throw new Error(`${source.provider} public catalog redirected unexpectedly`);
           }
+          if (maxHttpRequests !== null && httpRequestsMade >= maxHttpRequests) {
+            throw new Error(`HTTP request budget exceeded (max ${maxHttpRequests})`);
+          }
           if (redirects >= MAX_FETCH_REDIRECTS) {
             throw new Error(
               `${restrictAaitr ? "AaITR " : ""}HTTP redirect limit exceeded (max ${MAX_FETCH_REDIRECTS} hops)`
@@ -677,7 +690,8 @@ export async function runCollection({
         };
         if (
           !publicRequest &&
-          attempt < fetchRetries &&
+          attempt < effectiveRetries &&
+          (maxHttpRequests === null || httpRequestsMade < maxHttpRequests) &&
           [502, 503, 504, 520, 521, 522, 523, 524].includes(result.statusCode) &&
           !isAntiBotResult(result)
         ) {
@@ -688,12 +702,13 @@ export async function runCollection({
         source.signal?.throwIfAborted();
         lastError = error;
         const nonRetryable =
-          /AaITR URL|outside configured official hosts|outside approved provider host|Blocked fetch to private|Blocked DNS resolution|Disallowed URL protocol|embedded credentials|redirect limit exceeded|exceeds size limit/i.test(
+          /AaITR URL|outside configured official hosts|outside approved provider host|Blocked fetch to private|Blocked DNS resolution|Disallowed URL protocol|Refused insecure protocol downgrade|HTTP request budget exceeded|embedded credentials|redirect limit exceeded|exceeds size limit/i.test(
             String(error?.message || "")
           );
         if (
           nonRetryable ||
-          attempt === fetchRetries ||
+          attempt === effectiveRetries ||
+          (maxHttpRequests !== null && httpRequestsMade >= maxHttpRequests) ||
           transportErrorDetails(error, initialUrl).code === "ENOTFOUND"
         ) {
           break;
