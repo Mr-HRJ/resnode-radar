@@ -364,8 +364,9 @@
     "provider": "学长网络",
     "category": "home",
     "adapter": "lagom_product_list",
-    "url": "https://xuezhangvps.shop/index.php/store/isp",
+    "url": "https://xuezhangvps.shop/index.php/store/isp?ui=legacy&systpl=twenty-one&carttpl=standard_cart",
     "cardSelector": ".product",
+    "nameSelector": "[id^='product'][id$='-name']",
     "regionHint": "日本",
     "routeHint": "双 ISP",
     "providerId": "xuezhangvps"
@@ -397,8 +398,9 @@
     "provider": "学长网络",
     "category": "home",
     "adapter": "lagom_product_list",
-    "url": "https://xuezhangvps.shop/index.php/store/jphomevps",
+    "url": "https://xuezhangvps.shop/index.php/store/jphomevps?ui=legacy&systpl=twenty-one&carttpl=standard_cart",
     "cardSelector": ".product",
+    "nameSelector": "[id^='product'][id$='-name']",
     "regionHint": "日本",
     "routeHint": "真家宽 / 双 ISP",
     "providerId": "xuezhangvps"
@@ -1768,7 +1770,8 @@
     "category": "unclassified",
     "adapter": "public_catalog",
     "url": "https://panstar.ai/pricing",
-    "requestIntervalMs": 2000,
+    "requestIntervalMs": 1200,
+    "timeBudgetMs": 240000,
     "transport": "http2",
     "catalogFormat": "panstar",
     "discover": false
@@ -1899,7 +1902,8 @@
     "category": "unclassified",
     "adapter": "public_catalog",
     "url": "https://wepc.au/",
-    "requestIntervalMs": 2000,
+    "requestIntervalMs": 1200,
+    "timeBudgetMs": 240000,
     "maxPages": 26,
     "transport": "http2",
     "excludePaths": [
@@ -2196,7 +2200,14 @@
     "adapter": "public_catalog",
     "url": "https://www.nimbus.com.tw/",
     "currency": "TWD",
-    "requestIntervalMs": 2000,
-    "maxPages": 24
+    "requestIntervalMs": 1200,
+    "timeBudgetMs": 240000,
+    "maxPages": 12,
+    "excludePaths": [
+      "/products/dedicated",
+      "/products/colocation",
+      "/products/domain-registration",
+      "/products/ssl-certificates"
+    ]
   }
 ]

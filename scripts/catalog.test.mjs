@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { parseCatalogPage, cleanPublicUrl, catalogUrlAllowed, canonicalCatalogPageKey, discoverCatalogLinks } from "./adapters/catalog-pages.mjs";
 import { monitorPublicCatalog, parseUsvps24 } from "./adapters/public-catalog.mjs";
 import { parseCatalogApi, parseJdidcApi, parseNodeMach, parseBlossomHostApi, parseHkcloudxOrder, parsePqsOrderform } from "./adapters/catalog-api.mjs";
+import { parseLagomProductList } from "../apps/collector/src/adapters/lagom-product-list.js";
+import { monitorPanstarCatalog } from "../apps/collector/src/adapters/panstar-catalog.js";
 import { createSafeDnsLookup, validateSafeFetchDestination, validateSafeFetchUrl } from "../apps/collector/src/transport/safe-fetch.js";
 import { providers } from "../providers.js";
 import { providerHealth, isTrustedProviderUrl } from "@resnode-radar/contracts";
@@ -1017,4 +1020,247 @@ test("safe-fetch ipFamily=4 pins IPv4 while keeping fail-closed SSRF validation 
     () => validateSafeFetchDestination("https://www.pqs.pw/index.php?m=pqs_orderform", { ipFamily: 4, lookupImpl: ipv6OnlyLookup }),
     /no IPv4 address/
   );
+});
+
+test("Lagom product list preserves per-card starting-from pricing, clean cycle without setup fee, and negative stock sentinels", () => {
+  const xzSource = {
+    id: "xuezhang-jp-isp",
+    providerId: "xuezhangvps",
+    provider: "学长网络",
+    category: "home",
+    adapter: "lagom_product_list",
+    url: "https://xuezhangvps.shop/index.php/store/isp?ui=legacy&systpl=twenty-one&carttpl=standard_cart",
+    cardSelector: ".product",
+    nameSelector: "[id^='product'][id$='-name']",
+    regionHint: "日本",
+    routeHint: "双 ISP"
+  };
+  const xzHtml = `
+    <div id="products">
+      <div class="product" id="product1">
+        <header><span id="product1-name">日本住宅双isp 100M</span><span class="qty">0 可用</span></header>
+        <div class="product-desc"><p>配置：1核 1G内存 20G存储</p></div>
+        <footer><div class="product-pricing"><span class="price">¥59.00元</span><br/>月缴</div>
+        <a href="/index.php/store/isp/isp-ntt">立即订购</a></footer>
+      </div>
+      <div class="product" id="product2">
+        <header><span id="product2-name">日本住宅双isp 500M</span></header>
+        <div class="product-desc"><p>配置：2核 2G内存 40G存储</p></div>
+        <footer><div class="product-pricing">从开始<br/><span class="price">¥169.00元</span><br/>月缴</div>
+        <a href="/index.php/store/isp/isp-pro">立即订购</a></footer>
+      </div>
+      <div class="product" id="product3">
+        <header><span id="product3-name">日本家宽 1000M</span><span class="qty">-1 可用</span></header>
+        <div class="product-desc"><p>配置：4核 8G内存<br/>交付后如果机器失联重装需支付100元手续费，另外首次收取100元初装费押金。</p></div>
+        <footer><div class="product-pricing" id="product3-price"><span class="price">¥1499.00元</span><br/>月缴<br/><small>¥100.00 设置费</small></div>
+        <a href="/index.php/store/isp/isp-1000m">立即订购</a></footer>
+      </div>
+      <div class="product" id="product4">
+        <header><span id="product4-name">Quarterly Plan</span><span class="qty">-1 Available</span></header>
+        <div class="product-desc"><p>2 vCPU / 2 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span><br/>3个月</div>
+        <a href="/index.php/store/isp/qtr-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product5">
+        <header><span id="product5-name">Biennial Plan</span><span class="qty">0 Available</span></header>
+        <div class="product-desc"><p>2 vCPU / 4 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span><br/>两年付</div>
+        <a href="/index.php/store/isp/biennial-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product6">
+        <header><span id="product6-name">Monthly Single Char Plan</span><span class="qty">5 Available</span></header>
+        <div class="product-desc"><p>1 vCPU / 1 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span><br/>月</div>
+        <a href="/index.php/store/isp/month-char-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product7">
+        <header><span id="product7-name">Multi Line Dual Price Plan</span></header>
+        <div class="product-desc"><p>2 vCPU / 2 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span>/月缴<br/>¥1200元/年缴</div>
+        <a href="/index.php/store/isp/dual-price-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product8">
+        <header><span id="product8-name">Warranty Next Line Plan</span></header>
+        <div class="product-desc"><p>2 vCPU / 2 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span><br/>3年质保</div>
+        <a href="/index.php/store/isp/warranty-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product9">
+        <header><span id="product9-name">Same Line Cycle Beats Second Price Cycle Node</span></header>
+        <div class="product-desc"><p>2 vCPU / 2 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span>/月缴<br/>¥1200元/<span class="price-cycle">年缴</span></div>
+        <a href="/index.php/store/isp/same-line-cycle-plan">Order Now</a></footer>
+      </div>
+      <div class="product" id="product10">
+        <header><span id="product10-name">Two Same Line Prices Stop Before Next Line Cycle</span></header>
+        <div class="product-desc"><p>2 vCPU / 2 GB RAM</p></div>
+        <footer><div class="product-pricing"><span class="price">¥120元</span> ¥1200元<br/>年缴</div>
+        <a href="/index.php/store/isp/two-prices-same-line">Order Now</a></footer>
+      </div>
+    </div>`;
+  const cleanText = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
+  const rows = parseLagomProductList(
+    xzSource,
+    htmlResult(xzHtml, { finalUrl: xzSource.url }),
+    "2026-12-04T00:00:00.000Z",
+    {
+      absoluteUrl: (b, h) => new URL(h, b).href,
+      cleanText,
+      nodeLines: (n) => (n?.structuredText || "").split(/\r?\n/).map(cleanText).filter(Boolean),
+      parsePriceValue: (s) => {
+        const m = String(s || "").match(/[0-9]+(?:\.[0-9]+)?/);
+        return m ? Number(m[0]) : null;
+      }
+    }
+  );
+  assert.equal(rows.length, 10);
+  const [fixed, starting, neg, quarterly, biennial, singleCharMonth, dualPrice, warrantyNext, sameLineBeatsNode, twoPricesSameLine] = rows;
+  assert.equal(fixed.name, "日本住宅双isp 100M");
+  assert.equal(fixed.status, "unavailable");
+  assert.equal(fixed.stockCount, 0);
+  assert.equal(priceQuote(fixed).baseOnly, false);
+  assert.equal(priceQuote(fixed).monthly, 59);
+
+  assert.equal(starting.name, "日本住宅双isp 500M");
+  assert.equal(starting.status, "available");
+  assert.equal(priceQuote(starting).baseOnly, true);
+  assert.equal(priceQuote(starting).monthly, null);
+
+  assert.equal(neg.status, "unknown");
+  assert.equal(neg.stockCount, null);
+  assert.equal(neg.price, "¥1499.00元/月缴");
+  assert.equal(priceQuote(neg).monthly, 1499);
+
+  assert.equal(quarterly.status, "unknown");
+  assert.equal(quarterly.stockCount, null);
+  assert.equal(quarterly.statusLabel, "库存待核验");
+  assert.equal(quarterly.price, "¥120元/3个月");
+  assert.equal(priceQuote(quarterly).monthly, 40);
+
+  assert.equal(biennial.status, "unavailable");
+  assert.equal(biennial.stockCount, 0);
+  assert.equal(biennial.price, "¥120元/两年付");
+  assert.equal(priceQuote(biennial).monthly, 5);
+
+  assert.equal(singleCharMonth.status, "available");
+  assert.equal(singleCharMonth.stockCount, 5);
+  assert.equal(singleCharMonth.price, "¥120元/月");
+  assert.equal(priceQuote(singleCharMonth).monthly, 120);
+
+  assert.equal(dualPrice.price, "¥120元/月缴");
+  assert.equal(priceQuote(dualPrice).monthly, 120);
+
+  assert.equal(warrantyNext.price, "¥120元");
+  assert.equal(priceQuote(warrantyNext).monthly, null);
+
+  assert.equal(sameLineBeatsNode.price, "¥120元/月缴");
+  assert.equal(priceQuote(sameLineBeatsNode).monthly, 120);
+
+  assert.equal(twoPricesSameLine.price, "¥120元");
+  assert.equal(priceQuote(twoPricesSameLine).monthly, null);
+});
+
+test("Jindouyun source config excludes non-VPS paths while retaining TWPX proxy VPS pages", () => {
+  const sources = JSON.parse(readFileSync(new URL("../apps/collector/config/sources.json", import.meta.url), "utf8"));
+  const jd = sources.find((s) => s.id === "catalog-jindouyun");
+  assert.ok(jd);
+
+  const navHtml = `
+    <nav>
+      <a href="/products/dedicated-china-direct/">Dedicated</a>
+      <a href="/products/colocation/">Colocation</a>
+      <a href="/products/proxy-china-direct/">China Direct Proxy VPS</a>
+    </nav>`;
+  const discovered = discoverCatalogLinks(navHtml, "https://www.nimbus.com.tw/", jd).map((l) => l.url);
+  assert.ok(discovered.includes("https://www.nimbus.com.tw/products/proxy-china-direct/"));
+  assert.ok(!discovered.some((u) => u.includes("/products/dedicated") || u.includes("/products/colocation")));
+
+  const twpxHtml = `
+    <section>
+      <div class="package"><h3>TWPX-1</h3><div class="price">NT$ 1,200</div><div class="price-cycle">Monthly</div><ul><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB SSD</li></ul><a href="/cart?plan=twpx-1">Order</a></div>
+      <div class="package"><h3>TWPX-2</h3><div class="price">NT$ 2,200</div><div class="price-cycle">Monthly</div><ul><li>2 vCPU</li><li>2 GB RAM</li><li>40 GB SSD</li></ul><a href="/cart?plan=twpx-2">Order</a></div>
+      <div class="package"><h3>TWPX-4</h3><div class="price">NT$ 4,000</div><div class="price-cycle">Monthly</div><ul><li>4 vCPU</li><li>4 GB RAM</li><li>80 GB SSD</li></ul><a href="/cart?plan=twpx-4">Order</a></div>
+      <div class="package"><h3>TWPX-8</h3><div class="price">NT$ 7,500</div><div class="price-cycle">Monthly</div><ul><li>8 vCPU</li><li>8 GB RAM</li><li>160 GB SSD</li></ul><a href="/cart?plan=twpx-8">Order</a></div>
+    </section>`;
+  const parsed = parseCatalogPage(jd, htmlResult(twpxHtml, { finalUrl: "https://www.nimbus.com.tw/products/proxy-china-direct/" }), { baseRecord });
+  assert.deepEqual(parsed.map((r) => r.name), ["TWPX-1", "TWPX-2", "TWPX-4", "TWPX-8"]);
+  assert.deepEqual(
+    parseCatalogPage(jd, htmlResult(twpxHtml, { finalUrl: "https://www.nimbus.com.tw/products/dedicated-china-direct/" }), { baseRecord }),
+    []
+  );
+});
+
+test("Panstar catalog paces static Next.js chunks at 300ms while preserving 1200ms API interval end-to-end", async () => {
+  const intervals = [];
+  const pSource = {
+    id: "catalog-panstar",
+    providerId: "panstar",
+    provider: "PanstarCloud",
+    category: "unclassified",
+    adapter: "public_catalog",
+    catalogFormat: "panstar",
+    url: "https://panstar.ai/pricing",
+    requestIntervalMs: 1200
+  };
+  const rawKey = Buffer.alloc(32, 7);
+  const keyB64 = rawKey.toString("base64");
+  const cryptoKey = await webcrypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
+  const encryptPayload = async (data) => {
+    const iv = Buffer.alloc(12, 3);
+    const plaintext = Buffer.from(JSON.stringify({ code: 0, data }), "utf8");
+    const encrypted = await webcrypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plaintext);
+    return {
+      headers: { "x-api-encrypt": "1", "x-api-encrypt-alg": "AES-GCM", "x-api-encrypt-iv": iv.toString("base64") },
+      html: JSON.stringify({ ciphertext: Buffer.from(encrypted).toString("base64") })
+    };
+  };
+  const rows = await monitorPanstarCatalog(pSource, {
+    baseRecord,
+    blockedRecord: (s, r, e) => ({ status: "blocked", evidence: e }),
+    errorRecord: (s, e) => ({ status: "error", error: e.message }),
+    fetchHtml: async (src, url) => {
+      intervals.push({ url, interval: src.requestIntervalMs });
+      if (url.endsWith("/regions")) {
+        return { ok: true, statusCode: 200, finalUrl: url, ...(await encryptPayload([{ id: 1, name: "Hong Kong", icon: "HK", status: 0 }])) };
+      }
+      if (url.includes("/products-by-region")) {
+        return { ok: true, statusCode: 200, finalUrl: url, ...(await encryptPayload([{ id: 10, name: "HK BGP", productLine: "CLASSIC_CLOUD_SERVER", status: 0 }])) };
+      }
+      if (url.includes("/plans")) {
+        return {
+          ok: true,
+          statusCode: 200,
+          finalUrl: url,
+          ...(await encryptPayload([{ id: 101, name: "HK-1C1G", cycle: 1, monthlyPrice: 500, cpu: 1, memory: 1024, disk: 20, stockAvailable: true, status: 0 }]))
+        };
+      }
+      if (url.endsWith("/pricing")) {
+        return {
+          ok: true,
+          statusCode: 200,
+          finalUrl: url,
+          headers: {},
+          html: `<script src="/_next/static/chunks/app-key.js"></script>`
+        };
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        finalUrl: url,
+        headers: {},
+        html: `const h = "X-Api-Encrypt"; const a = "AES-GCM"; const k = "${keyB64}".trim();`
+      };
+    }
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].diagnostic, undefined);
+  assert.equal(rows[0].name, "HK-1C1G");
+  const regionCall = intervals.find((x) => x.url.endsWith("/regions"));
+  const chunkCall = intervals.find((x) => x.url.includes("/_next/static/chunks/"));
+  const productsCall = intervals.find((x) => x.url.includes("/products-by-region"));
+  const plansCall = intervals.find((x) => x.url.includes("/plans"));
+  assert.equal(regionCall?.interval, 1200);
+  assert.equal(chunkCall?.interval, 300);
+  assert.equal(productsCall?.interval, 1200);
+  assert.equal(plansCall?.interval, 1200);
 });

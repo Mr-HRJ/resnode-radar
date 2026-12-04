@@ -60,12 +60,12 @@ export async function monitorPanstarCatalog(source, helpers) {
   const records = new Map(), attempts = [], seenProducts = new Set();
   let key, lastResult, pageLimitReached = false, timeBudgetReached = false, failure;
   const maxRequests = 80;
-  async function read(url) {
+  async function read(url, requestSource = source) {
     if (now() >= deadline || source.signal?.aborted) { timeBudgetReached = true; throw new Error("Panstar source time budget exceeded; coverage incomplete"); }
     if (attempts.length >= maxRequests) { pageLimitReached = true; throw new Error("Panstar request budget exceeded; coverage incomplete"); }
     if (!cleanPublicUrl(url) || !catalogUrlAllowed(url, source)) throw new Error("Panstar catalog URL outside official hosts");
     const attempt = { url }; attempts.push(attempt);
-    const result = await fetchHtml(source, url); lastResult = result;
+    const result = await fetchHtml(requestSource, url); lastResult = result;
     attempt.httpStatus = result.statusCode;
     if (!catalogUrlAllowed(result.finalUrl, source)) throw new Error("Panstar catalog redirected outside official hosts");
     if (!result.ok || result.headers?.["cf-mitigated"] === "challenge") throw new Error(`Panstar public catalog HTTP ${result.statusCode}`);
@@ -80,9 +80,13 @@ export async function monitorPanstarCatalog(source, helpers) {
     const regionResult = await read(apiUrl("regions"));
     if (regionResult.headers?.["x-api-encrypt"] === "1") {
       const page = await read(source.url);
+      const chunkSource = {
+        ...source,
+        requestIntervalMs: Math.min(source.requestIntervalMs ?? 2000, 300)
+      };
       const scripts = parse(page.html).querySelectorAll("script[src]").map((node) => cleanPublicUrl(node.getAttribute("src"), page.finalUrl)).filter((url) => url && new URL(url).origin === new URL(source.url).origin && new URL(url).pathname.startsWith("/_next/static/chunks/"));
       for (const url of [...new Set(scripts)].reverse()) {
-        const client = await read(url);
+        const client = await read(url, chunkSource);
         key = panstarPublicKey(client.html);
         if (key) break;
       }
