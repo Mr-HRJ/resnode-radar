@@ -1,15 +1,14 @@
-基于 Element Plus（按需加载）完成前端 UI 组件升级，具体要求与验收条件：
-1. 架构与规范约束：
-   - 严格保持零 TypeScript 策略（0 个 .ts/.tsx/.mts/.cts/tsconfig），所有源码与配置均为纯 JS/Vue 3 SFC。
-   - 按需加载 Element Plus（`element-plus` + `@element-plus/icons-vue` + `unplugin-element-plus/vite`），不引入全量 CSS 膨胀包体；Vitest 测试环境内联支持 `element-plus`。
-   - 在 App 根部接入 `ElConfigProvider`（简体中文语言包 `zh-cn`）及 `ElMessage` 全局提示；卸载时清理残留弹窗/消息。
-2. 双主题无缝联动与现代暗黑模式：
-   - `applyTheme()` 及所有 HTML 入口首屏内联脚本同步维护 `data-theme` 与 `html.dark`（适配 Element Plus 暗黑模式），并声明 `<meta name="color-scheme" content="light dark" />` 防 FOUC。
-   - 在 `element-theme.css` 中将 Element Plus CSS 变量（`--el-*`）完整映射到项目现有的浅色/深色设计令牌，避免风格割裂。
-3. 全站 UI 组件升级：
-   - 封装统一的 `RadarSelect.vue`（基于 `ElSelect` + `ElOption`，支持可搜索、地区/店铺徽标与计数、筛选高亮态），替换全站所有原生 `<select>`（FilterDock 桌面/移动端、ProvidersView、RadarView）。
-   - 搜索输入与全局命令面板输入框升级为 `ElInput`（配图标与清空）；桌面列表/卡片切换及大盘时间窗口（`24h`/`72h`/`7天`）升级为 `ElSegmented`（保留窄屏 `<=860px` 隐藏 `.layout-view-toggle` 且保留 `.radar-window-toggle` 可见可点）；移动端红线与差异高亮/收藏过滤升级为 `ElSwitch`。
-   - 详情抽屉、收藏抽屉升级为 `ElDrawer`，横向对比弹窗与命令面板升级为 `ElDialog`，状态横幅升级为 `ElAlert`，避坑自检进度条升级为 `ElProgress`，加载态/空状态/标签/核心按钮升级为 `ElSkeleton`/`ElEmpty`/`ElTag`/`ElButton`。
-   - 抽屉/弹窗关闭时彻底释放焦点陷阱，不影响 `[data-tag-hud]` 键盘聚焦、视口防越界、零 XSS 及原有业务筛选/对比/收藏/URL 同步/回滚/3,700+ 行 `@tanstack/vue-virtual` 虚拟滚动（DOM 节点受控 < 4,000）。
-4. 验证与回归：
-   - `npm run check`、`npm test`（含 Node 单测、Vitest 前端单测与 Playwright 真实浏览器 E2E）及 `npm run monitor:validate` 全部通过。
+ResNode Radar (vpsld.com) 代码与自动化常驻审查基线：
+1. 架构与语言红线：
+   - 严格保持零 TypeScript（全仓 0 个 .ts/.tsx/.mts/.cts 与 tsconfig*.json），仅允许纯 ESM JS/MJS、Vue 3 SFC 与 Zod 运行时契约。
+   - 根兼容垫片（providers.js、pricing.js、saved.js、scripts/*.mjs）导出签名保持向后兼容，不破坏 systemd 服务与 CLI 调用链。
+   - 严禁在 data/ 或 dist/ 下创建软链（本地中间件与静态服务对软链一律返回 HTTP 403）。
+2. 数据诚实度、锁安全与跳白名单：
+   - 严禁伪造库存、价格、补货/售罄事件或评测评分；blocked / unknown / error 绝不等同于售罄（unavailable）；ECB 参考汇率超过 7 天必须熔断外币折算。
+   - 采集器双写（v1 data/products.json 与 v2 data/v2/latest.json + data/snapshots/<id>/）及状态落盘必须经单写者锁原子提交，异常中断零 .tmp 与 .lock-guard.*.sqlite 残留，且满足 v1 <-> v2 无损等价。
+   - /go/:providerId 联盟跳转仅允许 packages/contracts/src/affiliates-catalog.js 及已校验覆盖白名单内的官方 HTTPS 域名，严防开放重定向。
+3. 前端交互、可访问性与性能：
+   - Vue 3.5 + Element Plus 按需加载，同步维护 data-theme 与 html.dark 双主题令牌；3,700+ SKU 虚拟滚动 DOM 节点严格 < 4,000；抽屉/弹窗关闭释放焦点陷阱，390px / 768px / 1440px 零横向溢出、零 XSS。
+4. 测试完整性与安全红线：
+   - Bug 修复必须具备先红后绿回归测试；严禁删除测试、削弱断言或引入 skip/only/todo/fixme。
+   - 严禁读取、打印或提交 .local/*、docs/server-connection.md、私钥或 API 凭据；未经当轮明确授权严禁执行线上部署或外部群发。

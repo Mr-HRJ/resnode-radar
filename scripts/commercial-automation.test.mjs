@@ -61,6 +61,7 @@ import {
 } from "./generate-social-digest.mjs";
 import {
   auditEffectiveCommunityQrs,
+  parseCommunityOpsCliArgs,
   redactUrlForDiagnostics,
   runCommunityOpsMaintenance
 } from "./community-ops-maintain.mjs";
@@ -5522,5 +5523,271 @@ test("Domain 2 v17 re-audit: URL-only affiliate rotation updates bundled affId f
       // ignore
     }
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("community-ops-maintain supports --fetch-live without dirtying local products.json and --audit-all-qrs across all 9 WeChat slots", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "radar-ops-live-qr9-"));
+  try {
+    const parsedCli = parseCommunityOpsCliArgs(["--fetch-live", "--audit-all-qrs", "--json"], {});
+    assert.equal(parsedCli.fetchLiveSnapshot, true);
+    assert.equal(parsedCli.auditAllManifestQrs, true);
+    assert.equal(parsedCli.jsonOnly, true);
+
+    // Prepare a stale local products.json (6 days old) that MUST stay untouched on disk
+    const staleLocalPath = join(tempDir, "stale-local-products.json");
+    const stalePayloadText = JSON.stringify(makeValidOpsSnapshot("2026-11-28T10:00:00.000Z"), null, 2);
+    writeFileSync(staleLocalPath, stalePayloadText, "utf8");
+
+    // Prepare 9 distinct valid QR PNGs + manifest
+    const qrDir = join(tempDir, "qrs");
+    mkdirSync(qrDir, { recursive: true });
+    const { createHash } = await import("node:crypto");
+    const manifestGroups = {};
+    for (let i = 1; i <= 9; i += 1) {
+      const png = renderBattleCardPng({
+        date: `2026-12-0${i}`,
+        totalSkus: 100 + i,
+        availableSkus: 50 + i,
+        residentialAvailable: 10,
+        cnOptAvailable: 12,
+        restocks24h: i,
+        priceDrops24h: 1,
+        signals24h: i + 1,
+        lowestResidentialCny: 25,
+        lowestCnOptCny: 30,
+        regionalBreakdown: [{ region: "US", count: i * 3 }],
+        topHighlights: []
+      });
+      const file = `wechat-group-${i}.png`;
+      writeFileSync(join(qrDir, file), png);
+      manifestGroups[String(i)] = {
+        file,
+        groupName: `VPS雷达交流${i}群`,
+        sha256: createHash("sha256").update(png).digest("hex"),
+        exportedAt: "2026-12-03T00:00:00.000Z",
+        expiresAt: "2026-12-10T00:00:00.000Z"
+      };
+    }
+    writeFileSync(
+      join(qrDir, "wechat-qr-meta.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: "2026-12-03T00:00:00.000Z",
+        expiresAt: "2026-12-10T00:00:00.000Z",
+        groups: manifestGroups
+      }),
+      "utf8"
+    );
+
+    const liveIso = "2026-12-04T01:10:00.000Z";
+    const livePayload = makeValidOpsSnapshot(liveIso);
+    const fetchedUrls = [];
+    const mockFetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify(livePayload);
+        }
+      };
+    };
+
+    const report = await runCommunityOpsMaintenance({
+      rootDir: tempDir,
+      inputPath: staleLocalPath,
+      fetchLiveSnapshot: true,
+      auditAllManifestQrs: true,
+      siteOrigin: "https://vpsld.com",
+      socialOutDir: join(tempDir, "social"),
+      qrDir,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z"),
+      fetchImpl: mockFetch
+    });
+
+    assert.equal(report.ok, true, `Expected ok=true, got errors=${JSON.stringify(report.errors)}`);
+    assert.deepEqual(fetchedUrls, ["https://vpsld.com/data/products.json"]);
+    assert.equal(report.date, "2026-12-04");
+    assert.equal(report.snapshotGeneratedAt, liveIso);
+    assert.equal(report.warnings.length, 0);
+    assert.equal(report.expectedQrCount, 9);
+    assert.equal(report.wechatQrCount, 9);
+    assert.equal(readFileSync(staleLocalPath, "utf8"), stalePayloadText, "Local products.json must stay untouched");
+
+    // Corrupting slot 7 (non-primary backup group) is caught when auditAllManifestQrs=true!
+    const validGroup7Png = readFileSync(join(qrDir, "wechat-group-7.png"));
+    copyFileSync(join(qrDir, "wechat-group-1.png"), join(qrDir, "wechat-group-7.png"));
+    const dupReport = await runCommunityOpsMaintenance({
+      rootDir: tempDir,
+      inputPath: staleLocalPath,
+      fetchLiveSnapshot: true,
+      auditAllManifestQrs: true,
+      siteOrigin: "https://vpsld.com",
+      socialOutDir: join(tempDir, "social-dup"),
+      qrDir,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z"),
+      fetchImpl: mockFetch
+    });
+    assert.equal(dupReport.ok, false);
+    assert.ok(dupReport.errors.some((e) => e.includes("wechat-group-7.png")));
+    writeFileSync(join(qrDir, "wechat-group-7.png"), validGroup7Png);
+
+    // Deleting group 7 from manifest MUST fail --audit-all-qrs (8/9, ok=false) rather than silently shrinking to 8/8
+    const baseManifest = JSON.parse(readFileSync(join(qrDir, "wechat-qr-meta.json"), "utf8"));
+    const missingG7Manifest = structuredClone(baseManifest);
+    delete missingG7Manifest.groups["7"];
+    writeFileSync(join(qrDir, "wechat-qr-meta.json"), JSON.stringify(missingG7Manifest, null, 2), "utf8");
+    const missingG7Audit = auditEffectiveCommunityQrs({
+      rootDir: tempDir,
+      qrDir,
+      auditAllManifestQrs: true,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+    });
+    assert.equal(missingG7Audit.ok, false);
+    assert.equal(missingG7Audit.expectedQrCount, 9);
+    assert.equal(missingG7Audit.wechatQrs.filter((q) => q.ok).length, 8);
+
+    // Empty or traversal filename on group 7 MUST fail --audit-all-qrs (8/9, ok=false)
+    for (const badFile of ["", "../escape.png"]) {
+      const badFileManifest = structuredClone(baseManifest);
+      badFileManifest.groups["7"].file = badFile;
+      writeFileSync(join(qrDir, "wechat-qr-meta.json"), JSON.stringify(badFileManifest, null, 2), "utf8");
+      const badFileAudit = auditEffectiveCommunityQrs({
+        rootDir: tempDir,
+        qrDir,
+        auditAllManifestQrs: true,
+        nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+      });
+      assert.equal(badFileAudit.ok, false);
+      assert.equal(badFileAudit.expectedQrCount, 9);
+      assert.equal(badFileAudit.wechatQrs.filter((q) => q.ok).length, 8);
+    }
+
+    // Group 7 pointing its manifest entry to group 1's PNG (even with matching sha256) MUST fail cross-group duplicate check
+    const aliasDupManifest = structuredClone(baseManifest);
+    aliasDupManifest.groups["7"].file = "wechat-group-1.png";
+    aliasDupManifest.groups["7"].sha256 = aliasDupManifest.groups["1"].sha256;
+    writeFileSync(join(qrDir, "wechat-qr-meta.json"), JSON.stringify(aliasDupManifest, null, 2), "utf8");
+    const aliasDupAudit = auditEffectiveCommunityQrs({
+      rootDir: tempDir,
+      qrDir,
+      auditAllManifestQrs: true,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+    });
+    assert.equal(aliasDupAudit.ok, false);
+    assert.equal(aliasDupAudit.expectedQrCount, 9);
+    assert.ok(aliasDupAudit.errors.some((e) => e.includes("duplicates")));
+
+    // Restore valid 9-group manifest and configure a legitimate runtime copy of group 1 under data/community/
+    writeFileSync(join(qrDir, "wechat-qr-meta.json"), JSON.stringify(baseManifest, null, 2), "utf8");
+    const runtimeCommunityDir = join(tempDir, "data", "community");
+    mkdirSync(runtimeCommunityDir, { recursive: true });
+    copyFileSync(join(qrDir, "wechat-group-1.png"), join(runtimeCommunityDir, "wechat-group-1.png"));
+    writeFileSync(
+      join(runtimeCommunityDir, "wechat-qr-meta.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          exportedAt: "2026-12-03T00:00:00.000Z",
+          expiresAt: "2026-12-10T00:00:00.000Z",
+          groups: {
+            "1": baseManifest.groups["1"]
+          }
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    writeFileSync(
+      join(runtimeCommunityDir, "config.json"),
+      JSON.stringify(
+        {
+          wechatQrUrl: "/data/community/wechat-group-1.png",
+          wechatGroupQrUrls: ["/data/community/wechat-group-1.png"]
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const runtimeReplicaAudit = auditEffectiveCommunityQrs({
+      rootDir: tempDir,
+      qrDir,
+      communityConfigPath: join(runtimeCommunityDir, "config.json"),
+      auditAllManifestQrs: true,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+    });
+    assert.equal(
+      runtimeReplicaAudit.ok,
+      true,
+      `Legitimate runtime replica of group 1 must pass --audit-all-qrs: ${runtimeReplicaAudit.errors.join("; ")}`
+    );
+    assert.equal(runtimeReplicaAudit.expectedQrCount, 10);
+    assert.equal(runtimeReplicaAudit.wechatQrs.filter((q) => q.ok).length, 10);
+
+    // Single-group hot-switch to bundled group 2 or group 9 MUST coalesce cleanly to 9/9 under --audit-all-qrs
+    for (const switchedGroup of [2, 9]) {
+      const switchedCfgPath = join(runtimeCommunityDir, `config-group-${switchedGroup}.json`);
+      writeFileSync(
+        switchedCfgPath,
+        JSON.stringify({ wechatGroupQrUrls: [`./community/wechat-group-${switchedGroup}.png`] }, null, 2),
+        "utf8"
+      );
+      const switchedAudit = auditEffectiveCommunityQrs({
+        rootDir: tempDir,
+        qrDir,
+        communityConfigPath: switchedCfgPath,
+        auditAllManifestQrs: true,
+        nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+      });
+      assert.equal(
+        switchedAudit.ok,
+        true,
+        `Single-group hot-switch to group ${switchedGroup} must pass --audit-all-qrs: ${switchedAudit.errors.join("; ")}`
+      );
+      assert.equal(switchedAudit.expectedQrCount, 9);
+      assert.equal(switchedAudit.wechatQrs.filter((q) => q.ok).length, 9);
+    }
+
+    // Two runtime slots pointing to the exact same file MUST still fail duplicate detection
+    const dupRuntimeCfgPath = join(runtimeCommunityDir, "config-dup-runtime.json");
+    writeFileSync(
+      dupRuntimeCfgPath,
+      JSON.stringify(
+        { wechatGroupQrUrls: ["./community/wechat-group-9.png", "./community/wechat-group-9.png"] },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const dupRuntimeAudit = auditEffectiveCommunityQrs({
+      rootDir: tempDir,
+      qrDir,
+      communityConfigPath: dupRuntimeCfgPath,
+      auditAllManifestQrs: true,
+      nowMs: Date.parse("2026-12-04T01:30:00.000Z")
+    });
+    assert.equal(dupRuntimeAudit.ok, false);
+    assert.ok(dupRuntimeAudit.errors.some((e) => e.includes("duplicates")));
+
+    // Upstream HTTP 503 on --fetch-live fails closed rather than silently falling back to stale local products.json
+    await assert.rejects(
+      () =>
+        runCommunityOpsMaintenance({
+          rootDir: tempDir,
+          inputPath: staleLocalPath,
+          fetchLiveSnapshot: true,
+          siteOrigin: "https://vpsld.com",
+          socialOutDir: join(tempDir, "social-fail"),
+          qrDir,
+          nowMs: Date.parse("2026-12-04T01:30:00.000Z"),
+          fetchImpl: async () => ({ ok: false, status: 503, async text() { return "Service Unavailable"; } })
+        }),
+      /HTTP 503/
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

@@ -1,42 +1,40 @@
 ---
 name: verify
-description: Run VPS Radar in a real browser, capture its public UI and data behavior, and verify the deployed Cloudflare site.
+description: Run ResNode Radar (vpsld.com) in a real browser, verify its Vue 3 v2 workbench and snapshot behavior, and inspect the live VPS or legacy Cloudflare deployment.
 ---
 
-# Runtime verification
+# Runtime Verification (`vpsld.com` v2 Workbench)
 
-This is a static ES-module website. The UI reads `data/products.json`; production serves that path through `cloudflare/worker.mjs`. Source files are allowlisted into `dist/` by `npm run build:cloudflare`.
+ResNode Radar v2 serves a pure-JS **Vue 3.5 + Vite 6 + Element Plus + `@tanstack/vue-virtual`** frontend (`apps/web/`) backed by `packages/contracts`, `apps/collector`, and `apps/server`.
 
-## Launch
+- **Primary Production (`https://vpsld.com/`)**: Built via `npm run build:vps` into `dist/` and served on the Ubuntu VPS behind Nginx + `resnode-radar-stats.service` (`/api/v1/pulse`, `/api/v1/stats`, `/go/:providerId`) and `resnode-radar.service` (20-minute dual-write collector emitting `data/v2/latest.json`, `data/snapshots/<snapshotId>/{snapshot.json,audit/<sourceId>.json}`, and `data/products.json`).
+- **Legacy Secondary Edge (`cloudflare/worker.mjs`)**: Built via `npm run build:cloudflare`; only touch or deploy when explicitly requested.
 
-- Normal local preview: `npm run serve`, then open `http://127.0.0.1:4173/` in Chromium.
-- Production URL: read `wrangler.json` → `vars.SITE_URL`. Visit that actual origin after deploying. Do not intercept production requests when claiming online verification.
-- Use an installed Playwright package, locating it with `rg --files --hidden --no-ignore ~/.npm/_npx -g package.json | rg '/playwright/package.json$'` if it is not a project dependency. Import the adjacent `index.mjs` from a temporary script. Keep scripts and captures under `$CLAUDE_JOB_DIR/tmp` when that variable is present.
-- On this macOS environment, cached `chromium_headless_shell-*` binaries under `~/Library/Caches/ms-playwright/` work with `chromium.launch({executablePath, args:['--no-sandbox','--disable-gpu','--in-process-gpu']})`. This avoids Chrome profile singleton failures. Use the actual installed path, not a hardcoded browser revision.
-- If local socket binding is prohibited, launch Chromium over its pipe and use Playwright `context.route()` to serve the actual workspace files at `http://radar.local/`. Return the correct HTML/JS/CSS/JSON/SVG content types; strip query strings, constrain resolved paths to the project, and abort requests to other origins. This verifies the real static app but does **not** verify a listening HTTP server or the production Worker. Say which surface was used.
-- For production, pass a proxy to Chromium if required by the environment. Never print credentials or a proxy URL containing credentials.
+## Launch & Browser Tooling
 
-## Drive the UI
+- **Automated Regression Suite (Headless Chrome E2E)**:
+  1. Ensure `data/v2/latest.json` is seeded locally (`npm run monitor:seed-v2`).
+  2. Run `npm run test:e2e` (`node apps/web/e2e/browser-e2e.mjs`), which builds `dist/` into an isolated temp directory, starts `createStaticServer`, and verifies desktop/mobile viewports, virtual scroll DOM cap (`< 4,000` nodes), HUD tooltips, focus restoration, 7-day FX fuse, and live `v2 -> v1-fallback` rollback.
+- **Interactive Browser Verification in T3 Code**:
+  - Only invoke `preview_*` tools when the current turn explicitly asks for browser verification or visual inspection.
+  - Start a non-crawling local preview server on a free port (`node scripts/serve-static.mjs --port "${PORT:-0}"` or `npm --workspace @resnode-radar/web run dev -- --host 127.0.0.1 --port "$PORT"`). **Do not** use `npm run serve` for read-only UI checks—`npm run serve` starts the live 20-minute collector daemon (`monitor-daemon.mjs`).
+  - Use `preview_status` -> `preview_open` (`target: { kind: "environment-port", port }` for local servers, or `url: "https://vpsld.com/"` for live read-only checks), `preview_snapshot`, `preview_resize`, and `preview_set_appearance`, then `t3_preview_close` any tab opened solely for your check.
 
-Wait for `[data-products] tr[data-key]` with `state:'attached'`: the table remains in the DOM but is hidden at mobile widths. Wait for actual visible cards separately.
+## Drive the v2 UI
 
-1. Confirm the plan count, collection timestamp, freshness notice, and real first-page results. Source diagnostics must stay in the provider directory.
-2. Combine region/route/currency/billing filters; search a provider alias. Reload the query URL and check that controls/results restore. Clear an empty result through its recovery button.
-3. Bookmark a plan and reload. Enter saved plans, then use browser Back to restore the previous filters. On desktop cards and mobile, toggle a bookmark with Space and confirm keyboard focus remains on the visible bookmark.
-4. Select four plans and attempt a fifth; comparison must cap at four. Open the comparison dialog and close it with Escape. Verify card/table layout switching and pagination.
-5. Open a provider's collection details, then refresh inventory. The open dialog must update rather than retaining old availability. Trigger a 503 at the browser request boundary and check that counts become unknown, shared filters survive, and retry recovers.
-6. Visit activity and guide views. A baseline with no events must explain that history is being established, not invent a restock. Expand FAQs.
-7. Toggle theme and reload. Check at least 390, 768, and 1440px. Inspect `document.documentElement.scrollWidth <= innerWidth` and look at the screenshots. Use `animations:'disabled'` or reduced motion for settled captures.
-8. For automatic refreshing, Playwright's browser clock can advance five minutes while visible. Check that the published JSON is reread and selections remain attached to the same products. No direct provider crawl should occur in the browser.
+Wait for `.terminal-table tr[data-product-id]` on desktop (`>= 861px`) or `.plan-card[data-product-id]` on mobile (`<= 860px`).
 
-Record `pageerror` events, response status, and screenshots. Tests and syntax checks are CI evidence, not a substitute for these interactions.
+1. **Telemetry & Honesty**: Confirm plan count, collection timestamp, freshness banner (`> 30m` marks stale), and `/api/v1/pulse` polling. `diagnostic: true` (`blocked` / `error`) records must stay in the `?view=providers` view (`商家名录`), never mixed into purchasable plans on `?view=terminal` (`现货选机`).
+2. **Filters & URL State**: Combine lens, region, route, `provTag`, `deal`, currency, and billing filters (`RadarSelect.vue` / `ElSelect`); search a provider alias. Reload and confirm query parameters (`?view=terminal|radar|providers|guide`, `?provTag=`, `?deal=`, `?cmp=`, `?inspect=`) restore cleanly. Clear empty states via the conflict recovery action.
+3. **Bookmarks & History**: Toggle a bookmark on desktop and mobile (`Space` / click), open `SavedDrawer` (`ElDrawer`), verify focus returns cleanly on close, and test browser Back/Forward navigation.
+4. **Comparison & Virtual Scroll**: Select 4 plans and verify the 5th is capped; open `CompareModal` (`ElDialog`) and close with `Escape`. Scroll the 3,700+ SKU table and confirm `document.querySelectorAll("*").length < 4000`.
+5. **Inspector & Lazy Audit Shards**: Open `InspectorDrawer` on a plan and verify lazy loading of `data/snapshots/<snapshotId>/audit/<sourceId>.json` attempt diagnostics; simulate a `503` refresh failure and confirm existing validated inventory remains visible with a warning banner rather than fabricating `unavailable` stock.
+6. **Radar, Providers & Guide Views**: Switch `24h` / `72h` / `7天` (`ElSegmented`) in `RadarView` (`?view=radar`, `全网大盘`); inspect source health in `ProvidersView` (`?view=providers`, `商家名录`); verify `GuideView` (`?view=guide`, `避坑口径`) presets and standalone review dossiers (`/reviews/aaitr.html`, `/reviews/lisahost.html`).
+7. **Responsive & Dual Theme**: Check `390px`, `768px`, and `1440px` in both light and dark (`data-theme="dark"` + `html.dark`), confirming `document.documentElement.scrollWidth <= window.innerWidth` and zero `pageerror` events.
 
-## Production and scheduled collection
+## Production Verification Gate
 
-Publishing is an external write; only do it when authorized in the session.
+Deploying or pushing to VPS (`62.83.135.52`), Cloudflare, Telegram, X, or WeChat is an external write—only execute when explicitly authorized in the current turn.
 
-- Build and deploy using the pinned commands in `package.json`; capture the Worker version ID and URL from Wrangler.
-- Check the live homepage, module URLs, and `/data/products.json` over HTTPS. Confirm the canonical URL uses this deployment's origin.
-- After publishing collector changes to `main`, dispatch `Monitor VPS Sources` through `gh workflow run monitor.yml --repo Mr-HRJ/resnode-radar --ref main` when authorized. Inspect the actual Actions run and resulting public JSON, not just workflow configuration.
-- The Worker reads `Mr-HRJ/resnode-radar/main/data/products.json`, with a short edge cache. Inventory publication may take a brief period to reach the site.
-- Provider blocking or unavailable stock is an observed source outcome, not automatically a failed deployment. Report actual coverage and timestamps; do not promise every provider exposes stock.
+- **VPS Cutover (`https://vpsld.com/`)**: Follow `docs/vps-deployment.md` (`deploy/vps/cutover.sh`, `rollback.sh`). After an authorized release, verify `DEPLOYED_REVISION`, `/`, `/api/v1/pulse` (`HTTP 200`, fresh `snapshotId`), `/data/v2/latest.json`, `/data/products.json`, `/go/bwh` (`HTTP 302` allowlisted redirect), `sitemap.xml`, `llms.txt`, and `systemctl is-active resnode-radar resnode-radar-stats nginx`.
+- **Never Solve CAPTCHAs or Fabricate Coverage**: Provider anti-bot blocks (`blocked`) or upstream errors (`error`) are honest observed outcomes, not deployment failures; never bypass challenges or print credentials/private proxy configs.

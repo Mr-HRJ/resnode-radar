@@ -1,25 +1,25 @@
 {
-  "base_ref": "8bd993618b2639f11c73107d60919adadb5d99cd",
+  "base_ref": "HEAD",
   "checks": [
     [
-      "/Users/haorenjie/.local/bin/npm",
+      "npm",
       "run",
       "check"
     ],
     [
-      "/Users/haorenjie/.local/bin/npm",
+      "npm",
       "test"
     ],
     [
-      "/Users/haorenjie/.local/bin/npm",
+      "npm",
       "run",
       "monitor:validate"
     ]
   ],
-  "codex_bin": "/opt/homebrew/bin/codex",
+  "codex_bin": "codex",
   "requirements_file": ".agents/codex-review/requirements.txt",
   "review_timeout_seconds": 1800,
-  "check_timeout_seconds": 300,
+  "check_timeout_seconds": 600,
   "max_repair_rounds": 3,
   "cache_ttl_seconds": 3600,
   "model": "",

@@ -13,5 +13,6 @@ data/*.sqlite*
 data/social/
 data/community/
 .local/
+/PLANS.md
 docs/server-connection.md
 logs/

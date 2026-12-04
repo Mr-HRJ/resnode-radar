@@ -511,14 +511,19 @@ function syncMissingAgentMaps(primaryRoot) {
   if (cwd === primaryRoot) return "primary-checkout";
   const relCandidates = [
     "AGENTS.md",
+    "CLAUDE.md",
     "GEMINI.md",
     "packages/contracts/AGENTS.md",
+    "packages/contracts/CLAUDE.md",
     "packages/contracts/GEMINI.md",
     "apps/collector/AGENTS.md",
+    "apps/collector/CLAUDE.md",
     "apps/collector/GEMINI.md",
     "apps/server/AGENTS.md",
+    "apps/server/CLAUDE.md",
     "apps/server/GEMINI.md",
     "apps/web/AGENTS.md",
+    "apps/web/CLAUDE.md",
     "apps/web/GEMINI.md"
   ];
   let copied = 0;

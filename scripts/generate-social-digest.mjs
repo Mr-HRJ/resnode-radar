@@ -9,7 +9,8 @@ import {
   formatEventDelta,
   macroRegionsFor,
   monthlyCny,
-  providerBaseWeight
+  providerBaseWeight,
+  providers
 } from "@resnode-radar/contracts";
 import {
   beijingDayKey,
@@ -517,7 +518,7 @@ export function renderBattleCardPng(stats) {
 
   // Footer
   canvas.drawText(
-    "121 PROVIDERS AUDITED  |  HONEST STOCK RADAR  |  HTTPS://VPSLD.COM",
+    `${providers.length} PROVIDERS AUDITED  |  HONEST STOCK RADAR  |  HTTPS://VPSLD.COM`,
     42,
     624,
     2,
@@ -617,7 +618,7 @@ export function buildSocialDigestCopy(
 
   const xPostEn = enforceXPostLimit([
     `📡 ResNode Radar (${stats.date}) Live VPS & ISP Pulse`,
-    `• In-Stock: ${stats.availableSkus}/${stats.totalSkus} SKUs (121 providers)`,
+    `• In-Stock: ${stats.availableSkus}/${stats.totalSkus} SKUs (${providers.length} providers)`,
     `• ${resSnippetEn} | CN-Opt: ${stats.cnOptAvailable}`,
     `• 24h: ${stats.restocks24h} restocks, ${stats.priceDrops24h} drops`,
     `Live matrix: ${origin}/`,

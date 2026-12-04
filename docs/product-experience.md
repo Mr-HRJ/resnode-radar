@@ -4,24 +4,24 @@
 
 ResNode Radar v2 采用纯原生 JavaScript（零 TypeScript）`npm workspaces` 全栈架构：**Vue 3.5 + Vite 6 + `@tanstack/vue-virtual` 前端工作台（`apps/web`）+ Zod 共享契约与紧凑快照投射（`packages/contracts`）+ 20 分钟级多源采集与四阶段原子发布器（`apps/collector`）+ Worker 线程隔离脉冲/访问统计服务（`apps/server`）**，打造面向跨境业务运营者、独立开发者与基础设施玩家的**首屏即工作台（Zero-Hero Intelligence Terminal）**。
 
-| 工作区视图 | 核心决策职责与交互能力 |
+| 工作区视图 (`?view=`) | 核心决策职责与交互能力 |
 | :--- | :--- |
-| **选品工作台 (`workbench`)** | 默认首屏。集成实时变盘速报条、五大本质场景透镜（全部可售 / 真家宽·双ISP / 回国优化线路 / 机房原生·常规落地 / 高配算力·大盘鸡）、正交多维复合筛选、桌面端高密度等宽数据矩阵 / 紧凑卡片双视图、移动端三段式战术卡片，以及 **0 结果智能冲突归因引擎**。 |
-| **异动雷达 (`radar`)** | 汇总近 7 日滚动窗口（最多 300 条）内经相邻有效观测确认的补货上架（Restock）、售罄下架（Soldout）与同币种同周期调价（Price Δ，自动计算涨跌幅百分比），支持「仅看收藏套餐及所属商家」过滤。 |
-| **商家档案库 (`directory`)** | 收录 121 家去重厂商元数据（覆盖 MeowVPS 全部 117 家含收集中商家 + 本站自有监控源）与实时可观测性健康度，可视化呈现精确库存 / 官方订购入口 / 售罄 / 异常比例微条，承载 `diagnostic: true` 采集诊断日志、`collection.pageLimitReached` 目录翻页上限预警及独立实测记录入口。 |
-| **核验手册 (`manual`)** | 内置四大常见选型场景一键跳转预设、真假家宽与双 ISP 四步验真法（ASN/WHOIS/BGP）、回国线路等级对照矩阵（CN2 GIA / 9929 / CMIN2 / 4837 / IIJ / 软银）以及计费文字游戏拆解指南。 |
+| **现货选机 (`terminal`)** | 默认首屏。集成实时变盘速报条、五大本质场景透镜（全部可售 / 真家宽·双ISP / 回国优化线路 / 机房原生·常规落地 / 高配算力·大盘鸡）、正交多维复合筛选、桌面端高密度等宽数据矩阵 / 紧凑卡片双视图、移动端三段式战术卡片，以及 **0 结果智能冲突归因引擎**。 |
+| **全网大盘 (`radar`)** | 汇总近 7 日滚动窗口（最多 300 条）内经相邻有效观测确认的补货上架（Restock）、售罄下架（Soldout）与同币种同周期调价（Price Δ，自动计算涨跌幅百分比），支持 `24h` / `72h` / `7天` 时间窗切换与「仅看收藏套餐及所属商家」过滤。 |
+| **商家名录 (`providers`)** | 收录 121 家去重厂商元数据（覆盖 MeowVPS 全部 117 家含收集中商家 + 本站自有监控源）与实时可观测性健康度，可视化呈现精确库存 / 官方订购入口 / 售罄 / 异常比例微条，承载 `diagnostic: true` 采集诊断日志、`collection.pageLimitReached` 目录翻页上限预警及独立实测记录入口。 |
+| **避坑口径 (`guide`)** | 内置常见选型场景一键跳转预设、真假家宽与双 ISP 四步验真法（ASN/WHOIS/BGP）、回国线路等级对照矩阵（CN2 GIA / 9929 / CMIN2 / 4837 / IIJ / 软银）以及计费文字游戏拆解指南。 |
 
-独立厂商实测子页（`reviews/aaitr.html`、`reviews/lisahost.html`）与主站共享同一套语义化 Design System（`styles/tokens.css`、`styles/base.css`、`styles/workbench.css`、`styles/content-pages.css`），并通过 `src/review-hydration.js` 实时水合最新监控库存快照；未补齐一手实测截图前严格保留 `noindex` 与草稿诚实性声明，绝不展示虚构评分或样本延迟。
+独立厂商实测子页（`apps/web/reviews/aaitr.html`、`apps/web/reviews/lisahost.html`）与主站共享同一套语义化 Design System（`apps/web/src/styles/tokens.css`、`base.css`、`layout.css`、`components.css`、`element-theme.css`），并通过 `apps/web/src/review-main.js` + `ReviewLiveBox.vue` 实时水合最新监控库存快照；未补齐一手实测截图前严格保留 `noindex` 与草稿诚实性声明，绝不展示虚构评分或样本延迟。
 
 ---
 
 ## 2. 本质分类、价格诚实度与证据边界
 
-- **真家宽 / 双 ISP 与机房原生 IP 严格分流**：`src/data/classify.js` 仅依据采集记录客观声明字段判定属性。仅声明「原生 IP」而无住宅宽带/本土 ISP 宿主特征的普通机房实例显式标注为 `机房原生IP`，绝不混入「真家宽 / 双 ISP」透镜；含 `nat-shared` 或声明共享端口的方案显式标记 `NAT共享`，支持一键排除。
+- **真家宽 / 双 ISP 与机房原生 IP 严格分流**：`packages/contracts/src/network.js` (`classifyProduct`) 仅依据采集记录客观声明字段判定属性。仅声明「原生 IP」而无住宅宽带/本土 ISP 宿主特征的普通机房实例显式标注为 `机房原生IP`，绝不混入「真家宽 / 双 ISP」透镜；含 `nat-shared` 或声明共享端口的方案显式标记 `NAT共享`，支持一键排除。
 - **供货状态与证据等级双轨呈现**：区分 `精确库存 N`（官方返回明确正整数余量）、`订购入口`（仅验证下单入口可达，未公开余量）、`快照有货`（第三方 Reader 缓存回退，非一手实时直连）、`已售罄`、`待核验` 与 `直连受阻`（验证盾或登录拦截绝不等同于缺货）。
 - **原币种优先与 ECB 汇率 7 天熔断**：始终首行展示商家原始账单字符串；仅对周期明确可折算自然月且非「起步价 / 可选配（`baseOnly`）」的固定套餐计算月均参考值。外币折算人民币月均严格校验欧洲央行（ECB）汇率日期是否在 **7 天有效期内**，超期自动停止外币换算并给出显式提示。
 - **商家标签客观分口径核验（7 维体系：热门顶流 / 老牌稳健 / 原生家宽 / 回国优线 / 大口高配 / 高性价比 / 低价入门）**：
-  - `热门`（热门顶流）：由 `src/domain/catalog.js` 显式维护业内长期高关注的主流代表品牌清单（如搬瓦工、DMIT、Gomami、VMISS、V.PS、LisaHost、Misaka、绿云、斯巴达、ZgoCloud、咸鱼云、花卷、ISIF、车库云），绝不以套餐 SKU 条数判定热门程度。
+  - `热门`（热门顶流）：由 `packages/contracts/src/catalog.js` 显式维护业内长期高关注的主流代表品牌清单（如搬瓦工、DMIT、Gomami、VMISS、V.PS、LisaHost、Misaka、绿云、斯巴达、ZgoCloud、咸鱼云、花卷、ISIF、车库云），绝不以套餐 SKU 条数判定热门程度。
   - `老牌`（老牌稳健）：限定多年持续稳定运营、账单与履约记录成熟的老牌主机商（如搬瓦工、绿云、斯巴达、netcup、HostDare、BuyVM、HostHatch、RackNerd、MoonVM、Evoxt）。
   - `家宽`（原生家宽）：基于在售独立 IP 且显式标注住宅/双 ISP/本土宽带运营商的现货占比（≥4 款且占全店在售 ≥40%，或 ≥20 款且占比 ≥35%）及已核验专营商家档案判定，自动剔除普通机房 BGP 混标与纯 NAT 方案。
   - `优线`（回国优线）：基于在售非 NAT 大陆直连优化（CN2 GIA / 9929 / CMIN2 / 三网精品 / 软银 / IIJ）现货占比（≥4 款且占全店在售 ≥45%，或 ≥12 款三网/GIA 且占比 ≥40%）及专营老牌档案判定，剔除 10–20Mbps 小水管凑数目录。
@@ -55,9 +55,11 @@ ResNode Radar v2 采用纯原生 JavaScript（零 TypeScript）`npm workspaces` 
 
 ```sh
 npm run check            # 零 TS 检查 + 全工作区 JS/MJS 语法 + Vue SFC 编译与兼容垫片校验
-npm test                 # 运行 contracts / collector / server / scripts 与 apps/web Vitest 全部测试
-npm run test:e2e         # 运行 Playwright Headless Chrome 桌面/移动/虚拟滚动/实时回滚端到端验证
+npm test                 # 运行 contracts / collector / server / scripts、apps/web Vitest 与 Playwright E2E
+npm run test:e2e         # 单独运行 Playwright Headless Chrome 桌面/移动/虚拟滚动/实时回滚端到端验证
+npm run monitor:seed-v2  # 从本地 data/products.json 生成无损 v2 分片快照（无外部网络采集）
 npm run monitor:validate # 校验 data/products.json 与 data/v2 分片快照双向无损等价契约
-npm run build:vps        # 构建生产不可变版本化前端产物至 dist/
-npm run serve            # 启动本地静态与脉冲预览服务 http://127.0.0.1:4173/
+npm run build:vps        # 构建生产不可变版本化前端产物与 SEO/GEO 页面至 dist/
+npm run serve:static     # 启动只读静态与脉冲预览服务 http://127.0.0.1:4173/（不触发实时采集）
+npm run serve            # 启动本地 20 分钟周期采集守护进程 + 预览服务 http://127.0.0.1:4173/
 ```

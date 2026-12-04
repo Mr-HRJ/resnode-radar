@@ -238,6 +238,7 @@ export function auditEffectiveCommunityQrs({
   communityConfigPath = null,
   qrWarnAgeDays = 5.5,
   qrMaxAgeDays = 7.0,
+  auditAllManifestQrs = false,
   nowMs = Date.now(),
   decodeQr = null
 } = {}) {
@@ -276,7 +277,7 @@ export function auditEffectiveCommunityQrs({
   }
   activeSlots.push(...baseItems);
 
-  if (activeSlots.length === 0) {
+  if (activeSlots.length === 0 && !auditAllManifestQrs) {
     errors.push("Effective community config defines zero WeChat QR entries");
     return { ok: false, expectedQrCount: effectiveCfg.wechatGroupCount || 1, wechatQrs, warnings, errors };
   }
@@ -296,24 +297,167 @@ export function auditEffectiveCommunityQrs({
     return manifestCache.get(absDir);
   };
 
+  const resolveUniqueManifestGroupKey = (fullPath) => {
+    if (!fullPath) return null;
+    const m = getManifestForDir(dirname(fullPath));
+    if (
+      !m ||
+      m.__invalidJson ||
+      !m.groups ||
+      typeof m.groups !== "object" ||
+      Array.isArray(m.groups)
+    ) {
+      return null;
+    }
+    const fname = basename(fullPath);
+    const matches = Object.entries(m.groups)
+      .filter(([, g]) => g?.file === fname)
+      .map(([k]) => String(k));
+    return matches.length === 1 ? matches[0] : null;
+  };
+
+  if (auditAllManifestQrs) {
+    const bundledManifest = getManifestForDir(qrDir);
+    const requiredGroupSet = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    if (
+      bundledManifest &&
+      !bundledManifest.__invalidJson &&
+      bundledManifest.groups &&
+      typeof bundledManifest.groups === "object" &&
+      !Array.isArray(bundledManifest.groups)
+    ) {
+      for (const k of Object.keys(bundledManifest.groups)) {
+        requiredGroupSet.add(String(k));
+      }
+    }
+    const sortedRequiredGroups = [...requiredGroupSet].sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true })
+    );
+    const existingSlotRefs = activeSlots.map((s) => {
+      const r = resolveEffectiveQrFilePath(s.url, { rootDir, qrDir, dataDir: effectiveDataDir });
+      const localPath = r.kind === "local" && r.path ? resolve(r.path) : null;
+      return {
+        slotKey: s.slotKey,
+        groupKey: s.manifestGroupKey || resolveUniqueManifestGroupKey(localPath),
+        localPath
+      };
+    });
+
+    for (const groupKey of sortedRequiredGroups) {
+      const parsedIdx = Number(groupKey);
+      const slotIndex = Number.isInteger(parsedIdx) && parsedIdx > 0 ? parsedIdx : activeSlots.length + 1;
+      const nextSlotKey = activeSlots.some((s) => s.slotKey === groupKey)
+        ? `bundled-${groupKey}`
+        : groupKey;
+
+      if (
+        !bundledManifest ||
+        bundledManifest.__invalidJson ||
+        !bundledManifest.groups ||
+        typeof bundledManifest.groups !== "object" ||
+        Array.isArray(bundledManifest.groups)
+      ) {
+        if (!existingSlotRefs.some((e) => e.groupKey === groupKey)) {
+          activeSlots.push({
+            slotKey: nextSlotKey,
+            groupKey,
+            manifestGroupKey: groupKey,
+            index: slotIndex,
+            url: "",
+            preflightError: `Missing or malformed wechat-qr-meta.json for WeChat QR group ${groupKey}`,
+            preflightReason: "missing_manifest",
+            displayFile: `[missing-manifest-group-${groupKey}]`
+          });
+        }
+        continue;
+      }
+
+      const groupVal = bundledManifest.groups[groupKey];
+      if (!groupVal || typeof groupVal !== "object" || Array.isArray(groupVal)) {
+        activeSlots.push({
+          slotKey: nextSlotKey,
+          groupKey,
+          manifestGroupKey: groupKey,
+          index: slotIndex,
+          url: "",
+          preflightError: `Missing WeChat QR group ${groupKey} entry in wechat-qr-meta.json`,
+          preflightReason: "missing_manifest_group",
+          displayFile: `[missing-group-${groupKey}]`
+        });
+        continue;
+      }
+
+      const file = typeof groupVal.file === "string" ? groupVal.file.trim() : "";
+      if (!file || file.includes("/") || file.includes("\\") || file.includes("..")) {
+        activeSlots.push({
+          slotKey: nextSlotKey,
+          groupKey,
+          manifestGroupKey: groupKey,
+          index: slotIndex,
+          url: "",
+          preflightError: `Invalid WeChat QR file name for group ${groupKey} in wechat-qr-meta.json`,
+          preflightReason: "invalid_manifest_file",
+          displayFile: `[invalid-file-group-${groupKey}]`
+        });
+        continue;
+      }
+
+      const candidatePath = resolve(qrDir, file);
+      // Only coalesce when an active slot already audits the exact same local file AND resolves to this group.
+      if (
+        existingSlotRefs.some(
+          (e) =>
+            e.localPath === candidatePath &&
+            (e.groupKey === groupKey || (e.groupKey === null && e.slotKey === groupKey))
+        )
+      ) {
+        continue;
+      }
+      activeSlots.push({
+        slotKey: nextSlotKey,
+        groupKey,
+        manifestGroupKey: groupKey,
+        index: slotIndex,
+        url: `/community/${encodeURIComponent(file)}`
+      });
+    }
+  }
+
+  const slotMeta = new WeakMap();
   const seenHashes = new Map();
   const seenQrPayloads = new Map();
+  const formatSlotLabel = (entry) => `${entry.fileName} (slot ${entry.slotKey})`;
   const markDuplicateSlotGroup = (groupMap, key, currentEntry, currentSlotErrors, makeMsg) => {
     if (groupMap.has(key)) {
       const priorEntries = groupMap.get(key);
-      const firstFile = priorEntries[0].fileName;
-      const msg = makeMsg(currentEntry.fileName, firstFile);
-      currentSlotErrors.push(msg);
-      errors.push(msg);
-      currentEntry.ok = false;
-      currentEntry.errors = currentSlotErrors;
-      // L7: Mark ALL duplicate slots (including earlier ones) ok: false so duplicate QRs are never counted healthy.
-      for (const prev of priorEntries) {
-        prev.ok = false;
-        if (!Array.isArray(prev.errors)) prev.errors = [];
-        const backMsg = makeMsg(prev.fileName, currentEntry.fileName);
-        if (!prev.errors.includes(backMsg)) {
-          prev.errors.push(backMsg);
+      const curMeta = slotMeta.get(currentEntry) || {};
+      const conflictingPriors = priorEntries.filter((prev) => {
+        const prevMeta = slotMeta.get(prev) || {};
+        const isSameGroupReplica = Boolean(
+          curMeta.groupKey &&
+            prevMeta.groupKey &&
+            curMeta.groupKey === prevMeta.groupKey &&
+            curMeta.resolvedPath &&
+            prevMeta.resolvedPath &&
+            curMeta.resolvedPath !== prevMeta.resolvedPath
+        );
+        return !isSameGroupReplica;
+      });
+      if (conflictingPriors.length > 0) {
+        const firstConflict = conflictingPriors[0];
+        const msg = makeMsg(formatSlotLabel(currentEntry), formatSlotLabel(firstConflict));
+        currentSlotErrors.push(msg);
+        errors.push(msg);
+        currentEntry.ok = false;
+        currentEntry.errors = currentSlotErrors;
+        // L7: Mark ALL conflicting duplicate slots (including earlier ones) ok: false so cross-group duplicates are never counted healthy.
+        for (const prev of conflictingPriors) {
+          prev.ok = false;
+          if (!Array.isArray(prev.errors)) prev.errors = [];
+          const backMsg = makeMsg(formatSlotLabel(prev), formatSlotLabel(currentEntry));
+          if (!prev.errors.includes(backMsg)) {
+            prev.errors.push(backMsg);
+          }
         }
       }
       priorEntries.push(currentEntry);
@@ -323,6 +467,18 @@ export function auditEffectiveCommunityQrs({
   };
 
   for (const slot of activeSlots) {
+    if (slot.preflightError) {
+      errors.push(slot.preflightError);
+      wechatQrs.push({
+        index: slot.index,
+        slotKey: slot.slotKey,
+        fileName: slot.displayFile || `[invalid-slot-${slot.slotKey}]`,
+        ok: false,
+        reason: slot.preflightReason || "invalid_manifest_slot",
+        errors: [slot.preflightError]
+      });
+      continue;
+    }
     const resolved = resolveEffectiveQrFilePath(slot.url, { rootDir, qrDir, dataDir: effectiveDataDir });
     if (resolved.kind === "remote") {
       const redactedQrUrl = redactUrlForDiagnostics(slot.url);
@@ -337,7 +493,7 @@ export function auditEffectiveCommunityQrs({
       continue;
     }
 
-    const fullPath = resolved.path;
+    const fullPath = resolve(resolved.path);
     const fileName = basename(fullPath);
     const info = inspectPngHeader(fullPath);
     if (!info.ok) {
@@ -358,9 +514,14 @@ export function auditEffectiveCommunityQrs({
     }
 
     const slotFallbackEntry =
-      manifest && !manifest.__invalidJson ? manifest.groups?.[slot.slotKey] || null : null;
-    const metaEntry =
       manifest && !manifest.__invalidJson
+        ? manifest.groups?.[slot.manifestGroupKey || slot.slotKey] || null
+        : null;
+    const metaEntry = slot.manifestGroupKey
+      ? slotFallbackEntry && slotFallbackEntry.file === fileName
+        ? slotFallbackEntry
+        : null
+      : manifest && !manifest.__invalidJson
         ? Object.values(manifest.groups || {}).find((g) => g?.file === fileName) ||
           (slotFallbackEntry && (!slotFallbackEntry.file || slotFallbackEntry.file === fileName)
             ? slotFallbackEntry
@@ -439,6 +600,9 @@ export function auditEffectiveCommunityQrs({
       recordSlotError(`WeChat QR ${fileName} lacks verifiable expiresAt/exportedAt metadata`);
     }
 
+    const effectiveGroupKey =
+      slot.manifestGroupKey || resolveUniqueManifestGroupKey(fullPath) || null;
+
     const slotEntry = {
       index: slot.index,
       slotKey: slot.slotKey,
@@ -453,6 +617,7 @@ export function auditEffectiveCommunityQrs({
       remainingDays,
       freshnessSource
     };
+    slotMeta.set(slotEntry, { groupKey: effectiveGroupKey, resolvedPath: fullPath });
 
     markDuplicateSlotGroup(
       seenHashes,
@@ -845,6 +1010,9 @@ export async function runCommunityOpsMaintenance({
   rootDir = projectRoot,
   dataDir = null,
   inputPath = null,
+  fetchLiveSnapshot = false,
+  liveSnapshotTimeoutMs = 15_000,
+  auditAllManifestQrs = false,
   socialOutDir = null,
   qrDir = join(rootDir, "apps/web/public/community"),
   communityConfigPath = null,
@@ -1009,6 +1177,7 @@ export async function runCommunityOpsMaintenance({
     communityConfigPath,
     qrWarnAgeDays,
     qrMaxAgeDays,
+    auditAllManifestQrs,
     nowMs,
     decodeQr
   });
@@ -1017,16 +1186,58 @@ export async function runCommunityOpsMaintenance({
 
   // 3. Load inventory snapshot once and establish a single common snapshot clock across all renderers
   const resolvedInputPath = resolve(inputPath);
+  let snapshotSourceLabel = resolvedInputPath;
   let payload;
-  try {
-    payload = JSON.parse(readFileSync(resolvedInputPath, "utf8"));
-  } catch (err) {
-    const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
-    throw new Error(`Failed to load inventory snapshot at ${resolvedInputPath} (${errClass})`);
+  if (fetchLiveSnapshot) {
+    if (typeof fetchImpl !== "function") {
+      throw new Error("Global fetch is unavailable for --fetch-live");
+    }
+    const baseOrigin = String(siteOrigin || "https://vpsld.com").trim().replace(/\/+$/, "");
+    const parsedOrigin = new URL(baseOrigin);
+    if (
+      (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") ||
+      parsedOrigin.username ||
+      parsedOrigin.password
+    ) {
+      throw new Error(`Unsafe siteOrigin for --fetch-live: ${redactUrlForDiagnostics(baseOrigin)}`);
+    }
+    const liveUrl = `${parsedOrigin.origin}/data/products.json`;
+    snapshotSourceLabel = redactUrlForDiagnostics(liveUrl);
+    const response = await fetchImpl(liveUrl, {
+      headers: { accept: "application/json" },
+      signal:
+        Number.isFinite(liveSnapshotTimeoutMs) && liveSnapshotTimeoutMs > 0
+          ? AbortSignal.timeout(liveSnapshotTimeoutMs)
+          : undefined
+    });
+    if (!response?.ok) {
+      throw new Error(
+        `Failed to fetch live inventory snapshot from ${snapshotSourceLabel} (HTTP ${response?.status ?? "unknown"})`
+      );
+    }
+    const rawBody =
+      typeof response.text === "function"
+        ? await response.text()
+        : JSON.stringify(await response.json());
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (err) {
+      const errClass = err?.name || "SyntaxError";
+      throw new Error(
+        `Live inventory snapshot from ${snapshotSourceLabel} returned malformed JSON (${errClass})`
+      );
+    }
+  } else {
+    try {
+      payload = JSON.parse(readFileSync(resolvedInputPath, "utf8"));
+    } catch (err) {
+      const errClass = typeof err?.code === "string" ? err.code : err?.name || "ReadError";
+      throw new Error(`Failed to load inventory snapshot at ${resolvedInputPath} (${errClass})`);
+    }
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error(
-      `Invalid inventory snapshot at ${resolvedInputPath}: expected a non-null JSON object`
+      `Invalid inventory snapshot at ${snapshotSourceLabel}: expected a non-null JSON object`
     );
   }
 
@@ -1034,14 +1245,14 @@ export async function runCommunityOpsMaintenance({
   if (!Array.isArray(payload.products) || payload.products.length === 0) {
     snapshotSchemaValid = false;
     errors.push(
-      `Inventory snapshot ${resolvedInputPath} is missing a non-empty products array`
+      `Inventory snapshot ${snapshotSourceLabel} is missing a non-empty products array`
     );
   }
   const snapshotValidationErrors = validateMonitorPayload(payload);
   if (snapshotValidationErrors.length > 0) {
     snapshotSchemaValid = false;
     errors.push(
-      `Inventory snapshot ${resolvedInputPath} failed monitor schema validation (${snapshotValidationErrors.length} error(s)): ${snapshotValidationErrors.slice(0, 5).join("; ")}`
+      `Inventory snapshot ${snapshotSourceLabel} failed monitor schema validation (${snapshotValidationErrors.length} error(s)): ${snapshotValidationErrors.slice(0, 5).join("; ")}`
     );
   }
 
@@ -1059,11 +1270,11 @@ export async function runCommunityOpsMaintenance({
   let snapshotTimestampValid = true;
   if (hasGeneratedAt && !Number.isFinite(generatedAtMs)) {
     snapshotTimestampValid = false;
-    errors.push(`Inventory snapshot ${resolvedInputPath} has an invalid generatedAt timestamp`);
+    errors.push(`Inventory snapshot ${snapshotSourceLabel} has an invalid generatedAt timestamp`);
   }
   if (hasPublishedAt && !Number.isFinite(publishedAtMs)) {
     snapshotTimestampValid = false;
-    errors.push(`Inventory snapshot ${resolvedInputPath} has an invalid publishedAt timestamp`);
+    errors.push(`Inventory snapshot ${snapshotSourceLabel} has an invalid publishedAt timestamp`);
   }
   if (Number.isFinite(generatedAtMs) && generatedAtMs > nowMs + MAX_FUTURE_CLOCK_SKEW_MS) {
     snapshotTimestampValid = false;
@@ -1096,7 +1307,7 @@ export async function runCommunityOpsMaintenance({
 
   if (!Number.isFinite(snapshotMs)) {
     snapshotTimestampValid = false;
-    errors.push(`Inventory snapshot ${resolvedInputPath} lacks a valid generatedAt/publishedAt timestamp`);
+    errors.push(`Inventory snapshot ${snapshotSourceLabel} lacks a valid generatedAt/publishedAt timestamp`);
   } else if (snapshotAgeMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     snapshotTimestampValid = false;
     const aheadHours = ((-snapshotAgeMs) / 3_600_000).toFixed(2);
@@ -1262,6 +1473,8 @@ const COMMUNITY_OPS_USAGE = [
   "the public Telegram daily digest.",
   "",
   "Options:",
+  "  --fetch-live                    Validate live <site-origin>/data/products.json in memory (keeps local products.json untouched; still writes social digest to --out-dir)",
+  "  --audit-all-qrs                 Audit all fixed WeChat QR group slots (1..9) in wechat-qr-meta.json alongside active runtime slots",
   "  --push-tg-digest                Send public Telegram daily digest after clean preflight",
   "  --force-public                  Force public Telegram digest even if already sent today",
   "  --allow-stale-snapshot          Allow broadcasting even when snapshot exceeds freshness limit",
@@ -1279,6 +1492,8 @@ const COMMUNITY_OPS_USAGE = [
 
 export function parseCommunityOpsCliArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
+    fetchLiveSnapshot: false,
+    auditAllManifestQrs: false,
     pushTgDigest: false,
     forcePublicDigest: false,
     allowStaleSnapshot: false,
@@ -1329,6 +1544,14 @@ export function parseCommunityOpsCliArgs(argv = process.argv.slice(2), env = pro
     const arg = String(argv[i]);
     if (arg === "-h" || arg === "--help") {
       opts.help = true;
+      continue;
+    }
+    if (arg === "--fetch-live") {
+      opts.fetchLiveSnapshot = true;
+      continue;
+    }
+    if (arg === "--audit-all-qrs") {
+      opts.auditAllManifestQrs = true;
       continue;
     }
     if (arg === "--push-tg-digest") {

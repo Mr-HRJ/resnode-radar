@@ -768,9 +768,10 @@ async function runGuard() {
       ...new Set(entries.filter((e) => e.code !== "D" && isNodeUnitTestPath(e.path)).map((e) => e.path))
     ];
     const guardSelfTouched = shouldRunGuardSelfTests(entries);
-    const guardTestRel = "scripts/pre-commit-guard.test.mjs";
-    if (guardSelfTouched && !stagedNodeTests.includes(guardTestRel) && existsSync(join(tempStageDir, guardTestRel))) {
-      stagedNodeTests.push(guardTestRel);
+    for (const selfTestRel of ["scripts/pre-commit-guard.test.mjs", "scripts/nightly-audit.test.mjs"]) {
+      if (guardSelfTouched && !stagedNodeTests.includes(selfTestRel) && existsSync(join(tempStageDir, selfTestRel))) {
+        stagedNodeTests.push(selfTestRel);
+      }
     }
     if (stagedNodeTests.length > 0) {
       console.log(`[git-guard] Running ${stagedNodeTests.length} staged Node test file(s)...`);

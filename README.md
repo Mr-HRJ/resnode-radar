@@ -22,9 +22,9 @@ data-first: no fallback mock products are shown when live provider parsing fails
 
 - Fetches provider pages from configured sources.
 - Parses stock or order-entry evidence.
-- Writes normalized monitor data to `data/products.json`.
+- Writes normalized monitor data to `data/products.json` and lossless v2 shards under `data/v2/` + `data/snapshots/`.
 - Validates generated data before publishing it.
-- Serves a static frontend from `index.html`.
+- Serves a compiled Vue 3.5 + Vite 6 static workbench (`apps/web/index.html` -> `dist/`).
 - Separates ordinary VPS (`category: vps`) from residential/ISP-focused VPS (`category: home`). IP labels remain an independent filter; a native IP claim alone does not imply residential hosting.
 - Provides four complete views: plan discovery, provider directory, observed stock/price changes, and a buying guide.
 - Supports shareable region, route, provider, 7-dimension provider tag (`热门顶流` / `老牌稳健` / `原生家宽` / `回国优线` / `大口高配` / `高性价比` / `低价入门`, via `?provTag=`), 8-dimension plan highlight tag (`口碑爆款` / `便宜量大` / `年付特惠` / `高性价比` / `家宽直连` / `性能高配` / `紧俏余量` / `低价入门`, via `?deal=`), IP, currency, billing-cycle and availability filters; desktop tables/cards; responsive mobile cards; local bookmarks; and side-by-side comparison of up to four plans.
@@ -34,7 +34,7 @@ data-first: no fallback mock products are shown when live provider parsing fails
 
 See the [product and interaction notes](docs/product-experience.md) for the browsing flows and data boundaries.
 
-[Desktop preview](assets/site-desktop.png) · [Mobile preview](assets/site-mobile.png)
+[Desktop preview](apps/web/public/assets/site-desktop.png) · [Mobile preview](apps/web/public/assets/site-mobile.png)
 
 Previews show the checked-in snapshot and its original collection time, not current stock.
 
@@ -66,18 +66,18 @@ Install dependencies:
 npm ci --ignore-scripts
 ```
 
-Seed v2 snapshot shards from `data/products.json`, build assets, run workspace checks & tests, and start local preview:
+Seed v2 snapshot shards from `data/products.json`, build assets, run workspace checks & tests, and start a read-only local preview:
 
 ```sh
 npm run monitor:seed-v2
 npm run build:vps
 npm run check
 npm test
-npm run test:e2e
-npm run serve
+npm run monitor:validate
+npm run serve:static
 ```
 
-Open `http://127.0.0.1:4173/`.
+Open `http://127.0.0.1:4173/` (`npm run serve` additionally runs the live 20-minute collector daemon).
 
 ## Public Site
 
@@ -143,8 +143,8 @@ schedule alone does not prove a run occurred.
 The directory contains 121 unique providers: all 117 entries from the public
 [MeowVPS directory](https://meowvps.com/VPS/) observed on 2026-11-22 (64 collected
 and 53 marked as collecting), deduplicated and merged with this site's existing
-providers and official ZgoCloud, BERO HOST, and Spartan Host catalogs. `providers.js` holds factual directory metadata;
-`monitor/sources.json` configures an automated read for every provider. Directory
+providers and official ZgoCloud, BERO HOST, and Spartan Host catalogs. `providers.js` (`packages/contracts/src/providers-catalog.js`) holds factual directory metadata;
+`apps/collector/config/sources.json` configures an automated read for every provider. Directory
 inclusion is not a claim that every provider exposes usable stock.
 
 The collector keeps the existing provider adapters and adds bounded official

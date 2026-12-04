@@ -24,6 +24,8 @@ const ENV_ALLOWLIST = [
   "PATH",
   "HOME",
   "TMPDIR",
+  "TMP",
+  "TEMP",
   "USER",
   "LOGNAME",
   "LANG",
@@ -31,8 +33,13 @@ const ENV_ALLOWLIST = [
   "LC_CTYPE",
   "TERM",
   "SHELL",
-  "T3_AUDIT_LOCK_FD",
-  "T3_AUDIT_LOCK_ID"
+  "XDG_CACHE_HOME",
+  "NPM_CONFIG_CACHE",
+  "npm_config_cache",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR"
 ];
 
 const KNOWN_DATA_ONLY_PATHS = new Set(["data/products.json", "data/fx.json"]);
@@ -107,12 +114,12 @@ function getVerifiedAuditLockFd() {
 }
 
 function auditChildStdio(stdoutMode = "inherit", stderrMode = "inherit") {
-  const fd3 = getVerifiedAuditLockFd();
-  return fd3 === 3 ? ["ignore", stdoutMode, stderrMode, 3] : ["ignore", stdoutMode, stderrMode];
+  // Explicitly close inherited non-CLOEXEC FD 3 in all child processes while parent retains kernel flock until exit.
+  return ["ignore", stdoutMode, stderrMode, "ignore"];
 }
 
 // Acquire kernel flock(2) via python3 os.execvp with verified regular-file FD 3:
-// All child processes (including initial prune, git queries, setup, npm, and cleanup) inherit FD 3.
+// The re-exec'd parent nightly-audit.mjs process retains FD 3 until exit without leaking it to child processes.
 if (getVerifiedAuditLockFd() === null) {
   mkdirSync(stateDir, { recursive: true });
   const res = spawnSync(
@@ -383,15 +390,19 @@ try {
     stdio: auditChildStdio("inherit", "inherit")
   });
 
-  const cleanEnv = buildHermeticEnv({
-    T3_TARGET_WORKTREE: tempWorktree,
+  const verifyEnv = buildHermeticEnv();
+  const validateEnv = buildHermeticEnv({
     MONITOR_DATA_DIR: join(tempWorktree, "data"),
     MONITOR_OUTPUT: join(tempWorktree, "data", "products.json")
   });
+  const setupEnv = {
+    ...validateEnv,
+    T3_TARGET_WORKTREE: tempWorktree
+  };
 
   execFileSync(process.execPath, [join(repoRoot, "scripts", "t3-worktree-setup.mjs")], {
     cwd: tempWorktree,
-    env: cleanEnv,
+    env: setupEnv,
     stdio: auditChildStdio("inherit", "inherit")
   });
 
@@ -406,7 +417,7 @@ try {
   if (mode.startsWith("short-circuit")) {
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
-      env: cleanEnv,
+      env: validateEnv,
       stdio: auditChildStdio("inherit", "inherit")
     });
     if (mode === "short-circuit-data-only" && pinnedSha !== prevSha) {
@@ -415,17 +426,17 @@ try {
   } else {
     execFileSync("npm", ["run", "check"], {
       cwd: tempWorktree,
-      env: cleanEnv,
+      env: verifyEnv,
       stdio: auditChildStdio("inherit", "inherit")
     });
     execFileSync("npm", ["test"], {
       cwd: tempWorktree,
-      env: cleanEnv,
+      env: verifyEnv,
       stdio: auditChildStdio("inherit", "inherit")
     });
     execFileSync("npm", ["run", "monitor:validate"], {
       cwd: tempWorktree,
-      env: cleanEnv,
+      env: validateEnv,
       stdio: auditChildStdio("inherit", "inherit")
     });
   }

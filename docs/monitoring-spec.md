@@ -6,10 +6,10 @@ Build a real, source-backed VPS monitoring site. The public page must display on
 
 ## Directory and public catalog coverage (2026-11-22)
 
-`providers.js` contains 121 deduplicated directory entries (all 117 entries from
+`providers.js` (`packages/contracts/src/providers-catalog.js`) contains 121 deduplicated directory entries (all 117 entries from
 the public MeowVPS directory, including both collected and collecting vendors,
 merged without duplication with existing site providers), each mapped to at
-least one `providerId` in `monitor/sources.json`. The MeowVPS directory supplies
+least one `providerId` in `apps/collector/config/sources.json`. The MeowVPS directory supplies
 factual vendor metadata only; stock and prices come from official vendor pages
 or the existing explicitly labeled AaITR snapshot adapter.
 
@@ -22,22 +22,19 @@ mean a real plan with public pricing but no usable availability signal.
 `collection.pageLimitReached` means more catalog links were discovered than the
 per-run budget allowed; it must not be presented as complete SKU coverage.
 `stockCount` is null unless an explicit nonnegative quantity is available.
-Negative API sentinel values are not displayed as quantities. The frontend's
-`pricing.js` preserves original currencies and only derives a monthly
+Negative API sentinel values are not displayed as quantities. Shared pricing
+contracts (`packages/contracts/src/pricing.js`, re-exported by `pricing.js`) preserve original currencies and only derive a monthly
 comparison amount from a known billing period, excluding configurable base
 prices.
 
-The current homepage uses `radar.css`, `directory.js`, `discovery.js`,
-`product-view.js`, `saved.js`, and `pricing.js`; legacy review templates retain
-`styles.css`. Cloudflare publishes only the static allowlist in
-`scripts/build-cloudflare.mjs`. Four navigable views cover discovery, providers,
+The v2 frontend (`apps/web/`, compiled via `scripts/build-vps.mjs` for VPS production or `scripts/build-cloudflare.mjs` for the legacy Worker) renders the Vue 3.5 + Element Plus + `@tanstack/vue-virtual` workbench (`apps/web/index.html`) and standalone review dossiers (`apps/web/reviews/*.html`). Four navigable views cover discovery, providers,
 observed changes, and buying guidance. See [product behavior](product-experience.md).
 
-## Observed changes and reference exchange rates (2026-11-11)
+## Observed changes and reference exchange rates (2026-11-11, updated for v2 dual-write)
 
-`schemaVersion: 1` retains all existing record fields and adds `events`,
-`eventTracking`, and optional `exchangeRates` to the top-level payload.
-`scripts/radar-events.mjs` compares consecutive observations with unique,
+`schemaVersion: 1` (`data/products.json`) retains all existing record fields and adds `events`,
+`eventTracking`, and optional `exchangeRates` to the top-level payload, while the v2 publisher (`apps/collector/src/publisher/index.js`) atomically dual-writes `data/v2/latest.json` and `data/snapshots/<snapshotId>/{snapshot.json,audit/<sourceId>.json}`.
+`apps/collector/src/events/radar-events.js` (re-exported by `scripts/radar-events.mjs`) compares consecutive observations with unique,
 compatible identities and timestamps. Stock events require both observations to
 have known states; missing products, unknown/blocked sources, newly discovered
 catalogs and Reader snapshots never create apparent restocks or sellouts. Price
@@ -45,8 +42,8 @@ events require unchanged currency, billing period and variant specifications.
 The first run establishes an empty baseline. History retains seven days and at
 most 300 events.
 
-`scripts/fx-rates.mjs` reads official ECB daily XML into `data/fx.json` before
-scheduled monitoring. `monitor.mjs` embeds a validated local snapshot without
+`apps/collector/src/fx/fx-rates.js` (re-exported by `scripts/fx-rates.mjs`) reads official ECB daily XML into `data/fx.json` before
+scheduled monitoring. `scripts/monitor.mjs` (`apps/collector/src/runner.js`) embeds a validated local snapshot without
 making an additional request. Failed FX updates preserve the cache and its
 original date. The frontend keeps original bills visible, excludes unknown
 cycles and configurable starting prices from monthly estimates, and stops using

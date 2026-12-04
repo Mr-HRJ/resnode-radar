@@ -25,16 +25,16 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Ensure headless Chrome for browser E2E
-        run: command -v google-chrome || npx --yes playwright-core install --with-deps chromium
+        run: command -v google-chrome || ./node_modules/.bin/playwright-core install --with-deps chromium
 
       - name: Workspace syntax & shim check
         run: npm run check
 
-      - name: Unit, integration & browser E2E regression tests
-        run: npm test
-
       - name: Seed & validate monitor data (v1 + v2 parity)
         run: npm run monitor:seed-v2 && npm run monitor:validate
+
+      - name: Unit, integration & browser E2E regression tests
+        run: npm test
 
       - name: Build Cloudflare assets
         run: npm run build:cloudflare
