@@ -221,7 +221,10 @@ export function formatPriceLabel(product, quote = priceQuote(product || {})) {
   const symbol = currencySymbols[quote.currency];
   if (!symbol || quote.amount === null || quote.period.startsWith("周期")) return original;
   const period = quote.period === "季" ? "季度" : quote.period;
-  return `${symbol}${quoteAmountFormat.format(quote.amount)}/${period}${quote.baseOnly ? "起" : ""}`;
+  const amtStr = String(quote.amount);
+  const formattedAmt =
+    amtStr.includes("e") || amtStr.includes("E") ? quoteAmountFormat.format(quote.amount) : amtStr;
+  return `${symbol}${formattedAmt}/${period}${quote.baseOnly ? "起" : ""}`;
 }
 
 export const STALE_AFTER_MINUTES = 30;
@@ -267,11 +270,11 @@ export function fxFreshness(snapshot, now = Date.now()) {
   return { valid: true, expired: false, date: snapshot.date, label: `ECB ${snapshot.date}` };
 }
 
-export function describePricing(product, exchangeRates, now = Date.now()) {
+export function describePricing(product, exchangeRates, now = Date.now(), precomputedFx = null) {
   const quote = priceQuote(product || {});
   const originalLabel = plain(product?.price) || "未公开报价";
   const displayLabel = formatPriceLabel(product, quote);
-  const fx = fxFreshness(exchangeRates, now);
+  const fx = precomputedFx ?? fxFreshness(exchangeRates, now);
   const cnyMonthly = monthlyCnyFromQuote(quote, exchangeRates, now);
 
   if (quote.amount === null) {
@@ -426,13 +429,14 @@ const coreRouteKeys = ["cn2", "9929", "cmin2", "4837", "iij_sb", "hinet", "bgp"]
 const carrierKey = /^(?:route|routing|carrier|network|线路|線路|网络|網絡|运营商|運營商|电信|電信|联通|聯通|移动|移動)$/i;
 const namedCnCarrierKey = /^(?:电信|電信|联通|聯通|移动|移動)$/i;
 
-export function declaredRouteText(product) {
+export function declaredRouteText(product, precomputedFeatures = null) {
+  const feats = precomputedFeatures ?? featureEntries(product);
   const parts = [
     sanitizeDeclaredRoute(product?.route, product),
     inferVerifiedSeriesRoute(product),
     product?.name,
     product?.carrier,
-    ...featureEntries(product)
+    ...feats
       .filter(([key]) => !key || carrierKey.test(key))
       .map(([key, content]) => (key && namedCnCarrierKey.test(key) ? `${key}: ${content}` : content))
   ]
@@ -450,23 +454,42 @@ const cnOptRouteFilterKeys = new Set(["cn2", "9929", "cmin2", "4837", "iij_sb"])
 const OUTBOUND_ONLY_CLAUSE_RE = new RegExp(OUTBOUND_ONLY_ROUTE_CLAUSE_SOURCE, "gi");
 const NO_CN_OPT_NEGATION_RE = new RegExp(NO_CN_OPT_NEGATION_SOURCE, "gi");
 
-export function matchesRoute(product, value) {
-  if (value === "all") return true;
-  const declared = product?._declaredRouteText ?? declaredRouteText(product);
+const routeMatchesCache = new Map();
+const MAX_ROUTE_MATCHES_CACHE = 2048;
+
+export function buildRouteMatches(declared) {
+  const hit = routeMatchesCache.get(declared);
+  if (hit !== undefined) return hit;
   const returnDeclared = declared.replace(OUTBOUND_ONLY_CLAUSE_RE, " ");
   const noCnOpt = hasExplicitUnoptimizedReturn(declared);
-  const matchesKey = (key) => {
-    if (cnOptRouteFilterKeys.has(key)) {
-      return !noCnOpt && routePatterns[key].test(returnDeclared);
-    }
-    return routePatterns[key].test(declared);
-  };
-  if (value === "other") return !coreRouteKeys.some(matchesKey);
-  return Object.hasOwn(routePatterns, value) && matchesKey(value);
+  const cn2 = !noCnOpt && routePatterns.cn2.test(returnDeclared);
+  const r9929 = !noCnOpt && routePatterns["9929"].test(returnDeclared);
+  const cmin2 = !noCnOpt && routePatterns.cmin2.test(returnDeclared);
+  const r4837 = !noCnOpt && routePatterns["4837"].test(returnDeclared);
+  const iij_sb = !noCnOpt && routePatterns.iij_sb.test(returnDeclared);
+  const hinet = routePatterns.hinet.test(declared);
+  const bgp = routePatterns.bgp.test(declared);
+  const other = !(cn2 || r9929 || cmin2 || r4837 || iij_sb || hinet || bgp);
+  const res = Object.freeze({ cn2, "9929": r9929, cmin2, "4837": r4837, iij_sb, hinet, bgp, other });
+  if (routeMatchesCache.size >= MAX_ROUTE_MATCHES_CACHE) routeMatchesCache.clear();
+  routeMatchesCache.set(declared, res);
+  return res;
 }
 
-export function detectedRoutes(product) {
+export function matchesRoute(product, value) {
+  if (value === "all") return true;
+  const pre = product?._routeMatches;
+  if (pre && Object.hasOwn(pre, value)) {
+    return pre[value];
+  }
   const declared = product?._declaredRouteText ?? declaredRouteText(product);
+  const map = buildRouteMatches(declared);
+  if (Object.hasOwn(map, value)) return map[value];
+  return false;
+}
+
+export function detectedRoutes(product, precomputedDeclared = null) {
+  const declared = precomputedDeclared ?? product?._declaredRouteText ?? declaredRouteText(product);
   const returnDeclared = declared.replace(OUTBOUND_ONLY_CLAUSE_RE, " ");
   const noCnOpt = hasExplicitUnoptimizedReturn(declared);
   const found = [];
@@ -612,8 +635,26 @@ function assignCarrierBackbone(carrierName, prefix, routeToken) {
   return { carrier: carrierName, short: defaultShort, full: defaultFull, premium: false, tone: defaultTone };
 }
 
-export function describeRouteProfile(product, { isResidential = false, isDualIsp = false, isNativeIp = false, isNat = false } = {}) {
-  const declared = product?._declaredRouteText ?? declaredRouteText(product);
+const THREE_NET_PREFIX_SRC = String.raw`(?:(?:三网|三網)(?:双向|雙向|双程|雙程|回程|\s)*|(?:双向|雙向|双程|雙程|回程)\s*(?:三网|三網)\s*)`;
+const THREE_NET_CN2_GIA_RE = new RegExp(`${THREE_NET_PREFIX_SRC}cn\\s*2\\s*gia`, "i");
+const THREE_NET_9929_RE = new RegExp(`${THREE_NET_PREFIX_SRC}(?:as\\s*)?(?:9929|cuii)`, "i");
+const THREE_NET_CMIN2_RE = new RegExp(`${THREE_NET_PREFIX_SRC}(?:cmi\\s*n\\s*2|cmi\\s*2|as\\s*58807)`, "i");
+const THREE_NET_4837_RE = new RegExp(`${THREE_NET_PREFIX_SRC}(?:as\\s*)?4837`, "i");
+
+const routeProfileCache = new Map();
+const MAX_ROUTE_PROFILE_CACHE = 2048;
+
+export function describeRouteProfile(
+  product,
+  { isResidential = false, isDualIsp = false, isNativeIp = false, isNat = false } = {},
+  precomputedDeclared = null
+) {
+  const declared = precomputedDeclared ?? product?._declaredRouteText ?? declaredRouteText(product);
+  const cacheKey = `${declared}\0${isResidential ? 1 : 0}${isDualIsp ? 1 : 0}${isNativeIp ? 1 : 0}${isNat ? 1 : 0}`;
+  const cached = routeProfileCache.get(cacheKey);
+  if (cached) {
+    return { ...cached, chips: cached.chips.map((c) => ({ ...c })) };
+  }
   const explicitNoCnOpt = hasExplicitUnoptimizedReturn(declared);
 
   const returnDeclared = declared.replace(OUTBOUND_ONLY_CLAUSE_RE, " ");
@@ -674,20 +715,19 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
     }
 
     // Pass 3: Expand explicit single-backbone 3-network return/bidirectional routing (never outbound-only `去程`)
-    const threeNetPrefix = String.raw`(?:(?:三网|三網)(?:双向|雙向|双程|雙程|回程|\s)*|(?:双向|雙向|双程|雙程|回程)\s*(?:三网|三網)\s*)`;
-    if (new RegExp(`${threeNetPrefix}cn\\s*2\\s*gia`, "i").test(cnOptClean)) {
+    if (THREE_NET_CN2_GIA_RE.test(cnOptClean)) {
       ct ||= { carrier: "电信", short: "电·CN2 GIA", full: "电信 CN2 GIA", premium: true, tone: "cn2" };
       cu ||= { carrier: "联通", short: "联·CN2 GIA", full: "联通回程 CN2 GIA", premium: true, tone: "cn2" };
       cm ||= { carrier: "移动", short: "移·CN2 GIA", full: "移动回程 CN2 GIA", premium: true, tone: "cn2" };
-    } else if (new RegExp(`${threeNetPrefix}(?:as\\s*)?(?:9929|cuii)`, "i").test(cnOptClean)) {
+    } else if (THREE_NET_9929_RE.test(cnOptClean)) {
       ct ||= { carrier: "电信", short: "电·9929", full: "电信回程 9929", premium: true, tone: "9929" };
       cu ||= { carrier: "联通", short: "联·9929", full: "联通 9929", premium: true, tone: "9929" };
       cm ||= { carrier: "移动", short: "移·9929", full: "移动回程 9929", premium: true, tone: "9929" };
-    } else if (new RegExp(`${threeNetPrefix}(?:cmi\\s*n\\s*2|cmi\\s*2|as\\s*58807)`, "i").test(cnOptClean)) {
+    } else if (THREE_NET_CMIN2_RE.test(cnOptClean)) {
       ct ||= { carrier: "电信", short: "电·CMIN2", full: "电信回程 CMIN2", premium: true, tone: "cmin2" };
       cu ||= { carrier: "联通", short: "联·CMIN2", full: "联通回程 CMIN2", premium: true, tone: "cmin2" };
       cm ||= { carrier: "移动", short: "移·CMIN2", full: "移动 CMIN2", premium: true, tone: "cmin2" };
-    } else if (new RegExp(`${threeNetPrefix}(?:as\\s*)?4837`, "i").test(cnOptClean)) {
+    } else if (THREE_NET_4837_RE.test(cnOptClean)) {
       ct ||= { carrier: "电信", short: "电·4837", full: "电信回程 4837", premium: false, tone: "4837" };
       cu ||= { carrier: "联通", short: "联·4837", full: "联通 4837", premium: false, tone: "4837" };
       cm ||= { carrier: "移动", short: "移·4837", full: "移动回程 4837", premium: false, tone: "4837" };
@@ -786,7 +826,7 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
     chips.push({ label: "NAT共享", tone: "warn" });
   }
 
-  return {
+  const profileOut = {
     netCount,
     hasCnOpt: netCount > 0 || hasSoftbank || hasIij || hasGenericCnOpt,
     headline,
@@ -794,6 +834,9 @@ export function describeRouteProfile(product, { isResidential = false, isDualIsp
     scopeBadge,
     chips: chips.slice(0, 4)
   };
+  if (routeProfileCache.size >= MAX_ROUTE_PROFILE_CACHE) routeProfileCache.clear();
+  routeProfileCache.set(cacheKey, profileOut);
+  return { ...profileOut, chips: profileOut.chips.map((c) => ({ ...c })) };
 }
 
 const fieldNames = {
@@ -878,12 +921,27 @@ function networkTraffic(network) {
   return "";
 }
 
-export function productSpecs(product) {
-  const features = featureEntries(product);
-  const hardware = segments(
-    [plain(product?.hardware), ...features.filter(([key]) => !key || /^(?:配置|hardware)$/i.test(key)).map(([, value]) => value)].join(" / ")
-  );
+const fieldNameEntries = Object.entries(fieldNames);
+const specsCache = new Map();
+const numSpecsCache = new Map();
+const MAX_SPECS_CACHE = 4096;
+
+export function productSpecs(product, precomputedFeatures = null) {
+  const features = precomputedFeatures ?? featureEntries(product);
+  const hwRaw = plain(product?.hardware);
   const network = plain(product?.bandwidth);
+  let featKey = "";
+  for (let i = 0; i < features.length; i += 1) {
+    const [k, v] = features[i];
+    if (k || v) featKey += `\x01${k}\x02${v}`;
+  }
+  const cacheKey = `${hwRaw}\0${network}\0${featKey}`;
+  const cached = specsCache.get(cacheKey);
+  if (cached) return { ...cached };
+
+  const hardware = segments(
+    [hwRaw, ...features.filter(([key]) => !key || /^(?:配置|hardware)$/i.test(key)).map(([, value]) => value)].join(" / ")
+  );
   const result = { cpu: "", memory: "", disk: "", bandwidth: "", traffic: "" };
   const declared = [
     ...features.map(([k, v]) => [k, normalizeParentheses(v)]),
@@ -891,7 +949,8 @@ export function productSpecs(product) {
     ...segments(network).map(labeled)
   ];
   for (const [key, value] of declared) {
-    for (const [kind, pattern] of Object.entries(fieldNames)) {
+    for (let i = 0; i < fieldNameEntries.length; i += 1) {
+      const [kind, pattern] = fieldNameEntries[i];
       if (!result[kind] && pattern.test(key)) result[kind] = declaredSpec(kind, value, key);
     }
   }
@@ -908,7 +967,16 @@ export function productSpecs(product) {
   }
   result.bandwidth ||= speed(network);
   result.traffic ||= networkTraffic(network);
-  return Object.fromEntries(Object.entries(result).map(([key, value]) => [key, value || "未标明"]));
+  const out = {
+    cpu: result.cpu || "未标明",
+    memory: result.memory || "未标明",
+    disk: result.disk || "未标明",
+    bandwidth: result.bandwidth || "未标明",
+    traffic: result.traffic || "未标明"
+  };
+  if (specsCache.size >= MAX_SPECS_CACHE) specsCache.clear();
+  specsCache.set(cacheKey, out);
+  return { ...out };
 }
 
 function parseCapacityToGb(raw) {
@@ -936,7 +1004,12 @@ function parseCapacityToGb(raw) {
 }
 
 export function parseNumericSpecs(product, specs = productSpecs(product)) {
-  const hwSegs = segments(product?.hardware);
+  const hwPlain = plain(product?.hardware);
+  const cacheKey = `${hwPlain}\0${specs.cpu}\0${specs.memory}\0${specs.disk}\0${specs.bandwidth}\0${specs.traffic}`;
+  const cached = numSpecsCache.get(cacheKey);
+  if (cached) return { ...cached };
+
+  const hwSegs = segments(hwPlain);
 
   // CPU cores
   let cpuCores = null;
@@ -984,7 +1057,7 @@ export function parseNumericSpecs(product, specs = productSpecs(product)) {
   const unlimitedTraffic = trRaw === "不限流量";
   const trafficGb = unlimitedTraffic ? Infinity : parseCapacityToGb(trRaw.split("@")[0]);
 
-  return {
+  const out = {
     cpuCores,
     memoryGb,
     diskGb,
@@ -992,6 +1065,9 @@ export function parseNumericSpecs(product, specs = productSpecs(product)) {
     trafficGb,
     unlimitedTraffic
   };
+  if (numSpecsCache.size >= MAX_SPECS_CACHE) numSpecsCache.clear();
+  numSpecsCache.set(cacheKey, out);
+  return { ...out };
 }
 
 const countryPatterns = [
@@ -1029,14 +1105,23 @@ function cleanRegionInput(region) {
     .replace(/\b(USA?|United States),?\s+CA\b/gi, "$1 California");
 }
 
+const regionFlagCache = new Map();
+const MAX_REGION_CACHE = 1024;
+
 export function regionFlag(region) {
   const raw = plain(region);
   if (!raw || /多地区|多地區|全球|多国|多國|global|worldwide|multiple/i.test(raw)) return "◎";
+  const cached = regionFlagCache.get(raw);
+  if (cached !== undefined) return cached;
   const value = cleanRegionInput(raw);
   const matches = countryPatterns.filter(([, pattern]) => pattern.test(value));
-  if (matches.length !== 1) return "◎";
-  const code = matches[0][0];
-  return [...code].map((letter) => String.fromCodePoint(127397 + letter.charCodeAt(0))).join("");
+  const flag =
+    matches.length === 1
+      ? [...matches[0][0]].map((letter) => String.fromCodePoint(127397 + letter.charCodeAt(0))).join("")
+      : "◎";
+  if (regionFlagCache.size >= MAX_REGION_CACHE) regionFlagCache.clear();
+  regionFlagCache.set(raw, flag);
+  return flag;
 }
 
 export function productRegions(product) {
@@ -1104,9 +1189,39 @@ const extraIsoPatterns = [
 ];
 
 const allCountryPatterns = [...countryPatterns, ...extraIsoPatterns];
+const cityHintsMap = new Map();
+for (const [c, city, re] of cityHintsByCountry) {
+  let list = cityHintsMap.get(c);
+  if (!list) {
+    list = [];
+    cityHintsMap.set(c, list);
+  }
+  list.push([city, re]);
+}
+const singleRegionCodeCache = new Map();
+const macroRegionsCache = new Map();
+const DIRECT_MACRO_CODES = new Set(["US", "HK", "JP", "TW", "SG", "GB", "DE", "KR"]);
 
-export function describeLocation(product) {
-  const regions = productRegions(product);
+function resolveSingleRegionCode(first) {
+  const hit = singleRegionCodeCache.get(first);
+  if (hit !== undefined) return hit;
+  const cleaned = cleanRegionInput(first);
+  const code =
+    countryPatterns.find(([, pat]) => pat.test(cleaned))?.[0] ||
+    extraIsoPatterns.find(([, pat]) => pat.test(cleaned))?.[0] ||
+    "";
+  if (singleRegionCodeCache.size >= MAX_REGION_CACHE) singleRegionCodeCache.clear();
+  singleRegionCodeCache.set(first, code);
+  return code;
+}
+
+export function describeLocation(
+  product,
+  precomputedRegions = null,
+  precomputedFeatures = null,
+  precomputedMacros = null
+) {
+  const regions = precomputedRegions ?? productRegions(product);
   if (regions.length === 0) {
     return { code: "--", primary: "待核验", sub: "", isPending: true, fullTitle: "官方页未单列机房地区，请以订购页为准" };
   }
@@ -1123,25 +1238,33 @@ export function describeLocation(product) {
     };
   }
 
-  const cleaned = cleanRegionInput(first);
+  const macro0 = (precomputedMacros ?? product?._macroRegions)?.[0];
   const code =
-    countryPatterns.find(([, pat]) => pat.test(cleaned))?.[0] ||
-    extraIsoPatterns.find(([, pat]) => pat.test(cleaned))?.[0] ||
-    (product._macroRegions?.[0] === "APAC" ? "AP" : product._macroRegions?.[0] === "MULTI" ? "GL" : product._macroRegions?.[0] || "GL");
+    resolveSingleRegionCode(first) ||
+    (macro0 === "APAC" ? "AP" : macro0 === "MULTI" ? "GL" : macro0 || "GL");
 
   const parts = first.split(/\s*[·\-/]\s*/).filter(Boolean);
   let primary = parts.length > 1 ? parts[parts.length - 1] : first;
   let sub = parts.length > 1 ? parts[0] : "";
 
-  if (!sub && code && code !== "GL") {
-    const cardHintText = `${first} ${plain(product?.name)} ${plain(product?.route)} ${plain(product?.note)} ${featureEntries(product).flat().join(" ")}`;
-    const urlHintText = `${extractStoreUrlSlug(product?.sourceUrl)} ${extractStoreUrlSlug(product?.orderUrl)}`;
-    const cityMatch =
-      cityHintsByCountry.find(([c, city, re]) => c === code && city !== first && re.test(cardHintText)) ||
-      cityHintsByCountry.find(([c, city, re]) => c === code && city !== first && re.test(urlHintText));
+  const countryCities = !sub && code && code !== "GL" ? cityHintsMap.get(code) : null;
+  if (countryCities) {
+    const feats = precomputedFeatures ?? featureEntries(product);
+    let featFlat = "";
+    for (let i = 0; i < feats.length; i += 1) {
+      const [k, v] = feats[i];
+      if (k) featFlat += ` ${k}`;
+      if (v) featFlat += ` ${v}`;
+    }
+    const cardHintText = `${first} ${plain(product?.name)} ${plain(product?.route)} ${plain(product?.note)}${featFlat}`;
+    let cityMatch = countryCities.find(([city, re]) => city !== first && re.test(cardHintText));
+    if (!cityMatch) {
+      const urlHintText = `${extractStoreUrlSlug(product?.sourceUrl)} ${extractStoreUrlSlug(product?.orderUrl)}`;
+      cityMatch = countryCities.find(([city, re]) => city !== first && re.test(urlHintText));
+    }
     if (cityMatch) {
       sub = first;
-      primary = cityMatch[1];
+      primary = cityMatch[0];
     }
   }
 
@@ -1159,20 +1282,44 @@ export function describeLocation(product) {
   };
 }
 
-export function macroRegionsFor(product) {
-  const declared = productRegions(product);
-  const fallback = declared.length ? declared : [product?.name, product?.provider].filter(Boolean);
+export function macroRegionsFor(product, precomputedRegions = null) {
+  const declared = precomputedRegions ?? productRegions(product);
+  if (declared.length > 0) {
+    const key = declared.length === 1 ? declared[0] : declared.join("\0");
+    const cached = macroRegionsCache.get(key);
+    if (cached) return [...cached];
+    const macros = new Set();
+    for (const item of declared) {
+      if (/多地区|多地區|全球|多国|多國|global|worldwide|multiple/i.test(item)) {
+        macros.add("MULTI");
+        continue;
+      }
+      const cleaned = cleanRegionInput(item);
+      const matchedCodes = [...new Set(allCountryPatterns.filter(([, pattern]) => pattern.test(cleaned)).map(([code]) => code))];
+      if (matchedCodes.length > 1) macros.add("MULTI");
+      for (const code of matchedCodes) {
+        if (DIRECT_MACRO_CODES.has(code)) macros.add(code);
+        else if (euCodes.has(code)) macros.add("EU");
+        else if (apacCodes.has(code)) macros.add("APAC");
+      }
+      if (matchedCodes.length === 0) {
+        if (/(?:^|[^a-z])eu(?:[^a-z]|$)|\beurope\b|欧洲|歐洲/i.test(cleaned)) macros.add("EU");
+        else if (/\bapac\b|亚太|亞太/i.test(cleaned)) macros.add("APAC");
+      }
+    }
+    const res = [...macros];
+    if (macroRegionsCache.size >= MAX_REGION_CACHE) macroRegionsCache.clear();
+    macroRegionsCache.set(key, res);
+    return [...res];
+  }
+
+  const fallback = [product?.name, product?.provider].filter(Boolean);
   const macros = new Set();
   for (const item of fallback) {
-    if (declared.length && /多地区|多地區|全球|多国|多國|global|worldwide|multiple/i.test(item)) {
-      macros.add("MULTI");
-      continue;
-    }
     const cleaned = cleanRegionInput(item);
     const matchedCodes = [...new Set(allCountryPatterns.filter(([, pattern]) => pattern.test(cleaned)).map(([code]) => code))];
-    if (declared.length && matchedCodes.length > 1) macros.add("MULTI");
     for (const code of matchedCodes) {
-      if (["US", "HK", "JP", "TW", "SG", "GB", "DE", "KR"].includes(code)) macros.add(code);
+      if (DIRECT_MACRO_CODES.has(code)) macros.add(code);
       else if (euCodes.has(code)) macros.add("EU");
       else if (apacCodes.has(code)) macros.add("APAC");
     }
@@ -1180,7 +1327,7 @@ export function macroRegionsFor(product) {
       if (/(?:^|[^a-z])eu(?:[^a-z]|$)|\beurope\b|欧洲|歐洲/i.test(cleaned)) macros.add("EU");
       else if (/\bapac\b|亚太|亞太/i.test(cleaned)) macros.add("APAC");
     }
-    if (!declared.length && macros.size) break;
+    if (macros.size) break;
   }
   return [...macros];
 }
@@ -1211,7 +1358,12 @@ for (const provider of providers) {
   }
 }
 
-export function productSearchText(product, specs = productSpecs(product)) {
+export function productSearchText(
+  product,
+  specs = productSpecs(product),
+  precomputedFeatures = null,
+  precomputedRegions = null
+) {
   if (!product || typeof product !== "object") return "";
   const provider =
     (product.providerId ? searchProviderById.get(normalizeSearch(product.providerId)) : null) ||
@@ -1225,13 +1377,13 @@ export function productSearchText(product, specs = productSpecs(product)) {
   const provStatic = provider ? searchProviderStaticText.get(provider) : "";
   if (provStatic) parts.push(provStatic);
   pushPlain(product?.name);
-  for (const r of productRegions(product)) pushPlain(r);
+  for (const r of precomputedRegions ?? productRegions(product)) pushPlain(r);
   pushPlain(sanitizeDeclaredRoute(product?.route, product));
   pushPlain(inferVerifiedSeriesRoute(product));
   pushPlain(product?.carrier);
   pushPlain(product?.hardware);
   pushPlain(product?.bandwidth);
-  for (const pair of featureEntries(product)) {
+  for (const pair of precomputedFeatures ?? featureEntries(product)) {
     pushPlain(pair[0]);
     pushPlain(pair[1]);
   }

@@ -1,8 +1,25 @@
 import { providers } from "./providers-catalog.js";
 
+const NFKC_SAFE_CLEAN_RE = /^[\x20-\x7e\u4e00-\u9fff·•—–¥€£]+$/;
+const MULTI_WS_CLEAN_RE = /\s+/g;
+
 function cleanText(value) {
-  if (typeof value !== "string" && typeof value !== "number") return "";
-  return String(value).normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (typeof value === "number") return String(value);
+  if (typeof value !== "string" || value.length === 0) return "";
+  const len = value.length;
+  if (
+    value.charCodeAt(0) > 32 &&
+    value.charCodeAt(len - 1) > 32 &&
+    !value.includes("  ") &&
+    !value.includes("\n") &&
+    !value.includes("\t") &&
+    !value.includes("\r") &&
+    NFKC_SAFE_CLEAN_RE.test(value)
+  ) {
+    return value;
+  }
+  const norm = NFKC_SAFE_CLEAN_RE.test(value) ? value : value.normalize("NFKC");
+  return norm.replace(MULTI_WS_CLEAN_RE, " ").trim();
 }
 
 export const NON_RESIDENTIAL_NEGATION_SOURCE =
@@ -58,21 +75,32 @@ const POSITIVE_ROUTE_EXTRACT_RE = new RegExp(
   "gi"
 );
 
+const NEGATION_KEYWORD_GUARD_RE =
+  /非|不是|并非|並非|无|無|不含|没有|沒有|不提供|不支持|不保证|不保證|不属于|不屬於|广播|\b(?:non|not|no|without)[-\s]|\bsemi[-\s]*residential/i;
+const UNOPT_KEYWORD_GUARD_RE =
+  /非|不是|并非|並非|无|無|不含|没有|沒有|不提供|不支持|不保证|不保證|去程|回程|返程|\b(?:no|without)\s|\b(?:not|non)[-\s]|\boutbound|\breturn\s/i;
+
 export function hasExplicitNonResidential(value) {
-  return NON_RESIDENTIAL_TEST_RE.test(cleanText(value));
+  const txt = cleanText(value);
+  if (!txt || !NEGATION_KEYWORD_GUARD_RE.test(txt)) return false;
+  return NON_RESIDENTIAL_TEST_RE.test(txt);
 }
 
 export function hasExplicitNoCnOpt(value) {
-  return NO_CN_OPT_TEST_RE.test(cleanText(value));
+  const txt = cleanText(value);
+  if (!txt || !NEGATION_KEYWORD_GUARD_RE.test(txt)) return false;
+  return NO_CN_OPT_TEST_RE.test(txt);
 }
 
 export function hasExplicitNonNativeIp(value) {
-  return NON_NATIVE_IP_TEST_RE.test(cleanText(value));
+  const txt = cleanText(value);
+  if (!txt || !NEGATION_KEYWORD_GUARD_RE.test(txt)) return false;
+  return NON_NATIVE_IP_TEST_RE.test(txt);
 }
 
 export function hasExplicitUnoptimizedReturn(value) {
   const txt = cleanText(value);
-  if (!txt) return false;
+  if (!txt || !UNOPT_KEYWORD_GUARD_RE.test(txt)) return false;
   if (NO_CN_OPT_TEST_RE.test(txt)) return true;
   if (!ORDINARY_RETURN_TEST_RE.test(txt) && !OUTBOUND_ONLY_TEST_RE.test(txt)) return false;
   const remaining = txt
@@ -139,6 +167,7 @@ export function explicitProductSignalText(product) {
 export function hasProductUnoptimizedReturn(product) {
   if (!product || typeof product !== "object") return false;
   const fullSignal = explicitProductSignalText(product);
+  if (!fullSignal || !UNOPT_KEYWORD_GUARD_RE.test(fullSignal)) return false;
   if (hasExplicitNoCnOpt(fullSignal)) return true;
   const specOnlySignal = [
     product.route,
@@ -160,7 +189,7 @@ for (const prov of providers) {
   const id = prov.id.toLowerCase();
   providerBySearchKey.set(id, id);
   for (const alias of [prov.name, ...(prov.aliases || []), ...(prov.inventoryNames || [])]) {
-    if (alias) providerBySearchKey.set(cleanText(alias).toLocaleLowerCase("zh-CN"), id);
+    if (alias) providerBySearchKey.set(cleanText(alias).toLowerCase(), id);
   }
 }
 
@@ -175,13 +204,19 @@ export function resolveProviderIdFast(product) {
     if (providerBySearchKey.has(candidate)) return providerBySearchKey.get(candidate);
   }
   if (srcId === "bwh-limited-pids") return "bwh";
-  const byName = providerBySearchKey.get(cleanText(product.provider).toLocaleLowerCase("zh-CN"));
+  const byName = providerBySearchKey.get(cleanText(product.provider).toLowerCase());
   return byName || "";
 }
+
+const urlSlugCache = new Map();
+const MAX_URL_SLUG_CACHE = 2048;
 
 export function extractStoreUrlSlug(urlValue) {
   const raw = cleanText(urlValue);
   if (!raw) return "";
+  const hit = urlSlugCache.get(raw);
+  if (hit !== undefined) return hit;
+  let result = raw;
   try {
     const u = new URL(raw, "https://resnode-radar.local/");
     const parts = [u.pathname];
@@ -190,10 +225,13 @@ export function extractStoreUrlSlug(urlValue) {
     const region = u.searchParams.get("region");
     if (region) parts.push(`region=${region}`);
     if (u.hash && u.hash.length > 1) parts.push(u.hash);
-    return decodeURIComponent(parts.join(" "));
+    result = decodeURIComponent(parts.join(" "));
   } catch {
-    return raw;
+    result = raw;
   }
+  if (urlSlugCache.size >= MAX_URL_SLUG_CACHE) urlSlugCache.clear();
+  urlSlugCache.set(raw, result);
+  return result;
 }
 
 /**
@@ -228,6 +266,29 @@ export function sanitizeDeclaredRoute(rawRoute, product) {
   return route;
 }
 
+const SERIES_ROUTE_PROVIDERS = new Set([
+  "gomami",
+  "dmit",
+  "vps",
+  "bwh",
+  "neburst",
+  "saltyfish",
+  "yunyoo",
+  "akko",
+  "cloudsilk",
+  "bestvm",
+  "zgovps",
+  "halocloud",
+  "fxtransit",
+  "lamhosting",
+  "jindouyun",
+  "attvps",
+  "blossomhost",
+  "tokyonline",
+  "rivencloud",
+  "boil"
+]);
+
 /**
  * First-party verified product-series routing dictionary.
  * Strictly relies ONLY on CompactSnapshot-preserved fields and ALWAYS yields to explicit
@@ -236,7 +297,7 @@ export function sanitizeDeclaredRoute(rawRoute, product) {
 export function inferVerifiedSeriesRoute(product) {
   if (!product || typeof product !== "object") return "";
   const pid = resolveProviderIdFast(product);
-  if (!pid) return "";
+  if (!pid || !SERIES_ROUTE_PROVIDERS.has(pid)) return "";
   const name = cleanText(product.name);
   const route = cleanText(product.route);
   const region = cleanText(product.region);
@@ -435,6 +496,7 @@ export function hasUrlNatEvidence(product) {
 export function isExcludedNonVpsRecord(product) {
   if (!product || typeof product !== "object" || product.diagnostic) return false;
   const pid = resolveProviderIdFast(product);
+  if (pid !== "gomami" && pid !== "vmrack" && pid !== "yunyoo") return false;
   const name = cleanText(product.name);
   const urlSlug = `${extractStoreUrlSlug(product.sourceUrl)} ${extractStoreUrlSlug(product.orderUrl)}`;
 
@@ -651,7 +713,13 @@ export function resolveNormalizedRegions(product) {
   const pid = resolveProviderIdFast(product);
   const name = cleanText(product.name);
   const route = cleanText(product.route);
-  const urlSlug = `${extractStoreUrlSlug(product.sourceUrl)} ${extractStoreUrlSlug(product.orderUrl)}`;
+  let cachedSlug = null;
+  const getUrlSlug = () => {
+    if (cachedSlug === null) {
+      cachedSlug = `${extractStoreUrlSlug(product.sourceUrl)} ${extractStoreUrlSlug(product.orderUrl)}`;
+    }
+    return cachedSlug;
+  };
 
   // Expand slash-separated multi-country strings like "香港 / 日本 / 新加坡" (e.g. FXTRANSIT)
   if (rawList.length === 1 && rawList[0].includes("/")) {
@@ -669,6 +737,7 @@ export function resolveNormalizedRegions(product) {
 
   // Boil store paths explicitly partition HK / TW / JP / US / CA; repair legacy nav-bleed (e.g. HK store tagged "日本")
   if (pid === "boil" && explicitRegions.length === 0) {
+    const urlSlug = getUrlSlug();
     if (/\/store\/hong-?kong-/i.test(urlSlug)) return ["香港"];
     if (/\/store\/taiwan-/i.test(urlSlug)) return ["台湾"];
     if (/\/store\/japan-/i.test(urlSlug)) return ["日本"];
@@ -679,8 +748,11 @@ export function resolveNormalizedRegions(product) {
   if (
     product.adapter === "public_catalog" &&
     !CUSTOM_CATALOG_FORMAT_PROVIDERS.has(pid) &&
-    explicitRegions.length === 0
+    explicitRegions.length === 0 &&
+    rawList.length === 1 &&
+    (rawList[0] === "英国" || rawList[0] === "意大利" || /多地区|多地區/.test(rawList[0]))
   ) {
+    const urlSlug = getUrlSlug();
     const safeMetadata = `${name} ${urlSlug} ${route} ${cleanText(product.carrier)} ${cleanText(product.ipType)} ${cleanText(product.note)} ${nonDiagnosticFeatureText(product)}`;
 
     if (rawList.length === 1 && rawList[0] === "英国") {

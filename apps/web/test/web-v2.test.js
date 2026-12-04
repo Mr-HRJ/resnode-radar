@@ -1,4 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { nextTick } from "vue";
@@ -6,7 +11,11 @@ import { formatSnapshotId, projectToCompact } from "@resnode-radar/contracts";
 import AnnouncementsCard from "../src/components/radar/AnnouncementsCard.vue";
 import { mountApp } from "../src/main.js";
 import { mountReviewDossier } from "../src/review-main.js";
-import { loadRadarSnapshot, normalizeSnapshotPayloadSync } from "../src/services/snapshot-client.js";
+import {
+  LAST_V2_POINTER_STORAGE_KEY,
+  loadRadarSnapshot,
+  normalizeSnapshotPayloadSync
+} from "../src/services/snapshot-client.js";
 
 function makeCompactBundle(payload, observationsByProduct = new Map()) {
   const v1Sha256 = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
@@ -2208,5 +2217,428 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
       }
     });
     expect(asyncRes.plans.map((p) => p.name)).toEqual(["🗻JPN.Pulse.Nano"]);
+  });
+
+  it("replaces [data-boot-shell] on mount, sends priority:high on pulse, and keeps last-v2-pointer <256B and cleared on v1-fallback", async () => {
+    const now = Date.parse("2026-12-03T08:00:00.000Z");
+    const payload = makeBasePayload(now);
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    setupHostDom("https://vpsld.com/");
+    document.querySelector("[data-app-root]").innerHTML =
+      '<div class="boot-shell" data-boot-shell aria-hidden="true">Loading...</div>';
+    expect(document.querySelector("[data-boot-shell]")).not.toBeNull();
+
+    const pulsePriorities = [];
+    const origFetch = globalThis.fetch;
+    try {
+      let useRollback = false;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) {
+          pulsePriorities.push(init.priority);
+          if (useRollback) {
+            return Response.json({
+              schemaVersion: 2,
+              mode: "v1-fallback",
+              updatedAt: payload.generatedAt,
+              fallbackPath: "data/products.json"
+            });
+          }
+          return Response.json(pointer);
+        }
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) return Response.json(snapshot);
+        if (u.endsWith("/data/products.json")) return Response.json(payload);
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const app = mountApp({ initialNowMs: now, statsEndpoint: "" });
+      activeApps.push(app);
+      expect(document.querySelector("[data-boot-shell]")).toBeNull();
+      await flushUi(app);
+
+      expect(pulsePriorities[0]).toBe("high");
+      const savedRaw = window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY);
+      expect(savedRaw).toBeTruthy();
+      expect(savedRaw.length).toBeLessThan(256);
+      expect(JSON.parse(savedRaw).snapshotId).toBe(snapshotId);
+
+      // Rollback to v1-fallback immediately evicts cached v2 pointer
+      useRollback = true;
+      await app.refresh(true);
+      await flushUi(app);
+      expect(window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY)).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("recovers from corrupt/shallow/mismatched warm or immutable caches via cache:reload, aborts warm reads on rollback/switch, enforces <256B pointer budget, clears pointer on auto-v1, and hides boot-shell in noscript", async () => {
+    const indexHtml = readFileSync(resolvePath(import.meta.dirname, "../index.html"), "utf8");
+    expect(indexHtml).toContain(
+      "<noscript data-boot-noscript><style>[data-boot-shell]{display:none!important}</style></noscript>"
+    );
+    const scriptMatches = [...indexHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const prefetchScript = scriptMatches.find((m) => m[1].includes("__RADAR_PREFETCH__"))?.[1];
+    expect(prefetchScript).toBeTruthy();
+
+    const now = Date.parse("2026-12-03T09:00:00.000Z");
+    const payload = makeBasePayload(now);
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    const otherBundle = makeCompactBundle({
+      ...payload,
+      generatedAt: new Date(now - 60_000).toISOString()
+    });
+
+    // Verify SEO production build preserves <noscript data-boot-noscript> in <head> without injecting <div> into <head>
+    const seoTmp = mkdtempSync(join(tmpdir(), "radar-seo-noscript-"));
+    try {
+      const seoOutDir = join(seoTmp, "dist");
+      const seoDataDir = join(seoTmp, "data");
+      mkdirSync(seoOutDir, { recursive: true });
+      mkdirSync(seoDataDir, { recursive: true });
+      writeFileSync(join(seoOutDir, "index.html"), indexHtml, "utf8");
+      writeFileSync(join(seoDataDir, "products.json"), JSON.stringify(payload), "utf8");
+      const seoModuleHref = pathToFileURL(
+        resolvePath(import.meta.dirname, "../../../scripts/build-seo-pages.mjs")
+      ).href;
+      execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const { generateSeoAndGeoAssets } = await import(${JSON.stringify(seoModuleHref)}); generateSeoAndGeoAssets(${JSON.stringify(seoOutDir)}, { siteUrl: "https://vpsld.com/", dataDir: ${JSON.stringify(seoDataDir)} });`
+        ],
+        { stdio: "pipe" }
+      );
+      const builtIndexHtml = readFileSync(join(seoOutDir, "index.html"), "utf8");
+      const [headPart, bodyPart] = builtIndexHtml.split("</head>");
+      expect(headPart).toContain(
+        "<noscript data-boot-noscript><style>[data-boot-shell]{display:none!important}</style></noscript>"
+      );
+      expect(headPart).not.toContain("<div");
+      expect(bodyPart).toContain("data-boot-shell");
+      expect(bodyPart).toContain("<noscript>");
+      expect(bodyPart).toContain("VPS雷达 (vpsld)");
+    } finally {
+      rmSync(seoTmp, { recursive: true, force: true });
+    }
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1) Shallow-valid only-if-cached ({ schemaVersion: 2, snapshotId } missing products/dict)
+      //    must retry once with cache: "reload" and succeed
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      const snapModes1 = [];
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) {
+          snapModes1.push(init.cache);
+          if (init.cache === "only-if-cached") {
+            return Response.json({ schemaVersion: 2, snapshotId });
+          }
+          if (init.cache === "reload") {
+            return Response.json(snapshot);
+          }
+          return Response.json({ schemaVersion: 2, snapshotId });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      const resShallow = await loadRadarSnapshot({ nowMs: now });
+      expect(resShallow.mode).toBe("v2");
+      expect(resShallow.snapshotId).toBe(snapshotId);
+      expect(snapModes1).toEqual(["only-if-cached", "reload"]);
+
+      // 2) Corrupt JSON and mismatched snapshotId in immutable cache both bypass default cache via cache: "reload"
+      for (const badBody of ["{corrupt-json", JSON.stringify(otherBundle.snapshot)]) {
+        setupHostDom("https://vpsld.com/");
+        delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+        window.localStorage.setItem(
+          LAST_V2_POINTER_STORAGE_KEY,
+          JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+        );
+        const snapModes = [];
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+          if (u.endsWith(`/${snapshotId}/snapshot.json`)) {
+            snapModes.push(init.cache);
+            if (init.cache === "reload") {
+              return Response.json(snapshot);
+            }
+            // Both only-if-cached and default return the poisoned immutable cache entry!
+            return new Response(badBody, {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        };
+        new Function(prefetchScript)();
+        const recovered = await loadRadarSnapshot({ nowMs: now });
+        expect(recovered.mode).toBe("v2");
+        expect(recovered.snapshotId).toBe(snapshotId);
+        expect(snapModes).toEqual(["only-if-cached", "reload"]);
+      }
+
+      // 2a) Corrupt only-if-cached whose reload encounters a network error fires ONLY ONE reload (no default + 2nd reload) and clears pointer
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      const snapModesNetFail = [];
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) {
+          snapModesNetFail.push(init.cache);
+          if (init.cache === "reload") {
+            throw new TypeError("Failed to fetch");
+          }
+          return new Response("{corrupt-json", {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      await expect(loadRadarSnapshot({ nowMs: now })).rejects.toMatchObject({ code: "NETWORK" });
+      expect(snapModesNetFail).toEqual(["only-if-cached", "reload"]);
+      expect(window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY)).toBeNull();
+
+      // 2a-cold) Cold visit (no stored pointer): transient network error on normal default prefetch falls back to main loader's default read and succeeds
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      const coldModes = [];
+      let coldSnapAttempts = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) {
+          coldSnapAttempts += 1;
+          coldModes.push(init.cache);
+          if (coldSnapAttempts === 1) {
+            throw new TypeError("Failed to fetch");
+          }
+          return Response.json(snapshot);
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      const coldRecovered = await loadRadarSnapshot({ nowMs: now });
+      expect(coldRecovered.mode).toBe("v2");
+      expect(coldRecovered.snapshotId).toBe(snapshotId);
+      expect(coldModes).toEqual(["default", "default"]);
+
+      // 2b) Caller AbortSignal during cache: "reload" recovery immediately aborts the reload request
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      let reloadSignal = null;
+      const callerAbort = new AbortController();
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) {
+          if (init.cache === "only-if-cached") {
+            return Response.json({ schemaVersion: 2, snapshotId });
+          }
+          reloadSignal = init.signal;
+          return new Promise((_, reject) => {
+            init.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true }
+            );
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      const pendingReload = loadRadarSnapshot({
+        nowMs: now,
+        signal: callerAbort.signal
+      });
+      await vi.waitFor(() => expect(reloadSignal).toBeTruthy());
+      callerAbort.abort();
+      await expect(pendingReload).rejects.toMatchObject({ code: "ABORTED" });
+      expect(reloadSignal.aborted).toBe(true);
+
+      // 3) Pending only-if-cached body read is immediately aborted on v1-fallback OR switched snapshotId
+      for (const nextPointer of [
+        {
+          schemaVersion: 2,
+          mode: "v1-fallback",
+          updatedAt: payload.generatedAt,
+          fallbackPath: "data/products.json"
+        },
+        otherBundle.pointer
+      ]) {
+        setupHostDom("https://vpsld.com/");
+        delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+        window.localStorage.setItem(
+          LAST_V2_POINTER_STORAGE_KEY,
+          JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+        );
+        let warmReqSignal = null;
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          if (u.endsWith("/api/v1/pulse")) return Response.json(nextPointer);
+          if (u.endsWith(`/${snapshotId}/snapshot.json`) && init.cache === "only-if-cached") {
+            warmReqSignal = init.signal;
+            return {
+              ok: true,
+              status: 200,
+              json: () =>
+                new Promise((_, reject) => {
+                  init.signal?.addEventListener(
+                    "abort",
+                    () => reject(new DOMException("Aborted", "AbortError")),
+                    { once: true }
+                  );
+                })
+            };
+          }
+          if (u.endsWith(`/${otherBundle.snapshotId}/snapshot.json`)) {
+            return Response.json(otherBundle.snapshot);
+          }
+          if (u.endsWith("/data/products.json")) return Response.json(payload);
+          return new Response("Not Found", { status: 404 });
+        };
+        new Function(prefetchScript)();
+        await window.__RADAR_PREFETCH__.pointerPromise;
+        expect(warmReqSignal).toBeTruthy();
+        expect(warmReqSignal.aborted).toBe(true);
+        const loaded = await loadRadarSnapshot({ nowMs: now });
+        expect(loaded.mode).toBe(nextPointer.mode === "v1-fallback" ? "v1" : "v2");
+      }
+
+      // 3b) Switching to a new validated snapshotId whose snapshot fails (HTTP 503) immediately evicts the old stored pointer
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      let warmSwitch503Signal = null;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(otherBundle.pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`) && init.cache === "only-if-cached") {
+          warmSwitch503Signal = init.signal;
+          return {
+            ok: true,
+            status: 200,
+            json: () =>
+              new Promise((_, reject) => {
+                init.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true }
+                );
+              })
+          };
+        }
+        if (u.endsWith(`/${otherBundle.snapshotId}/snapshot.json`)) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      await expect(loadRadarSnapshot({ nowMs: now })).rejects.toMatchObject({
+        code: "HTTP",
+        status: 503
+      });
+      expect(warmSwitch503Signal?.aborted).toBe(true);
+      expect(window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY)).toBeNull();
+
+      // 4) Defense-in-depth stale pointer (>25m) auto-fallback to newer v1 aborts pending warm read AND clears stored pointer
+      setupHostDom("https://vpsld.com/");
+      delete window.__RADAR_DISABLE_AUTO_MOUNT__;
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      const stalePointer = {
+        ...pointer,
+        generatedAt: new Date(now - 40 * 60_000).toISOString(),
+        publishedAt: new Date(now - 40 * 60_000).toISOString()
+      };
+      let warmAutoV1Signal = null;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return new Response("Not Found", { status: 404 });
+        if (u.endsWith("/data/v2/latest.json")) return Response.json(stalePointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`) && init.cache === "only-if-cached") {
+          warmAutoV1Signal = init.signal;
+          return {
+            ok: true,
+            status: 200,
+            json: () =>
+              new Promise((_, reject) => {
+                init.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true }
+                );
+              })
+          };
+        }
+        if (u.endsWith("/data/products.json")) return Response.json(payload);
+        return new Response("Not Found", { status: 404 });
+      };
+      new Function(prefetchScript)();
+      const autoV1Res = await loadRadarSnapshot({ nowMs: now });
+      expect(autoV1Res.mode).toBe("v1");
+      expect(warmAutoV1Signal).toBeTruthy();
+      expect(warmAutoV1Signal.aborted).toBe(true);
+      expect(window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY)).toBeNull();
+
+      // 5) 120-char snapshotId exceeding <256B budget clears stale pointer without writing >=256B, while still loading v2
+      setupHostDom("https://vpsld.com/");
+      window.localStorage.setItem(
+        LAST_V2_POINTER_STORAGE_KEY,
+        JSON.stringify({ snapshotId, snapshotPath: pointer.snapshotPath })
+      );
+      const longId = "s".repeat(120);
+      const v1ShaLong = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+      const longBundle = projectToCompact(payload, { v1Sha256: v1ShaLong, snapshotId: longId });
+      const longPointer = {
+        ...pointer,
+        snapshotId: longId,
+        v1Sha256: v1ShaLong,
+        snapshotPath: `data/snapshots/${longId}/snapshot.json`,
+        auditDirPath: `data/snapshots/${longId}/audit`
+      };
+      const longRes = await loadRadarSnapshot({
+        nowMs: now,
+        locationHref: "https://vpsld.com/",
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.endsWith("/api/v1/pulse")) return Response.json(longPointer);
+          if (u.endsWith(`/${longId}/snapshot.json`)) return Response.json(longBundle.snapshot);
+          return new Response("Not Found", { status: 404 });
+        }
+      });
+      expect(longRes.mode).toBe("v2");
+      expect(longRes.snapshotId).toBe(longId);
+      expect(window.localStorage.getItem(LAST_V2_POINTER_STORAGE_KEY)).toBeNull();
+    } finally {
+      window.__RADAR_DISABLE_AUTO_MOUNT__ = true;
+      delete window.__RADAR_PREFETCH__;
+      globalThis.fetch = origFetch;
+    }
   });
 });

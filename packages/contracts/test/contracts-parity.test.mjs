@@ -5,23 +5,29 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import {
   CompactSnapshotSchema,
+  ROUTE_OPTIONS,
   SourceAuditSchema,
   assertLosslessParity,
   buildEventIndex,
+  comparePrices,
   decodeCompactSnapshot,
   decodeEvidenceLevel,
   decodeRiskTags,
+  describeRouteProfile,
   evaluateProviderTags,
   formatSnapshotId,
+  macroRegionsFor,
   matchesRoute,
   monthlyCny,
   normalizeProduct,
   normalizeSearch,
   parseLatestPointerStrict,
+  parseNumericSpecs,
   parseSourceAuditStrict,
   parseUrlState,
   plain,
   priceQuote,
+  productSpecs,
   projectToCompact,
   resolveSiteAssetUrl,
   savedKey,
@@ -485,4 +491,120 @@ test("slim v2 projection omits redundant fields while preserving 100% decoded bu
   assert.equal(plain("  <b>Hello</b>&nbsp;￥100  "), "Hello ¥100");
   assert.equal(plain("1 vCPU / 2 GB RAM · CN2 GIA"), "1 vCPU / 2 GB RAM · CN2 GIA");
   assert.equal(normalizeSearch("ＡＢＣ￥100 CN2"), "abc¥100 cn2");
+});
+
+test("memoized specs, macroRegions, routeProfile, _routeMatches, and comparePrices stay mutation-safe and parity-identical", () => {
+  const sample = {
+    id: "memo-1",
+    sourceId: "catalog-dmit",
+    providerId: "dmit",
+    provider: "DMIT",
+    category: "vps",
+    adapter: "public_catalog",
+    sourceUrl: "https://www.dmit.io/",
+    fetchedAt: "2026-12-03T00:00:00.000Z",
+    status: "available",
+    statusLabel: "有货",
+    stockCount: 3,
+    price: "$39.90 / Year",
+    priceValue: 39.9,
+    currency: "USD",
+    name: "LAX.Pro.WEE",
+    region: "美国 · 洛杉矶",
+    route: "去程 163，三网回程 CN2 GIA",
+    hardware: "2 vCPU / 4 GB RAM / 40 GB NVMe",
+    bandwidth: "1 Gbps / 1000 GB",
+    orderUrl: "https://www.dmit.io/cart.php?a=add&pid=1",
+    evidence: "official",
+    evidenceLevel: { value: "stock-count", label: "精确库存 3", className: "is-count", rank: 1 },
+    riskTags: [{ value: "no-extra-risk", label: "未见额外风险", severity: "low" }]
+  };
+
+  // Mutating returned objects/arrays from memoized helpers must never corrupt subsequent calls
+  const s1 = productSpecs(sample);
+  s1.cpu = "MUTATED";
+  assert.equal(productSpecs(sample).cpu, "2 vCPU");
+
+  const n1 = parseNumericSpecs(sample);
+  n1.cpuCores = 999;
+  assert.equal(parseNumericSpecs(sample).cpuCores, 2);
+
+  const m1 = macroRegionsFor(sample);
+  m1.push("BOGUS");
+  assert.deepEqual(macroRegionsFor(sample), ["US"]);
+
+  const rp1 = describeRouteProfile(sample, { isResidential: false, isDualIsp: false, isNativeIp: true, isNat: false });
+  rp1.chips[0].label = "CORRUPTED";
+  const rp2 = describeRouteProfile(sample, { isResidential: false, isDualIsp: false, isNativeIp: true, isNat: false });
+  assert.notEqual(rp2.chips[0].label, "CORRUPTED");
+
+  // _routeMatches O(1) lookup matches fresh un-cached matchesRoute across all ROUTE_OPTIONS
+  const fx = { base: "CNY", date: "2026-12-02", rates: { USD: 7.25 } };
+  const normA = normalizeProduct(sample, 0, fx, new Map(), Date.parse("2026-12-03T01:00:00Z"));
+  const uncached = { ...normA };
+  delete uncached._routeMatches;
+  for (const opt of ROUTE_OPTIONS) {
+    assert.equal(matchesRoute(normA, opt.value), matchesRoute(uncached, opt.value), `route=${opt.value}`);
+  }
+
+  // comparePrices with _pricing.quote matches raw comparePrices
+  const cheaper = { ...sample, id: "memo-2", price: "$19.90 / Year", priceValue: 19.9 };
+  const normB = normalizeProduct(cheaper, 1, fx, new Map(), Date.parse("2026-12-03T01:00:00Z"));
+  assert.equal(Math.sign(comparePrices(normA, normB)), Math.sign(comparePrices(sample, cheaper)));
+
+  // Concatenated negation/outbound tokens and percent-encoded NAT store URLs preserve 100% baseline parity
+  const semiRes = normalizeProduct(
+    {
+      ...sample,
+      id: "neg-semi-1",
+      providerId: "demo",
+      provider: "Demo",
+      category: "home",
+      name: "住宅 VPS",
+      route: "BGP",
+      note: "semiresidential IP"
+    },
+    2,
+    fx,
+    new Map(),
+    Date.parse("2026-12-03T01:00:00Z")
+  );
+  assert.equal(semiRes._classify.isResidential, false);
+  assert.notEqual(semiRes._classify.ipTier.label, "真家宽·ISP");
+
+  const outboundConcat = normalizeProduct(
+    {
+      ...sample,
+      id: "neg-outbound-1",
+      name: "LAX.Pro.WEE",
+      route: "outboundCN2"
+    },
+    3,
+    fx,
+    new Map(),
+    Date.parse("2026-12-03T01:00:00Z")
+  );
+  assert.equal(outboundConcat._classify.hasCnOpt, false);
+  assert.equal(outboundConcat._classify.routeProfile.headline, "国际标准互联");
+  assert.equal(matchesRoute(outboundConcat, "cn2"), false);
+
+  const encodedNat = normalizeProduct(
+    {
+      ...sample,
+      id: "encoded-nat-1",
+      providerId: "demo",
+      provider: "Demo",
+      name: "Lite VPS",
+      route: "BGP",
+      sourceUrl: "https://example.com/store/%4E%41%54-vps",
+      orderUrl: "https://example.com/store/%4E%41%54-vps/plan-1",
+      riskTags: [{ value: "nat-shared", label: "NAT共享IP", severity: "medium" }]
+    },
+    4,
+    fx,
+    new Map(),
+    Date.parse("2026-12-03T01:00:00Z")
+  );
+  assert.equal(encodedNat._classify.isNat, true);
+  assert.equal(encodedNat.riskTags.some((t) => t.value === "nat-shared"), true);
 });

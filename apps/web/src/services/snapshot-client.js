@@ -1,6 +1,7 @@
 import {
   buildEventIndex,
   decodeCompactSnapshot,
+  fxFreshness,
   normalizeProduct,
   parseLatestPointerStrict,
   parseSourceAuditStrict,
@@ -13,8 +14,9 @@ export const RETRY_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000];
 export const FOCUS_RETRY_COOLDOWN_MS = 5_000;
 export const SNAPSHOT_TIMEOUT_MS = 20_000;
 export const PULSE_TIMEOUT_MS = 5_000;
-export const FRAME_SLICE_BUDGET_MS = 12;
+export const FRAME_SLICE_BUDGET_MS = 24;
 export const MAX_AUDIT_CACHE_ENTRIES = 64;
+export const LAST_V2_POINTER_STORAGE_KEY = "resnode-radar:last-v2-pointer";
 
 function yieldToMainThread() {
   const win = globalThis.window;
@@ -119,6 +121,7 @@ export async function normalizeSnapshotPayload(
 ) {
   const events = [...(payload.events || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const eventIndex = buildEventIndex(events);
+  const precomputedFx = fxFreshness(payload.exchangeRates, nowMs);
   const allRecords = [];
   let sliceStart = performance.now();
 
@@ -126,14 +129,21 @@ export async function normalizeSnapshotPayload(
     if (
       idx > 0 &&
       sliceBudgetMs > 0 &&
-      (performance.now() - sliceStart >= sliceBudgetMs || idx % 512 === 0)
+      (performance.now() - sliceStart >= sliceBudgetMs || idx % 1500 === 0)
     ) {
       await yieldToMainThread();
       sliceStart = performance.now();
     }
     if (signal?.aborted) throw requestError(signal.reason, signal);
     allRecords.push(
-      normalizeProduct(payload.products[idx], idx, payload.exchangeRates, eventIndex, nowMs)
+      normalizeProduct(
+        payload.products[idx],
+        idx,
+        payload.exchangeRates,
+        eventIndex,
+        nowMs,
+        precomputedFx
+      )
     );
   }
 
@@ -160,8 +170,9 @@ export async function normalizeSnapshotPayload(
 export function normalizeSnapshotPayloadSync(payload, nowMs = Date.now()) {
   const events = [...(payload.events || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const eventIndex = buildEventIndex(events);
+  const precomputedFx = fxFreshness(payload.exchangeRates, nowMs);
   const allRecords = payload.products.map((r, idx) =>
-    normalizeProduct(r, idx, payload.exchangeRates, eventIndex, nowMs)
+    normalizeProduct(r, idx, payload.exchangeRates, eventIndex, nowMs, precomputedFx)
   );
   const plans = [];
   const diagnostics = [];
@@ -228,6 +239,7 @@ export async function fetchSnapshot(
     fetchImpl = globalThis.fetch,
     expectedSnapshotId = null,
     requireV1 = false,
+    cacheMode = "default",
     prefetchedResponsePromise = null,
     onAbortPrefetch = null
   } = {}
@@ -249,9 +261,17 @@ export async function fetchSnapshot(
     requestSignal.addEventListener("abort", abortPrefetch, { once: true });
     try {
       response = await raceWithSignal(prefetchedResponsePromise, requestSignal);
+      if (response?.__radarFetchError) {
+        const netErr = requestError(response.__radarFetchError, requestSignal);
+        netErr.cacheMode = response.__radarCacheMode || cacheMode;
+        throw netErr;
+      }
       if (response) usedPrefetch = true;
     } catch (err) {
       abortPrefetch();
+      if (err && typeof err === "object" && typeof err.code === "string") {
+        throw err;
+      }
       throw requestError(err, requestSignal);
     } finally {
       if (!usedPrefetch) {
@@ -262,7 +282,7 @@ export async function fetchSnapshot(
   if (!response) {
     try {
       response = await fetchImpl(endpoint, {
-        cache: "default",
+        cache: cacheMode,
         signal: requestSignal,
         headers: { accept: "application/json" }
       });
@@ -270,6 +290,7 @@ export async function fetchSnapshot(
       throw requestError(err, requestSignal);
     }
   }
+  const responseCacheMode = usedPrefetch ? response?.__radarCacheMode || "only-if-cached" : cacheMode;
 
   let rawPayload;
   try {
@@ -290,6 +311,7 @@ export async function fetchSnapshot(
       throw {
         code: "HTTP",
         status: response.status,
+        cacheMode: responseCacheMode,
         message:
           response.status === 503
             ? "上游数据源暂时不可用（HTTP 503）"
@@ -310,6 +332,7 @@ export async function fetchSnapshot(
       throw {
         code: "PARSE",
         status: response.status,
+        cacheMode: responseCacheMode,
         message: "快照响应体不是有效的 JSON 数据",
         detail: "Invalid JSON payload"
       };
@@ -326,6 +349,7 @@ export async function fetchSnapshot(
       throw {
         code: "SCHEMA",
         status: response.status,
+        cacheMode: responseCacheMode,
         message: "v1 回退快照端点返回了 v2 压缩结构，已拒绝按 v1 协议加载",
         detail: `Expected v1 snapshot, got compact v2 payload (schemaVersion=${rawPayload?.schemaVersion ?? "unknown"})`
       };
@@ -334,6 +358,7 @@ export async function fetchSnapshot(
       throw {
         code: "SCHEMA",
         status: response.status,
+        cacheMode: responseCacheMode,
         message: "快照数据结构不符合监控契约（版本、时间或记录格式异常）",
         detail: "Malformed v1 snapshot schema"
       };
@@ -346,6 +371,7 @@ export async function fetchSnapshot(
       throw {
         code: "SCHEMA",
         status: response.status,
+        cacheMode: responseCacheMode,
         message: "新版分片快照结构或字典版本不兼容，请刷新页面升级",
         detail: err instanceof Error ? err.message : "Malformed v2 snapshot"
       };
@@ -354,6 +380,7 @@ export async function fetchSnapshot(
       throw {
         code: "SNAPSHOT_MISMATCH",
         status: response.status,
+        cacheMode: responseCacheMode,
         message: "快照批次标识与最新指针不一致，已拒绝加载失配快照",
         detail: `Snapshot ID mismatch: expected ${expectedSnapshotId}, got ${fullShaped.v2SnapshotId}`
       };
@@ -362,6 +389,7 @@ export async function fetchSnapshot(
     throw {
       code: "SNAPSHOT_MISMATCH",
       status: response.status,
+      cacheMode: responseCacheMode,
       message: "快照协议版本与指针不一致，已拒绝加载失配快照",
       detail: `Expected v2 snapshot ${expectedSnapshotId}, got schemaVersion ${rawPayload?.schemaVersion ?? "unknown"}`
     };
@@ -371,6 +399,7 @@ export async function fetchSnapshot(
     throw {
       code: "SCHEMA",
       status: response.status,
+      cacheMode: responseCacheMode,
       message: "快照数据结构不符合监控契约（版本、时间或记录格式异常）",
       detail: "Malformed snapshot schema"
     };
@@ -385,6 +414,7 @@ async function tryFetchJson(url, { signal, timeoutMs = PULSE_TIMEOUT_MS, fetchIm
   try {
     const res = await fetchImpl(url, {
       cache: "no-cache",
+      priority: "high",
       signal: reqSignal,
       headers: { accept: "application/json" }
     });
@@ -446,6 +476,62 @@ export async function loadRadarSnapshot({
       : null;
   let prefetchPointerConsumed = false;
 
+  function persistLastV2Pointer(activePointer) {
+    try {
+      const ls = globalThis.window?.localStorage;
+      if (!ls) return;
+      if (!activePointer) {
+        ls.removeItem(LAST_V2_POINTER_STORAGE_KEY);
+        return;
+      }
+      const snapRel =
+        activePointer.snapshotPath || `data/snapshots/${activePointer.snapshotId}/snapshot.json`;
+      const serialized = JSON.stringify({
+        snapshotId: activePointer.snapshotId,
+        snapshotPath: snapRel
+      });
+      const byteLength =
+        typeof TextEncoder === "function"
+          ? new TextEncoder().encode(serialized).byteLength
+          : serialized.length;
+      if (byteLength >= 256) {
+        ls.removeItem(LAST_V2_POINTER_STORAGE_KEY);
+        return;
+      }
+      ls.setItem(LAST_V2_POINTER_STORAGE_KEY, serialized);
+    } catch {
+      // ignore storage quota/sandbox errors
+    }
+  }
+
+  function evictMismatchedStoredPointer(validatedPointer) {
+    if (!validatedPointer) return;
+    if (validatedPointer.mode !== "v2") {
+      persistLastV2Pointer(null);
+      return;
+    }
+    try {
+      const ls = globalThis.window?.localStorage;
+      if (!ls) return;
+      const raw = ls.getItem(LAST_V2_POINTER_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      const expectedRel =
+        validatedPointer.snapshotPath ||
+        `data/snapshots/${validatedPointer.snapshotId}/snapshot.json`;
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.snapshotId !== validatedPointer.snapshotId ||
+        parsed.snapshotPath !== expectedRel
+      ) {
+        ls.removeItem(LAST_V2_POINTER_STORAGE_KEY);
+      }
+    } catch {
+      persistLastV2Pointer(null);
+    }
+  }
+
   async function readPointer() {
     let ptr = null;
     let stats = null;
@@ -490,6 +576,7 @@ export async function loadRadarSnapshot({
       if (preSettled) {
         if (pre?.ok) {
           ptr = parsePointerOrThrow(pre.data);
+          evictMismatchedStoredPointer(ptr);
           stats =
             pre.pulseReached && isValidVisitStats(pre.data?.stats) ? pre.data.stats : null;
           reached = Boolean(pre.pulseReached);
@@ -504,18 +591,26 @@ export async function loadRadarSnapshot({
       : await tryFetchJson(resolve("api/v1/pulse"), { signal, fetchImpl });
     if (pulseRes.ok) {
       ptr = parsePointerOrThrow(pulseRes.data);
+      evictMismatchedStoredPointer(ptr);
       stats = isValidVisitStats(pulseRes.data?.stats) ? pulseRes.data.stats : null;
       reached = true;
     } else {
       const latestRes = await tryFetchJson(resolve("data/v2/latest.json"), { signal, fetchImpl });
       if (latestRes.ok) {
         ptr = parsePointerOrThrow(latestRes.data);
+        evictMismatchedStoredPointer(ptr);
       }
     }
     return { pointer: ptr, pulseStats: stats, pulseReached: reached };
   }
 
   async function loadValidatedV1(stats = null) {
+    persistLastV2Pointer(null);
+    try {
+      prefetch?.abort?.();
+    } catch {
+      // ignore
+    }
     const v1Data = await fetchSnapshot(resolve("data/products.json"), {
       signal,
       nowMs,
@@ -535,6 +630,8 @@ export async function loadRadarSnapshot({
     };
   }
 
+  const RETRYABLE_V2_CACHE_CODES = new Set(["PARSE", "SCHEMA", "SNAPSHOT_MISMATCH"]);
+
   async function fetchVerifiedV2(activePointer, activeStats) {
     const snapUrl = resolve(
       activePointer.snapshotPath || `data/snapshots/${activePointer.snapshotId}/snapshot.json`
@@ -544,14 +641,42 @@ export async function loadRadarSnapshot({
       prefetchedResponsePromise = prefetch.snapshots[snapUrl];
       delete prefetch.snapshots[snapUrl];
     }
-    const v2Data = await fetchSnapshot(snapUrl, {
-      signal,
-      nowMs,
-      fetchImpl,
-      expectedSnapshotId: activePointer.snapshotId,
-      prefetchedResponsePromise,
-      onAbortPrefetch: prefetchedResponsePromise ? () => prefetch?.abort?.() : null
-    });
+    let v2Data;
+    try {
+      v2Data = await fetchSnapshot(snapUrl, {
+        signal,
+        nowMs,
+        fetchImpl,
+        expectedSnapshotId: activePointer.snapshotId,
+        prefetchedResponsePromise,
+        onAbortPrefetch: prefetchedResponsePromise ? () => prefetch?.abort?.() : null
+      });
+    } catch (err) {
+      if (err?.cacheMode === "reload") {
+        persistLastV2Pointer(null);
+      }
+      if (
+        signal?.aborted ||
+        err?.code === "ABORTED" ||
+        !RETRYABLE_V2_CACHE_CODES.has(err?.code) ||
+        err?.cacheMode === "reload"
+      ) {
+        throw err;
+      }
+      persistLastV2Pointer(null);
+      try {
+        prefetch?.abort?.();
+      } catch {
+        // ignore
+      }
+      v2Data = await fetchSnapshot(snapUrl, {
+        signal,
+        nowMs,
+        fetchImpl,
+        expectedSnapshotId: activePointer.snapshotId,
+        cacheMode: "reload"
+      });
+    }
     if (v2Data.payload.v2SnapshotId !== activePointer.snapshotId) {
       throw {
         code: "SNAPSHOT_MISMATCH",
@@ -560,6 +685,7 @@ export async function loadRadarSnapshot({
         detail: `Snapshot ID mismatch: expected ${activePointer.snapshotId}, got ${v2Data.payload.v2SnapshotId}`
       };
     }
+    persistLastV2Pointer(activePointer);
     return {
       unchanged: false,
       mode: "v2",
@@ -591,10 +717,20 @@ export async function loadRadarSnapshot({
           Date.parse(v1Data.payload.generatedAt) >
           (Date.parse(pointer.generatedAt || "") || 0)
         ) {
+          persistLastV2Pointer(null);
+          try {
+            prefetch?.abort?.();
+          } catch {
+            // ignore
+          }
+          const v1Id = `v1_${v1Data.payload.generatedAt}`;
+          if (currentSnapshotId && currentSnapshotId === v1Id) {
+            return { unchanged: true, mode: "v1", snapshotId: v1Id, stats: null };
+          }
           return {
             unchanged: false,
             mode: "v1",
-            snapshotId: `v1_${v1Data.payload.generatedAt}`,
+            snapshotId: v1Id,
             stats: null,
             ...v1Data
           };

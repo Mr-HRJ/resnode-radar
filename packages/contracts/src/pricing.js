@@ -166,28 +166,40 @@ export function priceQuote(product) {
   };
 }
 
+const CURRENCY_RANK_MAP = new Map(SUPPORTED_CURRENCIES.map((c, idx) => [c, idx]));
+
 export function comparePrices(a, b) {
-  const x = priceQuote(a);
-  const y = priceQuote(b);
-  const rank = (q) =>
-    SUPPORTED_CURRENCIES.includes(q.currency) ? SUPPORTED_CURRENCIES.indexOf(q.currency) : 99;
+  const x = a?._pricing?.quote ?? priceQuote(a);
+  const y = b?._pricing?.quote ?? priceQuote(b);
+  const rx = CURRENCY_RANK_MAP.get(x.currency) ?? 99;
+  const ry = CURRENCY_RANK_MAP.get(y.currency) ?? 99;
   return (
-    rank(x) - rank(y) ||
+    rx - ry ||
     (x.monthly ?? Infinity) - (y.monthly ?? Infinity) ||
     (x.amount ?? Infinity) - (y.amount ?? Infinity)
   );
 }
 
+let cachedFxDateStr = null;
+let cachedFxDateMs = NaN;
+function parseFxDateMs(dateStr) {
+  if (typeof dateStr !== "string") return NaN;
+  if (dateStr === cachedFxDateStr) return cachedFxDateMs;
+  cachedFxDateStr = dateStr;
+  cachedFxDateMs = Date.parse(`${dateStr}T00:00:00Z`);
+  return cachedFxDateMs;
+}
+
 export function fxExpiresAtMs(snapshot) {
   if (!snapshot || snapshot.base !== "CNY" || typeof snapshot.date !== "string") return null;
-  const dateMs = Date.parse(`${snapshot.date}T00:00:00Z`);
+  const dateMs = parseFxDateMs(snapshot.date);
   return Number.isFinite(dateMs) ? dateMs + FX_MAX_AGE_MS : null;
 }
 
 export function monthlyCnyFromQuote(quote, snapshot, now = Date.now()) {
   if (!quote || quote.monthly === null || !quote.currency) return null;
   if (quote.currency === "CNY") return quote.monthly;
-  const date = Date.parse(`${snapshot?.date}T00:00:00Z`);
+  const date = parseFxDateMs(snapshot?.date);
   const age = now - date;
   const rate = snapshot?.rates?.[quote.currency];
   if (

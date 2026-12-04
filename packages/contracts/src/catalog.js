@@ -23,12 +23,14 @@ import {
   OPT_OPTIONS,
   ROUTE_OPTIONS,
   TRAFFIC_OPTIONS,
+  buildRouteMatches,
   describeLocation,
   describePricing,
   describeRouteProfile,
   declaredRouteText,
   detectedRoutes,
   featureEntries,
+  fxFreshness,
   macroRegionsFor,
   matchesRoute,
   normalizeSearch,
@@ -1057,9 +1059,14 @@ export function resolveProvider(product) {
  * Never conflates a datacenter VPS claiming "Native IP", optional dual-ISP add-ons, negated `非家宽`,
  * baremetal servers, or Tier-1 transit carriers (`Cogent`/`GTT`) with true residential/ISP broadband.
  */
-export function classifyProduct(product) {
+const ADDON_FAST_GUARD_RE = /可更换|可选|支持更换|付费更换|加购|升级/;
+const NEGATION_STRIP_GUARD_RE =
+  /非|不是|并非|並非|无|無|不含|没有|沒有|不提供|不支持|不保证|不保證|不属于|不屬於|广播|ddos|防护|\b(?:non|not|no|without)[-\s]|\bsemi[-\s]*residential/i;
+
+export function classifyProduct(product, precomputed = null) {
   const rawCategory = product?.category === "home" ? "home" : product?.category === "vps" ? "vps" : "unclassified";
-  const nonDiagFeatures = featureEntries(product)
+  const feats = precomputed?.features ?? featureEntries(product);
+  const nonDiagFeatures = feats
     .filter(([key]) => !key || !DIAGNOSTIC_FEATURE_KEY_RE.test(key))
     .map(([key, val]) => (key ? `${key}: ${val}` : val));
   const rawIdentityBlob = [
@@ -1076,30 +1083,44 @@ export function classifyProduct(product) {
     .filter(Boolean)
     .join(" ");
 
-  const explicitNonResidential = hasExplicitNonResidential(rawIdentityBlob);
-  const explicitNonNativeIp = hasExplicitNonNativeIp(rawIdentityBlob);
+  const hasNegOrStrip = NEGATION_STRIP_GUARD_RE.test(rawIdentityBlob);
+  const explicitNonResidential = hasNegOrStrip ? hasExplicitNonResidential(rawIdentityBlob) : false;
+  const explicitNonNativeIp = hasNegOrStrip ? hasExplicitNonNativeIp(rawIdentityBlob) : false;
 
-  const cleanedBlob = rawIdentityBlob
-    .replace(OPTIONAL_ISP_ADDON_RE, " ")
-    .replace(NON_RESIDENTIAL_NEGATION_RE, " ");
-  const nativeCleanBlob = cleanedBlob.replace(NON_NATIVE_IP_STRIP_RE, " ");
+  let cleanedBlob = ADDON_FAST_GUARD_RE.test(rawIdentityBlob)
+    ? rawIdentityBlob.replace(OPTIONAL_ISP_ADDON_RE, " ")
+    : rawIdentityBlob;
+  if (hasNegOrStrip) {
+    cleanedBlob = cleanedBlob.replace(NON_RESIDENTIAL_NEGATION_RE, " ");
+  }
+  const nativeCleanBlob = hasNegOrStrip
+    ? cleanedBlob.replace(NON_NATIVE_IP_STRIP_RE, " ")
+    : cleanedBlob;
 
   const hasNatTag = Array.isArray(product?.riskTags) && product.riskTags.some((t) => t?.value === "nat-shared");
-  const isNat = hasNatTag || hasSharedIpEvidence(product) || hasUrlNatEvidence(product);
+  const isNat =
+    hasNatTag ||
+    (precomputed?.sharedIp ?? hasSharedIpEvidence(product)) ||
+    (precomputed?.urlNat ?? hasUrlNatEvidence(product));
 
   const isBaremetal = BARE_METAL_RE.test(`${plain(product?.name)} ${plain(product?.hardware)} ${plain(product?.note)}`);
   const isMainlandDomestic = isMainlandDomesticPlan({
-    _regions: productRegions(product),
+    _regions: precomputed?.regions ?? productRegions(product),
     region: product?.region,
     name: product?.name
   });
 
   const isDualIsp = !isBaremetal && !isMainlandDomestic && DUAL_ISP_RE.test(cleanedBlob);
   const isNativeIp = !explicitNonNativeIp && nativeIpRe.test(nativeCleanBlob);
-  const hasHouseholdIsp = HOUSEHOLD_ISP_RE.test(cleanedBlob);
   const hasExplicitHomeClaim = EXPLICIT_HOME_CLAIM_RE.test(cleanedBlob);
   const isCommercialBroadband = COMMERCIAL_BROADBAND_RE.test(cleanedBlob);
-  const isBackbonePseudoHome = BACKBONE_PSEUDO_HOME_RE.test(cleanedBlob) && !hasHouseholdIsp && !isDualIsp;
+  let cachedHouseholdIsp = null;
+  const getHasHouseholdIsp = () => {
+    if (cachedHouseholdIsp === null) cachedHouseholdIsp = HOUSEHOLD_ISP_RE.test(cleanedBlob);
+    return cachedHouseholdIsp;
+  };
+  const isBackbonePseudoHome =
+    !isDualIsp && BACKBONE_PSEUDO_HOME_RE.test(cleanedBlob) && !getHasHouseholdIsp();
 
   let isResidential = false;
   if (!isBaremetal && !explicitNonResidential && !isMainlandDomestic && !isBackbonePseudoHome) {
@@ -1108,7 +1129,7 @@ export function classifyProduct(product) {
         isDualIsp ||
         hasExplicitHomeClaim ||
         isCommercialBroadband ||
-        hasHouseholdIsp ||
+        getHasHouseholdIsp() ||
         /\bisp\b/i.test(cleanedBlob);
     } else {
       isResidential =
@@ -1120,8 +1141,9 @@ export function classifyProduct(product) {
   }
 
   const category = isResidential ? "home" : rawCategory === "home" ? "vps" : rawCategory;
-  const routes = detectedRoutes(product);
-  const routeProfile = describeRouteProfile(product, { isResidential, isDualIsp, isNativeIp, isNat });
+  const declared = precomputed?.declaredRoute ?? product?._declaredRouteText ?? declaredRouteText(product, feats);
+  const routes = detectedRoutes(product, declared);
+  const routeProfile = describeRouteProfile(product, { isResidential, isDualIsp, isNativeIp, isNat }, declared);
   const hasCnOpt = routeProfile.hasCnOpt;
   const isLanding = !isResidential && !hasCnOpt && !isMainlandDomestic;
 
@@ -1132,7 +1154,7 @@ export function classifyProduct(product) {
         ? { value: "residential-dual-isp", label: "双ISP·NAT", tone: "home" }
         : { value: "residential", label: "家宽·NAT", tone: "home" };
     } else if (isDualIsp) {
-      const verifiedHomeDualIsp = (hasExplicitHomeClaim || hasHouseholdIsp) && !/落地机/.test(plain(product?.name));
+      const verifiedHomeDualIsp = (hasExplicitHomeClaim || getHasHouseholdIsp()) && !/落地机/.test(plain(product?.name));
       ipTier = {
         value: "residential-dual-isp",
         label: verifiedHomeDualIsp ? "家宽·双ISP" : "原生·双ISP",
@@ -1140,7 +1162,7 @@ export function classifyProduct(product) {
       };
     } else if (isCommercialBroadband) {
       ipTier = { value: "residential", label: "商宽·ISP", tone: "home" };
-    } else if (hasHouseholdIsp || hasExplicitHomeClaim) {
+    } else if (hasExplicitHomeClaim || getHasHouseholdIsp()) {
       ipTier = { value: "residential", label: "真家宽·ISP", tone: "home" };
     } else {
       ipTier = { value: "residential", label: "住宅·ISP", tone: "home" };
@@ -1194,22 +1216,33 @@ export function buildEventIndex(events = []) {
   return { byProduct, byProvider };
 }
 
-export function normalizeProduct(raw, index, exchangeRates, eventIndex = new Map(), now = Date.now()) {
-  if (Array.isArray(raw?.riskTags) && !hasSharedIpEvidence(raw) && !hasUrlNatEvidence(raw)) {
+export function normalizeProduct(
+  raw,
+  index,
+  exchangeRates,
+  eventIndex = new Map(),
+  now = Date.now(),
+  precomputedFx = null
+) {
+  const sharedIp = hasSharedIpEvidence(raw);
+  const urlNat = sharedIp ? false : hasUrlNatEvidence(raw);
+  if (Array.isArray(raw?.riskTags) && !sharedIp && !urlNat) {
     raw = { ...raw, riskTags: raw.riskTags.filter((tag) => tag?.value !== "nat-shared") };
   }
   const providerObj = resolveProvider(raw);
   const providerId = providerObj?.id || raw?.providerId || normalizeSearch(plain(raw?.provider)) || "unknown";
   const key = savedKey(raw) || `row:${index}`;
-  const classify = classifyProduct(raw);
-  const pricing = describePricing(raw, exchangeRates, now);
-  const specs = productSpecs(raw);
-  const numSpecs = parseNumericSpecs(raw, specs);
+  const features = featureEntries(raw);
   const regions = productRegions(raw);
-  const macroRegions = macroRegionsFor(raw);
-  const location = describeLocation({ ...raw, _macroRegions: macroRegions });
+  const declaredRoute = declaredRouteText(raw, features);
+  const classify = classifyProduct(raw, { features, regions, declaredRoute, sharedIp, urlNat });
+  const pricing = describePricing(raw, exchangeRates, now, precomputedFx);
+  const specs = productSpecs(raw, features);
+  const numSpecs = parseNumericSpecs(raw, specs);
+  const macroRegions = macroRegionsFor(raw, regions);
+  const location = describeLocation(raw, regions, features, macroRegions);
   const flag = regionFlag(regions[0] || raw?.region || "");
-  const search = productSearchText(raw, specs);
+  const search = productSearchText(raw, specs, features, regions);
   const eventsForSku = eventIndex instanceof Map ? eventIndex.get(raw?.id) || [] : eventIndex?.byProduct?.get(raw?.id) || [];
   const latestEvent = eventsForSku[0] || null;
   const latestEventMs = latestEvent ? Date.parse(latestEvent.at) || 0 : 0;
@@ -1233,7 +1266,8 @@ export function normalizeProduct(raw, index, exchangeRates, eventIndex = new Map
     _providerWeight: providerBaseWeight(providerId),
     _dossier: REVIEW_DOSSIERS[providerObj?.id] || null,
     _classify: classify,
-    _declaredRouteText: declaredRouteText(raw),
+    _declaredRouteText: declaredRoute,
+    _routeMatches: buildRouteMatches(declaredRoute),
     _pricing: pricing,
     _specs: specs,
     _numSpecs: numSpecs,
@@ -1465,8 +1499,10 @@ export function rankProvidersByPopularity(allPlans = [], facetCounts = null) {
         score: base
       };
     })
-    .sort((a, b) => Number(b.hasCurrentPlans) - Number(a.hasCurrentPlans) || b.score - a.score || b.count - a.count || a.provider.name.localeCompare(b.provider.name, "zh-CN"));
+    .sort((a, b) => Number(b.hasCurrentPlans) - Number(a.hasCurrentPlans) || b.score - a.score || b.count - a.count || zhCollator.compare(a.provider.name, b.provider.name));
 }
+
+const zhCollator = new Intl.Collator("zh-CN");
 
 export function sortProducts(list, sortKey = "recommended") {
   const arr = [...list];

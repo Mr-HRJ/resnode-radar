@@ -43,7 +43,11 @@ Cloudflare 规则 `VPS Radar public cache — origin TTL`（`4998758453244597875
 (http.host eq "vps.bnoai.com" and http.request.method in {"GET" "HEAD"} and not starts_with(http.request.uri.path, "/.well-known/"))
 ```
 
-设置为符合缓存条件、使用源站缓存头（缺失则绕过）、浏览器接受源站 TTL、更新时不返回过期内容。源站通过 `Cloudflare-CDN-Cache-Control` 指定 60 秒边缘寿命；没有使用免费套餐界面的长时间强制 TTL。Nginx 已启用 gzip 与 HTTP/2，Cloudflare 公网响应同时提供 HTTP/3。
+设置符合缓存条件、使用源站缓存头（缺失则绕过）、浏览器接受源站 TTL、更新时不返回过期内容。源站通过 `Cloudflare-CDN-Cache-Control` 指定 60 秒边缘寿命；没有使用免费套餐界面的长时间强制 TTL。Nginx 已启用 gzip 与 HTTP/2，Cloudflare 公网响应同时提供 HTTP/3。
+
+为降低欧洲源站直连跨境延迟与慢启动阻塞，源站提供两项零运行时 CPU 负担的可选传输加速配置：
+- `deploy/vps/sysctl-bbr.conf`：安装至 `/etc/sysctl.d/90-resnode-radar-bbr.conf` 并执行 `sudo sysctl --system`，启用内核 `fq` + `bbr` 拥塞控制。
+- `deploy/vps/brotli-static.conf`：安装 Ubuntu 官方模块 `libnginx-mod-http-brotli-static` 后放入 `/etc/nginx/snippets/resnode-radar-brotli.conf`（由 `deploy/vps/nginx-https.conf` 仅在 `/data/snapshots/` 与 `/static/` 两个不可变目录内按通配符按需引入），仅启用 `brotli_static on;` 直接发送预生成的 `.br` 文件，不影响同机其他站点与可变 JSON，也不开启实时动态 `brotli on;`。
 
 国内测速表明，缓存命中不等于跨境线路一定更快：本次北京云服务器节点能访问 CF，但武汉、福州联通测点出现 CF 超时/连接重置；相同测点的源站直连请求成功。最初为此提供独立的直连备用域名；用户随后要求各项目主站统一改为直连。测试没有覆盖北京联通家庭宽带，不能将其他城市/运营商结果当成其速度保证。原始结果保留在本地 `logs/globalping-*-results.json`。
 
