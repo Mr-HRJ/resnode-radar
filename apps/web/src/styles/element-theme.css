@@ -330,7 +330,8 @@ html[data-theme="dark"] .radar-select-popper .el-select-dropdown__item.is-select
   border: 1px solid var(--border-default);
 }
 
-.radar-segmented .el-segmented__item {
+/* `.el-segmented--small .el-segmented__item` (0,2,0) is injected later; anchor on (0,3,0) */
+.radar-segmented.el-segmented .el-segmented__item {
   padding: 0 9px;
   font-size: var(--text-xs);
   font-weight: 600;
@@ -405,25 +406,112 @@ html[data-theme="dark"] .radar-select-popper .el-select-dropdown__item.is-select
   color: var(--danger-fg);
 }
 
-.radar-status-alert .el-alert__content {
+/*
+ * Element Plus ships `.el-alert .el-alert__description` (0,2,0) and its on-demand CSS is injected AFTER this
+ * file, so every override below is anchored on `.el-alert.radar-status-alert` (0,3,0) to win regardless of order.
+ */
+.el-alert.radar-status-alert {
+  align-items: flex-start;
+  padding: 8px 12px;
+}
+
+.el-alert.radar-status-alert .el-alert__icon,
+.el-alert.radar-status-alert .el-alert__icon.is-big {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 2px 10px 0 0;
+  font-size: 16px;
+}
+
+.el-alert.radar-status-alert .el-alert__content {
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  padding: 0;
 }
 
-.radar-status-alert .el-alert__description {
+.el-alert.radar-status-alert .el-alert__description {
   margin: 0;
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 8px 16px;
+  flex-wrap: nowrap;
   font-size: var(--text-xs);
-  line-height: 1.5;
+  line-height: 1.55;
+}
+
+.el-alert.radar-status-alert .alert-banner-list {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.el-alert.radar-status-alert .alert-banner-list > strong {
+  margin-right: 2px;
+  font-weight: 700;
+}
+
+.el-alert.radar-status-alert .alert-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.el-alert.radar-status-alert .alert-banner-toggle {
+  display: none;
+}
+
+.el-alert.radar-status-alert .alert-banner-toggle.el-button {
+  height: 26px;
+  padding: 0 6px;
+  color: inherit;
+  font-weight: 600;
+}
+
+.el-alert.radar-status-alert .alert-banner-toggle.el-button:hover,
+.el-alert.radar-status-alert .alert-banner-toggle.el-button:focus-visible {
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+}
+
+.alert-banner-chevron {
+  margin-left: 2px;
+  transition: transform 160ms ease;
+}
+
+.alert-banner-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alert-banner-chevron {
+    transition: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .el-alert.radar-status-alert .el-alert__description {
+    flex-wrap: wrap;
+  }
+  .el-alert.radar-status-alert.is-collapsed .alert-banner-list {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
+  }
+  .el-alert.radar-status-alert .alert-banner-toggle {
+    display: inline-flex;
+  }
 }
 
 /* ---------- CompareDock & CompareModal ElTag Pills & Focusable Plan Tags ---------- */
@@ -747,6 +835,14 @@ html[data-theme="dark"] .radar-select-popper .el-select-dropdown__item.is-select
   font-size: var(--text-xs);
 }
 
+.row-actions .radar-row-btn.el-button .row-act-icon {
+  font-size: 14px;
+}
+
+.row-actions .radar-row-btn.el-button.btn-icon.btn-xs .row-act-icon {
+  font-size: 13px;
+}
+
 .row-actions .radar-row-btn.el-button.btn-sm {
   height: 30px;
   padding: 0 9px;
@@ -891,6 +987,11 @@ html[data-theme="dark"] .cmd-utils .cmd-search-trigger.el-button.has-query {
   flex-shrink: 0;
   margin-left: 0;
   height: 30px;
+}
+
+.mobile-quick-row .mobile-filter-trigger.el-button .mobile-filter-icon {
+  margin-right: 4px;
+  font-size: 13px;
 }
 
 .radar-el-btn.el-button {

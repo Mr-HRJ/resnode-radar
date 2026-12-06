@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { ElButton, ElIcon, ElInput, ElSegmented, ElSwitch } from "element-plus";
-import { RefreshLeft, Search, Share } from "@element-plus/icons-vue";
+import { ArrowDown, Filter, RefreshLeft, Search, Share } from "@element-plus/icons-vue";
 import {
   BANDWIDTH_OPTIONS,
   BUDGET_OPTIONS,
@@ -117,6 +117,13 @@ const fx = computed(() => {
   const payload = props.store.rawPayload.value;
   return payload ? fxFreshness(payload.exchangeRates, props.store.nowMs.value) : { valid: true };
 });
+
+// Zero-count highlight chips stay clickable (0-result conflict attribution still works) but render muted.
+function dealPillExtraClass(key) {
+  const empty = props.facets.deals?.get(key) ? "" : " is-empty";
+  return `deal-pill is-${PLAN_TAG_DEFS[key].tone}${f.value.deal === key ? "" : empty}`;
+}
+
 const activeBadges = computed(() => listActiveFilterBadges(f.value));
 
 const rankedShops = computed(() =>
@@ -589,6 +596,7 @@ function handleMobileRailKeydownBubble(event) {
         data-action="open-mobile-rail"
         @click="openMobileRail($event)"
       >
+        <ElIcon class="mobile-filter-icon" aria-hidden="true"><Filter /></ElIcon>
         <span>配置筛选</span>
         <span v-if="activeBadges.length" class="num">({{ activeBadges.length }})</span>
       </ElButton>
@@ -725,8 +733,11 @@ function handleMobileRailKeydownBubble(event) {
           @click="handleToggleShops"
         >
           <span>
-            {{ store.state.shopsExpanded ? "收起店铺 ▴" : `全部 ${eligibleShops.length} 家 ▾` }}
+            {{ store.state.shopsExpanded ? "收起店铺" : `全部 ${eligibleShops.length} 家` }}
           </span>
+          <ElIcon class="expand-chevron" :class="{ 'is-open': store.state.shopsExpanded }" aria-hidden="true">
+            <ArrowDown />
+          </ElIcon>
         </button>
       </div>
     </div>
@@ -860,7 +871,8 @@ function handleMobileRailKeydownBubble(event) {
               data-action="toggle-shops-expand"
               @click="handleToggleShops"
             >
-              收起店铺面板 ▴
+              收起店铺面板
+              <ElIcon class="expand-chevron is-open" aria-hidden="true"><ArrowDown /></ElIcon>
             </button>
           </div>
         </template>
@@ -1004,7 +1016,10 @@ function handleMobileRailKeydownBubble(event) {
           :aria-expanded="String(store.state.specsExpanded)"
           @click="store.toggleSpecsExpanded()"
         >
-          <span>{{ store.state.specsExpanded ? "收起硬件预算 ▴" : "硬件与预算 ▾" }}</span>
+          <span>{{ store.state.specsExpanded ? "收起硬件预算" : "硬件与预算" }}</span>
+          <ElIcon class="expand-chevron" :class="{ 'is-open': store.state.specsExpanded }" aria-hidden="true">
+            <ArrowDown />
+          </ElIcon>
         </button>
       </div>
     </div>
@@ -1031,7 +1046,7 @@ function handleMobileRailKeydownBubble(event) {
           v-for="key in PLAN_TAG_ORDER"
           :key="key"
           type="button"
-          :class="fPillClass(f.deal === key, false, `deal-pill is-${PLAN_TAG_DEFS[key].tone}`)"
+          :class="fPillClass(f.deal === key, false, dealPillExtraClass(key))"
           data-action="set-deal"
           :data-deal="key"
           :data-tag-tip="PLAN_TAG_DEFS[key].tone"
@@ -1047,7 +1062,15 @@ function handleMobileRailKeydownBubble(event) {
           <span>{{ PLAN_TAG_DEFS[key].label }}</span>
           <span class="f-cnt num">{{ facets.deals?.get(key) || 0 }}</span>
         </button>
-        <span class="deal-row-hint">悬停看核验依据 · 点击行内标签可速筛</span>
+        <span
+          v-if="!fx.valid"
+          class="deal-row-hint is-warn"
+          data-deal-fx-gate
+          title="全部 8 类亮点标签都要求 7 天内有效的 ECB 汇率快照，汇率恢复后自动重新核验"
+        >
+          {{ fx.label }}，亮点标签暂停核验
+        </span>
+        <span v-else class="deal-row-hint">悬停看核验依据 · 点击行内标签可速筛</span>
       </div>
     </div>
 
@@ -1078,7 +1101,7 @@ function handleMobileRailKeydownBubble(event) {
             :class="{ 'is-active': Boolean(f.minPrice || f.maxPrice) }"
             :title="
               !fx.valid
-                ? 'ECB 汇率超 7 天，外币套餐已停算 CNY'
+                ? `${fx.label}，外币套餐已停算 CNY`
                 : '输入自定义人民币月均最低与最高价'
             "
           >
@@ -1413,7 +1436,12 @@ function handleMobileRailKeydownBubble(event) {
     </div>
 
     <div class="rail-section">
-      <div class="rail-heading"><span>精选亮点标签</span></div>
+      <div class="rail-heading">
+        <span>精选亮点标签</span>
+        <span v-if="!fx.valid" style="color: var(--warn-fg); font-size: 10px" data-deal-fx-gate>
+          {{ fx.label }} · 暂停核验
+        </span>
+      </div>
       <div class="facet-wrap">
         <button
           type="button"
@@ -1428,7 +1456,7 @@ function handleMobileRailKeydownBubble(event) {
           v-for="key in PLAN_TAG_ORDER"
           :key="key"
           type="button"
-          :class="fPillClass(f.deal === key, false, `deal-pill is-${PLAN_TAG_DEFS[key].tone}`)"
+          :class="fPillClass(f.deal === key, false, dealPillExtraClass(key))"
           data-action="set-deal"
           :data-deal="key"
           @click="store.toggleDealFilter(key)"

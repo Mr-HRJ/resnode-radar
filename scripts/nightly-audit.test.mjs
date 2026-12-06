@@ -88,10 +88,11 @@ function createFakeAuditRepo(baseDir) {
     join(fakeRepo, "scripts", "fake-validate.mjs"),
     [
       'import assert from "node:assert/strict";',
-      'import { join, resolve } from "node:path";',
+      'import { realpathSync } from "node:fs";',
+      'import { join } from "node:path";',
       ...assertLockFdNotInheritedLines,
-      'assert.equal(resolve(process.env.MONITOR_DATA_DIR || ""), resolve(join(process.cwd(), "data")));',
-      'assert.equal(resolve(process.env.MONITOR_OUTPUT || ""), resolve(join(process.cwd(), "data", "products.json")));',
+      'assert.equal(realpathSync(process.env.MONITOR_DATA_DIR), realpathSync(join(process.cwd(), "data")));',
+      'assert.equal(realpathSync(process.env.MONITOR_OUTPUT), realpathSync(join(process.cwd(), "data", "products.json")));',
       'assert.equal(process.env.T3_AUDIT_LOCK_FD, undefined, "monitor:validate must NOT inherit T3_AUDIT_LOCK_FD");'
     ].join("\n"),
     "utf8"

@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from "vue";
-import { ElButton } from "element-plus";
+import { ElButton, ElIcon } from "element-plus";
+import { Star, StarFilled, Switch } from "@element-plus/icons-vue";
 import {
   formatEventDelta,
   getAffiliateMeta,
@@ -9,6 +10,7 @@ import {
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import {
+  buildPriceMeta,
   renderSpecsParts,
   resolveGoHref,
   roleSolidBadgeClass,
@@ -106,28 +108,7 @@ const netChips = computed(() => {
   return (rp.chips || []).slice(0, 3).filter((ch) => ch.label !== "国际无优化");
 });
 
-const priceDisplay = computed(() => {
-  const p = props.plan._pricing;
-  const isPromo =
-    props.plan.status === "available" && Number.isFinite(p.cnyMonthly) && p.cnyMonthly <= 22;
-  const subClass =
-    p.cnyTone === "ok"
-      ? "price-sub"
-      : p.cnyTone === "warn"
-        ? "price-sub is-warn"
-        : "price-sub is-muted";
-  const compactCny = p.cnyLabel.replace(/\s*\(按[^)]+分摊\)/, "");
-  const cnyDisplay =
-    p.cnyTone === "ok" && !compactCny.startsWith("折合")
-      ? `折合 ${compactCny.replace(/^≈\s*/, "")}`
-      : compactCny;
-  return {
-    isPromo,
-    subClass,
-    cnyDisplay,
-    subTitle: p.formula || p.honestReason || p.cnyLabel || ""
-  };
-});
+const priceDisplay = computed(() => buildPriceMeta(props.plan));
 
 function handleCardClick(event) {
   if (event?.target?.closest?.("[data-stop-row]")) return;
@@ -312,7 +293,10 @@ function handleCardClick(event) {
           :aria-pressed="String(isSaved)"
           @click.stop="store.toggleSave(plan._key)"
         >
-          ★
+          <ElIcon class="row-act-icon" aria-hidden="true">
+            <StarFilled v-if="isSaved" />
+            <Star v-else />
+          </ElIcon>
         </ElButton>
         <ElButton
           size="small"
@@ -324,7 +308,7 @@ function handleCardClick(event) {
           :aria-pressed="String(isCompared)"
           @click.stop="store.toggleCompare(plan._key)"
         >
-          ⇄
+          <ElIcon class="row-act-icon" aria-hidden="true"><Switch /></ElIcon>
         </ElButton>
         <a
           v-if="orderHref"

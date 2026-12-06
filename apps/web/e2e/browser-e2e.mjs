@@ -3302,7 +3302,16 @@ async function runBrowserE2E() {
         color: getComputedStyle(descEl).color,
         backgroundColor: getComputedStyle(alertEl).backgroundColor,
         contrast: Number(ratio.toFixed(2)),
-        planTagCount: fixedRow ? fixedRow.querySelectorAll(".plan-tag").length : -1
+        planTagCount: fixedRow ? fixedRow.querySelectorAll(".plan-tag").length : -1,
+        // Cascade guards: Element Plus on-demand CSS is injected after element-theme.css, so equal-specificity
+        // overrides silently lose (banner rendered 14px + 28px icon; small ElSegmented items lost their 9px padding).
+        descFontSize: getComputedStyle(descEl).fontSize,
+        alertIconWidth: alertEl.querySelector(".el-alert__icon")?.getBoundingClientRect().width ?? -1,
+        segmentedItemPadding: (() => {
+          const item = document.querySelector(".layout-view-toggle .el-segmented__item");
+          return item ? getComputedStyle(item).paddingLeft : "missing";
+        })(),
+        fxGateHint: document.querySelector("[data-filter-dock] [data-deal-fx-gate]")?.textContent?.trim() || ""
       };
     });
     assert.match(expiredCheck.alertText, /已超 7 天有效期/);
@@ -3315,6 +3324,21 @@ async function runBrowserE2E() {
       0,
       `7-day FX expiration must suppress PlanTagBadge on fixed USD plan (got ${expiredCheck.planTagCount})`
     );
+    assert.equal(
+      expiredCheck.descFontSize,
+      "12px",
+      `StatusBanner description must keep compact 12px text over Element Plus defaults (got ${expiredCheck.descFontSize})`
+    );
+    assert.ok(
+      expiredCheck.alertIconWidth > 0 && expiredCheck.alertIconWidth <= 16,
+      `StatusBanner icon must stay compact <= 16px (got ${expiredCheck.alertIconWidth})`
+    );
+    assert.equal(
+      expiredCheck.segmentedItemPadding,
+      "9px",
+      `Small .radar-segmented items must keep 9px padding over .el-segmented--small (got ${expiredCheck.segmentedItemPadding})`
+    );
+    assert.match(expiredCheck.fxGateHint, /亮点标签暂停核验/);
     assert.deepEqual(expiredErrors, [], `Unexpected expired-FX page errors: ${expiredErrors.join("; ")}`);
     await expiredCtx.close();
 

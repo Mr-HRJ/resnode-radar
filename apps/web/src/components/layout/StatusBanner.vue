@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElAlert, ElButton, ElIcon } from "element-plus";
-import { Refresh } from "@element-plus/icons-vue";
+import { ArrowDown, Refresh } from "@element-plus/icons-vue";
 import { formatDateTime, fxFreshness, monitorFreshness } from "@resnode-radar/contracts";
 
 const props = defineProps({
@@ -12,6 +12,11 @@ const props = defineProps({
 });
 
 const countdownNow = ref(Date.now());
+// Narrow screens clamp the honest warning to 3 lines; the full text always stays in the DOM (a11y + tests).
+// Sync failures (danger) are never clamped so the retry countdown stays visible.
+const expanded = ref(false);
+const listRef = ref(null);
+const clampOverflow = ref(false);
 let countdownTimer = null;
 
 function stopCountdownTimer() {
@@ -34,8 +39,22 @@ watch(
   { immediate: true }
 );
 
+function measureClamp() {
+  const el = listRef.value;
+  clampOverflow.value = Boolean(el && el.scrollHeight - el.clientHeight > 1);
+}
+
+function handleResize() {
+  if (!expanded.value) measureClamp();
+}
+
+onMounted(() => {
+  globalThis.window?.addEventListener?.("resize", handleResize, { passive: true });
+});
+
 onBeforeUnmount(() => {
   stopCountdownTimer();
+  globalThis.window?.removeEventListener?.("resize", handleResize);
 });
 
 const retryInSeconds = computed(() => {
@@ -87,6 +106,21 @@ const warnings = computed(() => {
 });
 
 const isDanger = computed(() => Boolean(props.store.state.errorDetail));
+const isCollapsed = computed(() => !expanded.value && !isDanger.value);
+const showClampToggle = computed(() => !isDanger.value && (expanded.value || clampOverflow.value));
+
+watch(
+  [listRef, isCollapsed, () => warnings.value.join("|")],
+  () => {
+    if (!listRef.value) {
+      expanded.value = false;
+      clampOverflow.value = false;
+    } else if (isCollapsed.value) {
+      measureClamp();
+    }
+  },
+  { flush: "post" }
+);
 </script>
 
 <template>
@@ -94,6 +128,7 @@ const isDanger = computed(() => Boolean(props.store.state.errorDetail));
     <ElAlert
       v-if="warnings.length > 0"
       class="radar-status-alert"
+      :class="{ 'is-collapsed': isCollapsed }"
       :type="isDanger ? 'error' : 'warning'"
       :closable="false"
       show-icon
@@ -101,21 +136,36 @@ const isDanger = computed(() => Boolean(props.store.state.errorDetail));
       data-status-banner
     >
       <template #default>
-        <div class="alert-banner-list">
+        <div id="status-banner-text" ref="listRef" class="alert-banner-list">
           <strong>{{ isDanger ? "数据同步告警" : "数据时效与口径提醒" }}：</strong>
           <span>{{ warnings.join(" · ") }}</span>
         </div>
-        <ElButton
-          class="radar-el-btn"
-          size="small"
-          :type="isDanger ? 'danger' : 'warning'"
-          plain
-          data-action="refresh-snapshot"
-          @click="store.refreshSnapshot({ force: true })"
-        >
-          <ElIcon style="margin-right: 4px"><Refresh /></ElIcon>
-          {{ store.state.refreshing ? "正在重新读取…" : "立即重新读取" }}
-        </ElButton>
+        <div class="alert-banner-actions">
+          <ElButton
+            v-if="showClampToggle"
+            class="radar-el-btn alert-banner-toggle"
+            size="small"
+            text
+            data-action="toggle-status-banner"
+            aria-controls="status-banner-text"
+            :aria-expanded="String(expanded)"
+            @click="expanded = !expanded"
+          >
+            {{ expanded ? "收起" : "展开" }}
+            <ElIcon class="alert-banner-chevron" :class="{ 'is-open': expanded }"><ArrowDown /></ElIcon>
+          </ElButton>
+          <ElButton
+            class="radar-el-btn"
+            size="small"
+            :type="isDanger ? 'danger' : 'warning'"
+            plain
+            data-action="refresh-snapshot"
+            @click="store.refreshSnapshot({ force: true })"
+          >
+            <ElIcon style="margin-right: 4px"><Refresh /></ElIcon>
+            {{ store.state.refreshing ? "正在重新读取…" : "立即重新读取" }}
+          </ElButton>
+        </div>
       </template>
     </ElAlert>
   </div>

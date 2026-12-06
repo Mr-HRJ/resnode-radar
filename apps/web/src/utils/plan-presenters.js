@@ -171,6 +171,38 @@ export function renderSpecsParts(plan) {
   };
 }
 
+const FX_EXPIRED_LABEL_RE = /^汇率超7天\s*\([^)]*\)\s*·\s*停算$/;
+
+/**
+ * Shared price presenter for the dense table row and the card view.
+ * The full honest reason (dated ECB snapshot, formula, teaser-price caveat) always stays in `subTitle`;
+ * only the visible sub-label is compacted so it no longer ellipsizes in narrow price cells.
+ */
+export function buildPriceMeta(plan) {
+  const p = plan?._pricing || {};
+  const cnyLabel = String(p.cnyLabel || "");
+  const isPromo =
+    plan?.status === "available" && Number.isFinite(p.cnyMonthly) && p.cnyMonthly <= 22;
+  const subClass =
+    p.cnyTone === "ok"
+      ? "price-sub"
+      : p.cnyTone === "warn"
+        ? "price-sub is-warn"
+        : "price-sub is-muted";
+  const compactCny = cnyLabel.replace(/\s*\(按[^)]+分摊\)/, "");
+  let cnyDisplay =
+    p.cnyTone === "ok" && !compactCny.startsWith("折合")
+      ? `折合 ${compactCny.replace(/^≈\s*/, "")}`
+      : compactCny;
+  if (FX_EXPIRED_LABEL_RE.test(cnyDisplay)) cnyDisplay = "汇率超期 · 停算";
+  return {
+    isPromo,
+    subClass,
+    cnyDisplay,
+    subTitle: p.formula || p.honestReason || cnyLabel || ""
+  };
+}
+
 export function routeChipClass(tone) {
   if (tone === "cn2") return "net-micro-tag is-cn2";
   if (tone === "9929") return "net-micro-tag is-9929";

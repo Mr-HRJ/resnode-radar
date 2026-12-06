@@ -1675,6 +1675,24 @@
   white-space: nowrap;
 }
 
+.deal-row-hint.is-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warn-fg);
+  font-weight: 600;
+  cursor: help;
+}
+
+.deal-row-hint.is-warn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn-dot);
+  flex: 0 0 auto;
+}
+
 /* Filter Dock Deal Pills & Shop Tag Tabs */
 .deal-pill,
 .shop-tab-tag {
@@ -1769,6 +1787,27 @@
 [data-theme="dark"] .deal-pill:not(.is-active) .f-cnt,
 [data-theme="dark"] .shop-tab-tag:not(.is-active) .f-cnt {
   background: rgba(255, 255, 255, 0.12);
+}
+
+/* Zero-result highlight chips: keep them reachable but visually recede so live tags stand out. */
+.f-pill.deal-pill.is-empty:not(.is-active) {
+  background: var(--bg-surface-2);
+  border-color: var(--border-subtle);
+  border-style: dashed;
+  color: var(--ink-muted);
+  box-shadow: none;
+}
+
+.f-pill.deal-pill.is-empty:not(.is-active) .tag-svg {
+  opacity: 0.55;
+  filter: grayscale(0.85);
+}
+
+.f-pill.deal-pill.is-empty:not(.is-active):hover {
+  transform: none;
+  border-style: solid;
+  border-color: var(--border-strong);
+  color: var(--ink-secondary);
 }
 
 .deal-pill.is-blockbuster.is-active,
@@ -1957,7 +1996,7 @@
 }
 
 .shops-row-full .shop-shortcut {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-width: 0;
   justify-content: space-between;
   gap: 5px;
@@ -2166,6 +2205,22 @@
   border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* SVG chevron replaces the old ▾/▴ text glyphs on every expander */
+.expand-chevron {
+  font-size: 11px;
+  transition: transform 160ms ease;
+}
+
+.expand-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .expand-chevron {
+    transition: none;
+  }
 }
 
 /* Three groups per row on wide screens; two on compact desktops. */
@@ -3227,7 +3282,7 @@
 
 .plan-card-specs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px 10px;
   padding: 8px 10px;
   border-radius: var(--r-sm);

@@ -637,6 +637,122 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     expect(document.querySelector("tr[data-product-id='home-att']")?.textContent).not.toContain("折合 ￥140");
   });
 
+  it("compacts the FX-expired price sub-label without losing the dated reason, mutes zero-count deal chips, and explains the FX gate", async () => {
+    setupHostDom("https://vpsld.com/");
+    const day0 = Date.parse("2026-11-20T12:00:00.000Z");
+    const payload = makeBasePayload(day0);
+    payload.exchangeRates.date = "2026-11-20";
+
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: async () => Response.json(payload),
+      initialNowMs: day0,
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    const dealChips = () => [
+      ...document.querySelectorAll("[data-filter-dock] [data-action='set-deal']:not([data-deal='all'])")
+    ];
+    // Fresh FX: no gate hint, and `is-empty` tracks the live count of every highlight chip exactly.
+    expect(document.querySelector("[data-filter-dock] [data-deal-fx-gate]")).toBeNull();
+    expect(dealChips().length).toBe(8);
+    for (const chip of dealChips()) {
+      const count = Number(chip.querySelector(".f-cnt")?.textContent.trim());
+      expect(chip.classList.contains("is-empty")).toBe(count === 0);
+    }
+
+    // Cross the 7-day ECB boundary -> foreign-currency rows stop converting.
+    app.store.tickClock(Date.parse("2026-11-29T01:00:00.000Z"));
+    await nextTick();
+
+    const sub = document.querySelector("tr[data-product-id='home-att'] .price-sub");
+    // Visible label fits the narrow price cell; the dated ECB reason stays one hover away.
+    expect(sub?.textContent.trim()).toBe("汇率超期 · 停算");
+    expect(sub?.classList.contains("is-warn")).toBe(true);
+    expect(sub?.getAttribute("title")).toContain("2026-11-20");
+    expect(sub?.getAttribute("title")).toContain("停止外币折算");
+
+    // All 8 plan tags require a valid FX snapshot -> every chip is muted and the gate is explained.
+    expect(document.querySelector("[data-filter-dock] [data-deal-fx-gate]")?.textContent).toContain(
+      "亮点标签暂停核验"
+    );
+    expect(dealChips().every((chip) => chip.classList.contains("is-empty"))).toBe(true);
+
+    // The active chip is never muted, even at 0 results (so the selected state stays legible).
+    dealChips()[0].click();
+    await nextTick();
+    expect(dealChips()[0].classList.contains("is-active")).toBe(true);
+    expect(dealChips()[0].classList.contains("is-empty")).toBe(false);
+  });
+
+  it("remeasures a collapsed warning and starts a new warning in its collapsed state", async () => {
+    setupHostDom("https://vpsld.com/");
+    const now = Date.parse("2026-11-20T12:00:00Z");
+    const expired = now + 9 * 86_400_000;
+    const payload = makeBasePayload(now);
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: async () => Response.json(payload),
+      initialNowMs: expired,
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    const list = document.querySelector("#status-banner-text");
+    const toggle = () => document.querySelector("[data-action='toggle-status-banner']");
+    let contentHeight = 100;
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => contentHeight },
+      clientHeight: { get: () => Math.min(contentHeight, 54) }
+    });
+    window.dispatchEvent(new Event("resize"));
+    await nextTick();
+    toggle().click();
+    await nextTick();
+    contentHeight = 30;
+    window.dispatchEvent(new Event("resize"));
+    toggle().click();
+    await flushUi();
+    expect(toggle()).toBeNull();
+
+    contentHeight = 100;
+    window.dispatchEvent(new Event("resize"));
+    await nextTick();
+    toggle().click();
+    await nextTick();
+    app.store.tickClock(now);
+    await flushUi();
+    expect(document.querySelector("[data-status-banner]")).toBeNull();
+    app.store.tickClock(expired);
+    await flushUi();
+    expect(document.querySelector("[data-status-banner]").classList.contains("is-collapsed")).toBe(true);
+  });
+
+  it("reports missing FX data accurately in desktop and mobile filters", async () => {
+    setupHostDom("https://vpsld.com/");
+    const now = Date.parse("2026-11-20T12:00:00Z");
+    const payload = makeBasePayload(now);
+    delete payload.exchangeRates;
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: async () => Response.json(payload),
+      initialNowMs: now,
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    for (const scope of ["[data-filter-dock]", "[data-mobile-filter-sheet]"]) {
+      expect(document.querySelector(`${scope} [data-deal-fx-gate]`)?.textContent).toContain("汇率快照缺失");
+    }
+    document.querySelector("[data-action='toggle-specs-expand']").click();
+    await nextTick();
+    expect(document.querySelector("[data-specs-panel] .price-range-box")?.title).toContain("汇率快照缺失");
+  });
+
   it("preserves track isolation, zero-result relaxation, shop & deal tags, URL sync, command palette, compare, watchlist, and [data-tag-hud] a11y/XSS", async () => {
     setupHostDom("https://vpsld.com/?cmp=nonexistent-key&compareOpen=1");
     const now = Date.parse("2026-11-25T12:00:00.000Z");
@@ -1550,6 +1666,9 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
       expect(app.store.state.nextRetryAt).toBe(t0 + 15_000);
       const bannerText1 = document.querySelector("[data-status-banner]")?.textContent || "";
       expect(bannerText1).toContain("将在 15 秒后自动重试");
+      // Sync failures are never line-clamped on narrow screens: the retry countdown must stay readable.
+      expect(document.querySelector("[data-status-banner]")?.classList.contains("is-collapsed")).toBe(false);
+      expect(document.querySelector("[data-action='toggle-status-banner']")).toBeNull();
 
       // Advance 5 seconds -> countdown updates smoothly to 10s
       await vi.advanceTimersByTimeAsync(5_000);
