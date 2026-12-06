@@ -425,7 +425,7 @@ async function runBrowserE2E() {
         inner &&
           document.activeElement === inner &&
           wrapper?.classList.contains("is-focus") &&
-          getComputedStyle(wrapper).boxShadow.includes("3px")
+          getComputedStyle(wrapper).boxShadow.endsWith(" 3px")
       );
     });
     const shopSearchStyle = await page.evaluate(() => {
@@ -449,7 +449,7 @@ async function runBrowserE2E() {
     assert.ok(
       shopSearchStyle.activeIsInner &&
         shopSearchStyle.wrapperFocused &&
-        shopSearchStyle.wrapperBoxShadow.includes("3px"),
+        shopSearchStyle.wrapperBoxShadow.endsWith(" 3px"),
       `shop-picker-search wrapper must display outer focus ring: ${JSON.stringify(shopSearchStyle)}`
     );
     assert.equal(
@@ -525,7 +525,7 @@ async function runBrowserE2E() {
     await page.keyboard.press("Tab");
     await page.waitForFunction(() => {
       const w = document.querySelector("[data-filter-dock] [data-filter-select='cycle'] .el-select__wrapper");
-      return Boolean(w && w.classList.contains("is-focused") && getComputedStyle(w).boxShadow.includes("3px"));
+      return Boolean(w && w.classList.contains("is-focused") && getComputedStyle(w).boxShadow.endsWith(" 3px"));
     });
     const cycleFocusedStyle = await page.evaluate(() => {
       const w = document.querySelector("[data-filter-dock] [data-filter-select='cycle'] .el-select__wrapper");
@@ -756,7 +756,7 @@ async function runBrowserE2E() {
     await page.keyboard.press("Tab");
     await page.waitForFunction(() => {
       const w = document.querySelector("[data-filter-dock] [data-filter-select='cycle'] .el-select__wrapper");
-      return Boolean(w && w.classList.contains("is-focused") && getComputedStyle(w).boxShadow.includes("3px"));
+      return Boolean(w && w.classList.contains("is-focused") && getComputedStyle(w).boxShadow.endsWith(" 3px"));
     });
     const darkCycleFocusedShadow = await page.evaluate(
       () => getComputedStyle(document.querySelector("[data-filter-dock] [data-filter-select='cycle'] .el-select__wrapper")).boxShadow
