@@ -1264,3 +1264,429 @@ test("Panstar catalog paces static Next.js chunks at 300ms while preserving 1200
   assert.equal(productsCall?.interval, 1200);
   assert.equal(plansCall?.interval, 1200);
 });
+
+test("public catalog deduplicates root homepage cards against discovered store subpages without dropping distinct plans", async () => {
+  const attSource = {
+    id: "catalog-attvps-test",
+    providerId: "attvps",
+    provider: "ATTVPS",
+    url: "https://attvps.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const attHome = `
+    <html><head><title>ATTVPS US</title></head><body>
+      <a href="/store/us-fixed-home-ip-vps">US Fixed Home IP VPS</a>
+      <div class="package">
+        <h3 class="package-title">基础版</h3>
+        <div class="price">$28.88</div><div class="price-cycle">/ 月</div>
+        <ul><li>✓2 核 vCore</li><li>✓4GB DDR4 内存</li><li>✓20GB NVMe 高速存储</li><li>✓独享 50 Mbps 带宽</li></ul>
+        <a href="/cart.php?a=add&pid=1">立即订购</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">标准版</h3>
+        <div class="price">$35.88</div><div class="price-cycle">/ 月</div>
+        <ul><li>✓4 核 vCore</li><li>✓8GB DDR4 内存</li><li>✓50GB NVMe 高速存储</li><li>✓独享 50 Mbps 带宽</li></ul>
+        <a href="/cart.php?a=add&pid=2">立即订购</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">首页独有版</h3>
+        <div class="price">$19.99</div><div class="price-cycle">/ 月</div>
+        <ul><li>1 核 vCore</li><li>2GB RAM</li><li>10GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=9">立即订购</a>
+      </div>
+    </body></html>`;
+  const attStoreUrl = "https://attvps.example/store/us-fixed-home-ip-vps";
+  const attStore = `
+    <html><head><title>US Fixed Home IP VPS</title></head><body>
+      <div class="package">
+        <h3 class="package-title">基础版</h3>
+        <div class="price">$28.88</div><div class="price-cycle">/月</div>
+        <ul><li>2 核 vCore</li><li>4GB DDR4 内存</li><li>20GB NVMe 高速存储</li><li>独享 50 Mbps 带宽</li></ul>
+        <a href="/store/us-fixed-home-ip-vps/basic">立即订购</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">标准版</h3>
+        <div class="price">$35.88</div><div class="price-cycle">/月</div>
+        <ul><li>4 核 vCore</li><li>8GB DDR4 内存</li><li>50GB NVMe 高速存储</li><li>独享 50 Mbps 带宽</li></ul>
+        <a href="/store/us-fixed-home-ip-vps/standard">立即订购</a>
+      </div>
+    </body></html>`;
+  const attCalls = [];
+  const attRows = await monitorPublicCatalog(
+    attSource,
+    helpers(
+      {
+        [attSource.url]: htmlResult(attHome, { finalUrl: attSource.url }),
+        [attStoreUrl]: htmlResult(attStore, { finalUrl: attStoreUrl })
+      },
+      attCalls
+    )
+  );
+  assert.equal(attRows.length, 3);
+  const basic = attRows.find((r) => r.name === "基础版");
+  const standard = attRows.find((r) => r.name === "标准版");
+  const homeOnly = attRows.find((r) => r.name === "首页独有版");
+  assert.equal(basic?.sourceUrl, attStoreUrl);
+  assert.equal(basic?.orderUrl, "https://attvps.example/store/us-fixed-home-ip-vps/basic");
+  assert.equal(standard?.sourceUrl, attStoreUrl);
+  assert.equal(standard?.orderUrl, "https://attvps.example/store/us-fixed-home-ip-vps/standard");
+  assert.equal(homeOnly?.sourceUrl, attSource.url);
+
+  // Stale marketing homepage claiming "available" must yield to billing subpage reporting Sold Out.
+  const taxiSource = {
+    id: "catalog-taxi-test",
+    providerId: "vpstaxi",
+    provider: "VPSTAXI",
+    url: "https://taxi.example/",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const taxiPortalUrl = "https://taxi.example/order/main/packages/vps/?group_id=4";
+  const taxiHome = `
+    <html><head><title>VPSTAXI</title></head><body>
+      <a href="/order/main/packages/vps/?group_id=4">VPS Packages</a>
+      <div class="package">
+        <h3 class="package-title">LA 512M</h3>
+        <div class="price">$3</div><div class="price-cycle">/ month</div>
+        <ul><li>1 vCPU</li><li>512 MB RAM</li><li>10 GB SSD</li></ul>
+        <a href="/order/config/index/vps/?group_id=4&pricing_id=7">Order now</a>
+      </div>
+    </body></html>`;
+  const taxiPortal = `
+    <html><head><title>Order VPS</title></head><body>
+      <div class="package">
+        <h3 class="package-title">LA 512M</h3>
+        <div class="price">$3.00</div><div class="price-cycle">/mo</div>
+        <ul><li>1 vCPU</li><li>512 MB RAM</li><li>10 GB SSD</li></ul>
+        <p>Sold Out</p>
+      </div>
+    </body></html>`;
+  const taxiRows = await monitorPublicCatalog(
+    taxiSource,
+    helpers(
+      {
+        [taxiSource.url]: htmlResult(taxiHome, { finalUrl: taxiSource.url }),
+        [taxiPortalUrl]: htmlResult(taxiPortal, { finalUrl: taxiPortalUrl })
+      },
+      []
+    )
+  );
+  assert.equal(taxiRows.length, 1);
+  assert.equal(taxiRows[0].sourceUrl, taxiPortalUrl);
+  assert.equal(taxiRows[0].status, "unavailable");
+  assert.equal(taxiRows[0].stockCount, 0);
+
+  // Distinct plans sharing the same name across different regions, cycles, or specs must NEVER be collapsed.
+  const distinctSource = {
+    id: "catalog-distinct-test",
+    providerId: "distinct",
+    provider: "Distinct",
+    url: "https://distinct.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const distinctSubUrl = "https://distinct.example/store/jp-vps";
+  const distinctHome = `
+    <html><head><title>Distinct</title></head><body>
+      <a href="/store/jp-vps">Japan VPS</a>
+      <div class="package">
+        <h3 class="package-title">Starter</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ month</div>
+        <ul><li>Location: Los Angeles</li><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=11">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Pro</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ month</div>
+        <ul><li>Location: Tokyo</li><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=12">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Annual</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ year</div>
+        <ul><li>Location: Tokyo</li><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=13">Order now</a>
+      </div>
+    </body></html>`;
+  const distinctSub = `
+    <html><head><title>Japan VPS</title></head><body>
+      <div class="package">
+        <h3 class="package-title">Starter</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ month</div>
+        <ul><li>Location: Tokyo</li><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/store/jp-vps/starter">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Pro</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ month</div>
+        <ul><li>Location: Tokyo</li><li>4 vCPU</li><li>8 GB RAM</li><li>80 GB NVMe</li></ul>
+        <a href="/store/jp-vps/pro">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Annual</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ month</div>
+        <ul><li>Location: Tokyo</li><li>1 vCPU</li><li>1 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/store/jp-vps/annual">Order now</a>
+      </div>
+    </body></html>`;
+  const distinctRows = await monitorPublicCatalog(
+    distinctSource,
+    helpers(
+      {
+        [distinctSource.url]: htmlResult(distinctHome, { finalUrl: distinctSource.url }),
+        [distinctSubUrl]: htmlResult(distinctSub, { finalUrl: distinctSubUrl })
+      },
+      []
+    )
+  );
+  assert.equal(distinctRows.length, 6);
+
+  // When a non-storefront marketing subpage has no order link/stock while root has a real order link, keep root.
+  const mktSource = {
+    id: "catalog-mkt-test",
+    providerId: "mkt",
+    provider: "Mkt",
+    url: "https://mkt.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const mktSubUrl = "https://mkt.example/vps";
+  const mktHome = `
+    <html><head><title>Mkt US</title></head><body>
+      <a href="/vps">VPS Overview</a>
+      <div class="package">
+        <h3 class="package-title">Basic</h3>
+        <div class="price">$15.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=1">Order now</a>
+      </div>
+    </body></html>`;
+  const mktSub = `
+    <html><head><title>Mkt US VPS</title></head><body>
+      <div class="package">
+        <h3 class="package-title">Basic</h3>
+        <div class="price">$15.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+      </div>
+    </body></html>`;
+  const mktRows = await monitorPublicCatalog(
+    mktSource,
+    helpers(
+      {
+        [mktSource.url]: htmlResult(mktHome, { finalUrl: mktSource.url }),
+        [mktSubUrl]: htmlResult(mktSub, { finalUrl: mktSubUrl })
+      },
+      []
+    )
+  );
+  assert.equal(mktRows.length, 1);
+  assert.equal(mktRows[0].sourceUrl, mktSource.url);
+  assert.equal(mktRows[0].orderUrl, "https://mkt.example/cart.php?a=add&pid=1");
+  assert.equal(mktRows[0].status, "available");
+
+  // Finding #2 & #7: Root vs subpage with conflicting official PIDs (pid=11 vs pid=12) or conflicting bandwidth (100 Mbps vs 1 Gbps) must keep both.
+  const pidSource = {
+    id: "catalog-pid-conflict",
+    providerId: "pidc",
+    provider: "PidC",
+    url: "https://pidc.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const pidSubUrl = "https://pidc.example/store/us";
+  const pidHome = `
+    <html><head><title>PidC US</title></head><body>
+      <a href="/store/us">US Store</a>
+      <div class="package">
+        <h3 class="package-title">Standard</h3>
+        <div class="price">$12.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li><li>100 Mbps</li></ul>
+        <a href="/cart.php?a=add&pid=11">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Speed</h3>
+        <div class="price">$18.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li><li>100 Mbps</li></ul>
+        <a href="/cart.php?a=add&pid=21">Order now</a>
+      </div>
+    </body></html>`;
+  const pidSub = `
+    <html><head><title>PidC US Store</title></head><body>
+      <div class="package">
+        <h3 class="package-title">Standard</h3>
+        <div class="price">$12.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li><li>100 Mbps</li></ul>
+        <a href="/cart.php?a=add&pid=12">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Speed</h3>
+        <div class="price">$18.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li><li>1 Gbps</li></ul>
+        <a href="/store/us/speed">Order now</a>
+      </div>
+    </body></html>`;
+  const pidRows = await monitorPublicCatalog(
+    pidSource,
+    helpers(
+      {
+        [pidSource.url]: htmlResult(pidHome, { finalUrl: pidSource.url }),
+        [pidSubUrl]: htmlResult(pidSub, { finalUrl: pidSubUrl })
+      },
+      []
+    )
+  );
+  assert.equal(pidRows.length, 4);
+
+  // R2 #1, #2, #3: Distinct same-family order slugs (/basic-linux vs /basic-windows), distinct quickcart IDs (59 vs 60),
+  // distinct raw billing units (/日 vs /周), and SATA SSD vs SSD+HDD must NEVER be collapsed.
+  const r2Source = {
+    id: "catalog-r2-guards",
+    providerId: "r2g",
+    provider: "R2G",
+    url: "https://r2g.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const r2SubUrl = "https://r2g.example/store/us";
+  const r2Home = `
+    <html><head><title>R2G US</title></head><body>
+      <a href="/store/us">US Store</a>
+      <div class="package">
+        <h3 class="package-title">Basic</h3>
+        <div class="price">$15.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/store/us/basic-linux">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Quick</h3>
+        <div class="price">$25.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/?cmd=module&module=quickcart&id=59">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Short</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/日</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=31">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">DiskTier</h3>
+        <div class="price">$12.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB SATA SSD</li></ul>
+        <a href="/cart.php?a=add&pid=41">Order now</a>
+      </div>
+    </body></html>`;
+  const r2Sub = `
+    <html><head><title>R2G US Store</title></head><body>
+      <div class="package">
+        <h3 class="package-title">Basic</h3>
+        <div class="price">$15.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/store/us/basic-windows">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Quick</h3>
+        <div class="price">$25.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB NVMe</li></ul>
+        <a href="/?cmd=module&module=quickcart&id=60">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">Short</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/周</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/store/us/short-weekly">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">DiskTier</h3>
+        <div class="price">$12.00</div><div class="price-cycle">/ month</div>
+        <ul><li>2 vCPU</li><li>4 GB RAM</li><li>40 GB SSD + HDD</li></ul>
+        <a href="/store/us/disktier-hybrid">Order now</a>
+      </div>
+    </body></html>`;
+  const r2Rows = await monitorPublicCatalog(
+    r2Source,
+    helpers(
+      {
+        [r2Source.url]: htmlResult(r2Home, { finalUrl: r2Source.url }),
+        [r2SubUrl]: htmlResult(r2Sub, { finalUrl: r2SubUrl })
+      },
+      []
+    )
+  );
+  assert.equal(r2Rows.length, 8);
+
+  // R3 #1 & #2: Distinct pricing_id (7 vs 8) and /30d vs /90d must return 2 rows; Weekly vs / 1 week must dedup to 1 row.
+  const r3Source = {
+    id: "catalog-r3-guards",
+    providerId: "r3g",
+    provider: "R3G",
+    url: "https://r3g.example/",
+    currency: "USD",
+    adapter: "public_catalog",
+    maxPages: 4
+  };
+  const r3SubUrl = "https://r3g.example/store/us";
+  const r3Home = `
+    <html><head><title>R3G US</title></head><body>
+      <a href="/store/us">US Store</a>
+      <div class="package">
+        <h3 class="package-title">TaxiPlan</h3>
+        <div class="price">$3.00</div><div class="price-cycle">/ month</div>
+        <ul><li>1 vCPU</li><li>512 MB RAM</li><li>10 GB SSD</li></ul>
+        <a href="/order/config/index/vps/?group_id=4&pricing_id=7">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">DayTerm</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/30d</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=51">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">WeekMirror</h3>
+        <div class="price">$10.00</div><div class="price-cycle">Weekly</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/cart.php?a=add&pid=61">Order now</a>
+      </div>
+    </body></html>`;
+  const r3Sub = `
+    <html><head><title>R3G US Store</title></head><body>
+      <div class="package">
+        <h3 class="package-title">TaxiPlan</h3>
+        <div class="price">$3.00</div><div class="price-cycle">/ month</div>
+        <ul><li>1 vCPU</li><li>512 MB RAM</li><li>10 GB SSD</li></ul>
+        <a href="/order/config/index/vps/?group_id=4&pricing_id=8">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">DayTerm</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/90d</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/store/us/dayterm-90d">Order now</a>
+      </div>
+      <div class="package">
+        <h3 class="package-title">WeekMirror</h3>
+        <div class="price">$10.00</div><div class="price-cycle">/ 1 week</div>
+        <ul><li>1 vCPU</li><li>2 GB RAM</li><li>20 GB NVMe</li></ul>
+        <a href="/store/us/weekmirror">Order now</a>
+      </div>
+    </body></html>`;
+  const r3Rows = await monitorPublicCatalog(
+    r3Source,
+    helpers(
+      {
+        [r3Source.url]: htmlResult(r3Home, { finalUrl: r3Source.url }),
+        [r3SubUrl]: htmlResult(r3Sub, { finalUrl: r3SubUrl })
+      },
+      []
+    )
+  );
+  assert.equal(r3Rows.filter((r) => r.name === "TaxiPlan").length, 2);
+  assert.equal(r3Rows.filter((r) => r.name === "DayTerm").length, 2);
+  assert.equal(r3Rows.filter((r) => r.name === "WeekMirror").length, 1);
+  assert.equal(r3Rows.find((r) => r.name === "WeekMirror")?.sourceUrl, r3SubUrl);
+});

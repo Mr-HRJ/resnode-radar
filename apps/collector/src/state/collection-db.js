@@ -1,6 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import {
+  deduplicateRootHomepageRecords,
+  isHistoricalPlanSuperseded,
+  isRootHomepageUrl,
+  isRootMirrorOfSubpage,
+  normalizePlanName,
+  subpageSupersedesRoot
+} from "../plan-dedup.js";
 
 const product = (row) => !row.diagnostic && !["blocked", "error"].includes(row.status);
 const known = (row) =>
@@ -14,6 +22,103 @@ const sleepState = new Int32Array(new SharedArrayBuffer(4));
 const sleepSync = (ms) => {
   if (ms > 0) Atomics.wait(sleepState, 0, 0, Math.round(ms));
 };
+
+function appendRetainedHistory(
+  current,
+  historicalRows,
+  { attemptedAt, cycleAt, preserveAttemptedAt, productPlans = null }
+) {
+  const ids = new Set(current.map((r) => r.id));
+  const acceptedByName = new Map();
+  const trackAccepted = (record) => {
+    if (!product(record)) return;
+    const key = normalizePlanName(record.name);
+    if (!key) return;
+    const bucket = acceptedByName.get(key);
+    if (bucket) bucket.push(record);
+    else acceptedByName.set(key, [record]);
+  };
+  const replacedRootIds = new Set();
+  const removeAccepted = (dropIdSet) => {
+    if (!dropIdSet.size) return;
+    for (const id of dropIdSet) replacedRootIds.add(id);
+    for (let i = current.length - 1; i >= 0; i -= 1) {
+      if (dropIdSet.has(current[i].id)) current.splice(i, 1);
+    }
+    if (Array.isArray(productPlans)) {
+      for (let i = productPlans.length - 1; i >= 0; i -= 1) {
+        if (dropIdSet.has(productPlans[i]?.record?.id)) productPlans.splice(i, 1);
+      }
+    }
+    for (const [k, bucket] of acceptedByName.entries()) {
+      const next = bucket.filter((r) => !dropIdSet.has(r.id));
+      if (next.length) acceptedByName.set(k, next);
+      else acceptedByName.delete(k);
+    }
+  };
+  for (const rec of current) trackAccepted(rec);
+
+  const candidates = historicalRows
+    .map((old) => ({ old, row: parse(old.record) }))
+    .filter(({ old, row }) => row && !ids.has(old.id))
+    .sort((a, b) => {
+      const aRoot = Number(isRootHomepageUrl(a.row.sourceUrl || a.row.raw?.catalogPage || ""));
+      const bRoot = Number(isRootHomepageUrl(b.row.sourceUrl || b.row.raw?.catalogPage || ""));
+      return (
+        aRoot - bRoot ||
+        String(b.old.last_seen || "").localeCompare(String(a.old.last_seen || "")) ||
+        Number(Boolean(b.row.orderUrl)) - Number(Boolean(a.row.orderUrl)) ||
+        String(a.old.id).localeCompare(String(b.old.id))
+      );
+    });
+
+  for (const { old, row } of candidates) {
+    if (ids.has(old.id)) continue;
+    const key = normalizePlanName(row.name);
+    const existing = key ? acceptedByName.get(key) : null;
+    if (existing && isHistoricalPlanSuperseded(row, existing)) {
+      continue;
+    }
+    const rowPage = row.sourceUrl || row.raw?.catalogPage || "";
+    const rowIsSubpage = Boolean(rowPage) && !isRootHomepageUrl(rowPage);
+    if (rowIsSubpage && existing?.length) {
+      const rootMirrors = existing.filter((rec) => isRootMirrorOfSubpage(rec, row));
+      if (rootMirrors.length) {
+        if (rootMirrors.every((rec) => subpageSupersedesRoot(rec, row))) {
+          removeAccepted(new Set(rootMirrors.map((rec) => rec.id)));
+        } else {
+          continue;
+        }
+      }
+    }
+    const retained = {
+      ...row,
+      fetchedAt: cycleAt,
+      status: "unknown",
+      statusLabel: "历史资料·本轮未核验",
+      stockCount: null,
+      evidence: "保留历史套餐资料；本轮未取得有效结果，当前库存无法确认。",
+      error: null,
+      verification: {
+        ...row.verification,
+        state: "historical",
+        priceKind: "historical",
+        observedAt: old.last_seen,
+        attemptedAt: preserveAttemptedAt ? (row.verification?.attemptedAt ?? null) : attemptedAt
+      },
+      raw: { ...row.raw, historical: true, referencePrice: true, inventoryChecked: false },
+      collection: {
+        ...row.collection,
+        failedPages: Math.max(1, row.collection?.failedPages || 0),
+        retainedHistory: true
+      }
+    };
+    current.push(retained);
+    ids.add(old.id);
+    trackAccepted(retained);
+  }
+  return replacedRootIds;
+}
 
 function isBusySqliteError(error) {
   return /locked|busy/i.test(String(error?.message || ""));
@@ -620,56 +725,57 @@ export class CollectionState {
         Number.isFinite(intervalMin) && intervalMin > 20 && Number.isFinite(lastOkMs)
           ? lastOkMs + Math.round(intervalMin * 60_000)
           : Date.parse(cycleAt) + 20 * 60_000;
+      const current = [...deduplicateRootHomepageRecords(records)];
+      let replacedRootIds = new Set();
+      if (includeHistory) {
+        const cutoff = iso(Date.parse(attemptedAt) - 7 * 86_400_000);
+        replacedRootIds = appendRetainedHistory(
+          current,
+          this.getProductsForSourceSince(source.id, cutoff, seedPlan),
+          {
+            attemptedAt,
+            cycleAt,
+            preserveAttemptedAt: true
+          }
+        );
+      }
+      const remainingLiveIds = current
+        .filter((r) => product(r) && !r.raw?.historical)
+        .map((r) => r.id);
+      const allLiveReplaced = replacedRootIds.size > 0 && remainingLiveIds.length === 0;
       const health = prior
-        ? { ...prior, nextAttemptAt: iso(nextMs), cooldownUntil: null }
+        ? {
+            ...prior,
+            status: allLiveReplaced ? "partial" : prior.status,
+            nextAttemptAt: allLiveReplaced ? iso(Date.parse(cycleAt) + 20 * 60_000) : iso(nextMs),
+            cooldownUntil: null,
+            products: remainingLiveIds.length
+          }
         : {
             id: source.id,
             provider: source.provider,
-            status: "ok",
+            status: allLiveReplaced ? "partial" : "ok",
             lastAttemptAt: attemptedAt,
-            lastSuccessAt: attemptedAt,
-            nextAttemptAt: iso(nextMs),
+            lastSuccessAt: allLiveReplaced ? null : attemptedAt,
+            nextAttemptAt: allLiveReplaced ? iso(Date.parse(cycleAt) + 20 * 60_000) : iso(nextMs),
             cooldownUntil: null,
             failureStreak: 0,
             error: null,
-            products: records.filter(product).length,
-            collection: records.find((p) => p.collection)?.collection ?? null
+            products: remainingLiveIds.length,
+            collection: current.find((p) => p.collection)?.collection ?? null
           };
-      const current = [...records];
-      if (includeHistory) {
-        const ids = new Set(current.map((r) => r.id));
-        const cutoff = iso(Date.parse(attemptedAt) - 7 * 86_400_000);
-        for (const old of this.getProductsForSourceSince(source.id, cutoff, seedPlan)) {
-          if (ids.has(old.id)) continue;
-          const row = parse(old.record);
-          current.push({
-            ...row,
-            fetchedAt: cycleAt,
-            status: "unknown",
-            statusLabel: "历史资料·本轮未核验",
-            stockCount: null,
-            evidence: "保留历史套餐资料；本轮未取得有效结果，当前库存无法确认。",
-            error: null,
-            verification: {
-              ...row.verification,
-              state: "historical",
-              priceKind: "historical",
-              observedAt: old.last_seen,
-              attemptedAt: row.verification?.attemptedAt ?? null
-            },
-            raw: { ...row.raw, historical: true, referencePrice: true, inventoryChecked: false },
-            collection: {
-              ...row.collection,
-              failedPages: Math.max(1, row.collection?.failedPages || 0),
-              retainedHistory: true
-            }
-          });
+      if (replacedRootIds.size > 0) {
+        if (remainingLiveIds.length > 0) {
+          health._lastSuccessProductIds = remainingLiveIds;
+        } else {
+          delete health._lastSuccessProductIds;
         }
       }
       return {
         sourceId: source.id,
         skipped: true,
         reusedFromCache: true,
+        ...(replacedRootIds.size > 0 ? { persistHealth: true } : {}),
         health,
         records: current,
         productPlans: [],
@@ -739,33 +845,35 @@ export class CollectionState {
     });
 
     if (includeHistory) {
-      const ids = new Set(current.map((r) => r.id));
       const cutoff = iso(Date.parse(attemptedAt) - 7 * 86_400_000);
-      for (const old of this.getProductsForSourceSince(source.id, cutoff, seedPlan)) {
-        if (ids.has(old.id)) continue;
-        const row = parse(old.record);
-        current.push({
-          ...row,
-          fetchedAt: cycleAt,
-          status: "unknown",
-          statusLabel: "历史资料·本轮未核验",
-          stockCount: null,
-          evidence: "保留历史套餐资料；本轮未取得有效结果，当前库存无法确认。",
-          error: null,
-          verification: {
-            ...row.verification,
-            state: "historical",
-            priceKind: "historical",
-            observedAt: old.last_seen,
-            attemptedAt: skipped ? (row.verification?.attemptedAt ?? null) : attemptedAt
-          },
-          raw: { ...row.raw, historical: true, referencePrice: true, inventoryChecked: false },
-          collection: {
-            ...row.collection,
-            failedPages: Math.max(1, row.collection?.failedPages || 0),
-            retainedHistory: true
+      const replacedRootIds = appendRetainedHistory(
+        current,
+        this.getProductsForSourceSince(source.id, cutoff, seedPlan),
+        {
+          attemptedAt,
+          cycleAt,
+          preserveAttemptedAt: skipped,
+          productPlans
+        }
+      );
+      if (replacedRootIds.size > 0 && health && !skipped) {
+        const committedLiveIds = productPlans.map((p) => p.record.id);
+        health.products = committedLiveIds.length;
+        if (!failure) {
+          if (committedLiveIds.length > 0) {
+            health._lastSuccessProductIds = committedLiveIds;
+          } else {
+            // All live rows in this round were unverified root mirrors replaced by historical subpages.
+            health.status = "partial";
+            health.lastSuccessAt = prior?.lastSuccessAt ?? null;
+            health.nextAttemptAt = iso(Date.parse(cycleAt) + 20 * 60_000);
+            if (Array.isArray(prior?._lastSuccessProductIds)) {
+              health._lastSuccessProductIds = prior._lastSuccessProductIds;
+            } else {
+              delete health._lastSuccessProductIds;
+            }
           }
-        });
+        }
       }
     }
 
@@ -810,7 +918,7 @@ export class CollectionState {
   }
   applySourcePlan(plan) {
     if (!plan) return;
-    if (!plan.skipped && plan.health) {
+    if ((!plan.skipped || plan.persistHealth) && plan.health) {
       this.stmts.upsertSourceState.run(plan.sourceId, JSON.stringify(plan.health));
     }
     for (const productPlan of plan.productPlans ?? []) {

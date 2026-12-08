@@ -14,6 +14,9 @@ import { transportErrorDetails } from "../transport/transport-errors.js";
 import { monitorPanstarCatalog } from "./panstar-catalog.js";
 import { monitorDmitCatalog } from "./dmit-catalog.js";
 import { cleanPublicUrl, catalogUrlAllowed, canonicalCatalogPageKey, discoverCatalogLinks, parseCatalogPage } from "./catalog-pages.js";
+import { deduplicateRootHomepageRecords } from "../plan-dedup.js";
+
+export { deduplicateRootHomepageRecords };
 
 // A bounded walk of published catalog links. Checkout, login and challenge pages
 // are never submitted; a blocked read is a monitoring result, not empty stock.
@@ -103,7 +106,7 @@ export async function monitorPublicCatalog(source, helpers) {
     diagnostics.push(errorRecord(source, new Error("Source time budget exceeded; catalog coverage is incomplete")));
   }
   const coverage = { pagesChecked, pageLimitReached: pagesChecked >= maxPages && queue.some((page) => !seen.has(canonicalCatalogPageKey(page.url))), ...(timeBudgetReached ? { timeBudgetReached } : {}), attempts };
-  const records = [...products.values()];
+  const records = deduplicateRootHomepageRecords([...products.values()]);
   // Keep partial failures visible alongside the successfully parsed plans.
   if (diagnostics.length) records.push({ ...diagnostics[0], id: `${source.id}:diagnostic`, diagnostic: true, raw: coverage });
   if (!records.length) {
