@@ -13,6 +13,7 @@ import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import PlanCard from "./PlanCard.vue";
 import {
   buildPriceMeta,
+  isInviteRequiredPlan,
   renderSpecsParts,
   resolveGoHref,
   roleSolidBadgeClass,
@@ -607,6 +608,10 @@ function cardsForVirtualRow(rowIndex) {
                 <template v-else-if="items[vRow.index].status === 'unavailable'">
                   <span class="pill pill-danger">缺货售罄</span>
                   <span class="stock-sub">暂不可购</span>
+                </template>
+                <template v-else-if="isInviteRequiredPlan(items[vRow.index])">
+                  <span class="pill pill-warn">需邀请码</span>
+                  <span class="stock-sub">非公开可购</span>
                 </template>
                 <template v-else>
                   <span class="pill pill-neutral pill-outline">状态未标</span>

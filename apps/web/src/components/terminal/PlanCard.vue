@@ -11,6 +11,7 @@ import {
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import {
   buildPriceMeta,
+  isInviteRequiredPlan,
   renderSpecsParts,
   resolveGoHref,
   roleSolidBadgeClass,
@@ -189,6 +190,10 @@ function handleCardClick(event) {
         <template v-else-if="plan.status === 'unavailable'">
           <span class="pill pill-danger">缺货售罄</span>
           <span class="stock-sub">暂不可购</span>
+        </template>
+        <template v-else-if="isInviteRequiredPlan(plan)">
+          <span class="pill pill-warn">需邀请码</span>
+          <span class="stock-sub">非公开可购</span>
         </template>
         <template v-else>
           <span class="pill pill-neutral pill-outline">状态未标</span>

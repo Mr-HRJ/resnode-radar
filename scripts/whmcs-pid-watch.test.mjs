@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { monitorWhmcsPidWatch, parseWhmcsConfProduct } from "./adapters/whmcs-pid-watch.mjs";
+import {
+  monitorWhmcsPidWatch,
+  parseWhmcsCartView,
+  parseWhmcsCartViewInvite,
+  parseWhmcsConfProduct
+} from "./adapters/whmcs-pid-watch.mjs";
 
 const baseRecord = (source, result, extra) => ({
   sourceId: source.id,
@@ -86,6 +91,12 @@ test("monitorWhmcsPidWatch distinguishes available confproduct, invite-only, out
         return new Response(confHtml({ title: "The Amsterdam Plan" }), { status: 200 });
       }
       return new Response(confHtml({ title: "MINIBOX-10-512", invite: true, price: "$29.00 USD Annually" }), { status: 200 });
+    }
+    if (u.searchParams.get("a") === "view") {
+      return new Response(
+        '<html><body><div id="order-web20cart"><h1>Order Summary</h1><table><tr><td><strong>VPS - Self-managed - The Amsterdam Plan</strong></td></tr></table><a href="/cart.php?a=confproduct&i=0">[Edit Configuration]</a><input type="text" name="promocode" /><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+        { status: 200 }
+      );
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -194,4 +205,409 @@ test("monitorWhmcsPidWatch enforces streaming decoded-byte cap on oversized resp
   assert.equal(records.length, 1);
   assert.equal(records[0].status, "error");
   assert.match(records[0].error, /exceeds size limit/i);
+});
+
+test("parseWhmcsCartViewInvite detects invite_code inputs and visible copy while ignoring promo codes, scripts, and comments", () => {
+  assert.equal(
+    parseWhmcsCartViewInvite(
+      '<html><body><div id="order-web20cart"><strong>Invite Code Required</strong><input type="text" name="invite_code" /></div></body></html>'
+    ),
+    true
+  );
+  assert.equal(
+    parseWhmcsCartViewInvite(
+      '<html><body><form><input type="text" name="invitation_code" /></form></body></html>'
+    ),
+    true
+  );
+  assert.equal(
+    parseWhmcsCartViewInvite(
+      '<html><body><script>const s = "Invite Code Required";</script><!-- <input name="invite_code"> --><strong>Promotional Code</strong><input type="text" name="promocode" /></body></html>'
+    ),
+    false
+  );
+});
+
+test("monitorWhmcsPidWatch detects cart-view invite gate when confproduct omits invite text (e.g. BWH Amsterdam Plan)", async () => {
+  const seenViewCookies = [];
+  const records = await monitorWhmcsPidWatch(
+    { ...source, plans: [source.plans[0]] },
+    {
+      waitForRequestSlot: async () => {},
+      userAgent: "TestAgent/1.0",
+      isAntiBotResult: () => false,
+      baseRecord,
+      blockedRecord,
+      errorRecord,
+      fetchImpl: async (url, options = {}) => {
+        const u = new URL(url);
+        const action = u.searchParams.get("a");
+        if (action === "add") {
+          return new Response("", {
+            status: 302,
+            headers: {
+              location: "/cart.php?a=confproduct&i=0",
+              "set-cookie": "WHMCSSESS=s159; path=/; HttpOnly"
+            }
+          });
+        }
+        if (action === "confproduct") {
+          return new Response(confHtml({ title: "The Amsterdam Plan", invite: false }), {
+            status: 200,
+            headers: { "set-cookie": "PHPSESSID=p159; path=/" }
+          });
+        }
+        if (action === "view") {
+          seenViewCookies.push(options.headers?.cookie);
+          return new Response(
+            `<html><body><div id="order-web20cart">
+              <form method="post" action="/cart.php?a=view">
+                <strong>Invite Code Required</strong><br />
+                <input type="text" name="invite_code" size="20" value="" />
+                <input type="submit" value="Validate Invite" />
+              </form>
+            </div></body></html>`,
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }
+    }
+  );
+
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, "unknown");
+  assert.equal(records[0].statusLabel, "需邀请码");
+  assert.equal(records[0].raw.inviteRequired, true);
+  assert.equal(records[0].raw.cartViewChecked, true);
+  assert.equal(records[0].raw.inviteDetectedAt, "cart_view");
+  assert.match(records[0].evidence, /inviteRequired=true.*cart_view/);
+  assert.equal(seenViewCookies.length, 1);
+  assert.match(seenViewCookies[0], /WHMCSSESS=s159/);
+  assert.match(seenViewCookies[0], /PHPSESSID=p159/);
+});
+
+test("monitorWhmcsPidWatch fails closed if cart.php?a=view invite verification is blocked or errors", async () => {
+  for (const [viewStatus, viewBody, expectedStatus] of [
+    [403, "<html><title>Just a moment...</title></html>", "blocked"],
+    [503, "Service Unavailable", "error"],
+    [302, "", "error"]
+  ]) {
+    const records = await monitorWhmcsPidWatch(
+      { ...source, plans: [source.plans[0]] },
+      {
+        waitForRequestSlot: async () => {},
+        userAgent: "TestAgent/1.0",
+        isAntiBotResult: (meta) => meta.statusCode === 403,
+        baseRecord,
+        blockedRecord,
+        errorRecord,
+        fetchImpl: async (url) => {
+          const action = new URL(url).searchParams.get("a");
+          if (action === "add") {
+            return new Response("", {
+              status: 302,
+              headers: { location: "/cart.php?a=confproduct&i=0", "set-cookie": "PHPSESSID=s1; path=/" }
+            });
+          }
+          if (action === "confproduct") {
+            return new Response(confHtml({ title: "The Amsterdam Plan", invite: false }), { status: 200 });
+          }
+          if (action === "view") {
+            return new Response(viewBody, {
+              status: viewStatus,
+              headers: viewStatus === 302 ? { location: "/cart.php" } : {}
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }
+      }
+    );
+    assert.equal(records.length, 1);
+    assert.equal(records[0].status, expectedStatus, `view HTTP ${viewStatus}`);
+  }
+});
+
+test("parseWhmcsCartView distinguishes invite_required, open_cart, empty_cart, unrecognized, and ignores negated invite copy", () => {
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><td>The Amsterdam Plan</td><p>No invite code is required.</p><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+      "The Amsterdam Plan"
+    ),
+    "open_cart"
+  );
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><p>无需邀请码，直接下单</p><td>The Amsterdam Plan</td><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+      "The Amsterdam Plan"
+    ),
+    "open_cart"
+  );
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1>Your Shopping Cart is Empty<input name="promocode" /></div></body></html>',
+      "The Amsterdam Plan"
+    ),
+    "empty_cart"
+  );
+  assert.equal(
+    parseWhmcsCartView("<html><body><h2>Maintenance</h2></body></html>", "The Amsterdam Plan"),
+    "unrecognized"
+  );
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart">Your Shopping Cart is Empty<strong>Invite Code Required</strong><input type="text" name="invite_code" /></div></body></html>',
+      "The Amsterdam Plan"
+    ),
+    "invite_required"
+  );
+  assert.equal(
+    parseWhmcsConfProduct(
+      `${confHtml({ title: "Public Plan", invite: false }).replace("</body>", "<p>No invite code is required.</p></body>")}`
+    ).inviteRequired,
+    false
+  );
+  assert.equal(
+    parseWhmcsConfProduct(
+      `${confHtml({ title: "Public Plan", invite: false }).replace("</body>", "<p>This plan does not require an invite code.</p></body>")}`
+    ).inviteRequired,
+    false
+  );
+  // Another product in cart must NOT verify the target plan, nor should a generic word like "Plan" outside cart items
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><table class="data"><tr><td><strong>VPS - Self-managed - MINIBOX-10-512</strong></td></tr></table><a href="/cart.php?a=confproduct&i=0">[Edit]</a><a href="/cart.php?a=checkout">Checkout</a><p>Choose your Plan</p></div></body></html>',
+      "The Amsterdam Plan",
+      "159"
+    ),
+    "unrecognized"
+  );
+  // A similarly named sibling plan with a suffix must NOT satisfy exact target matching
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><table class="data"><tr><td><strong>VPS - Self-managed - The Amsterdam Plan Plus</strong></td></tr></table><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+      "The Amsterdam Plan",
+      "159"
+    ),
+    "unrecognized"
+  );
+  // Affirmative "do require" vs negated "never require" pair
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><table class="data"><tr><td><strong>The Amsterdam Plan</strong></td></tr></table><p>You do require an invite code to order this plan.</p><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+      "The Amsterdam Plan",
+      "159"
+    ),
+    "invite_required"
+  );
+  assert.equal(
+    parseWhmcsCartView(
+      '<html><body><div id="order-web20cart"><h1>Order Summary</h1><table class="data"><tr><td><strong>The Amsterdam Plan</strong></td></tr></table><p>We never require an invite code.</p><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+      "The Amsterdam Plan",
+      "159"
+    ),
+    "open_cart"
+  );
+});
+
+test("monitorWhmcsPidWatch does not treat HTTP 200 failed confproduct POST as open_cart; re-checks a=view and fails closed", async () => {
+  let viewCalls = 0;
+  const records = await monitorWhmcsPidWatch(
+    { ...source, plans: [{ pid: "46", name: "80G KVM - PROMO VPS", region: "美国" }] },
+    {
+      waitForRequestSlot: async () => {},
+      userAgent: "TestAgent/1.0",
+      isAntiBotResult: () => false,
+      baseRecord,
+      blockedRecord,
+      errorRecord,
+      fetchImpl: async (url, options = {}) => {
+        const u = new URL(url);
+        const action = u.searchParams.get("a");
+        if (action === "add") {
+          return new Response("", {
+            status: 302,
+            headers: { location: "/cart.php?a=confproduct&i=0", "set-cookie": "WHMCSSESS=s46err; path=/" }
+          });
+        }
+        if (action === "confproduct" && (!options.method || options.method === "GET")) {
+          return new Response(
+            `<html><body><form method="post" action="/cart.php?a=confproduct&i=0">
+              <input type="hidden" name="token" value="tok46" />
+              <div class="cartbox">
+                <strong>VPS - Self-managed - 80G KVM - PROMO VPS</strong><br />
+                CPU: 2x AMD<br />RAM: 2048 MB<br />SSD: 40 GB<br />
+              </div>
+              <select name="billingcycle"><option value="monthly" selected="selected">$19.99 USD Monthly</option></select>
+            </form></body></html>`,
+            { status: 200 }
+          );
+        }
+        if (action === "confproduct" && options.method === "POST") {
+          // Validation error: returns HTTP 200 with the same confproduct form and plan name!
+          return new Response(
+            `<html><body><div id="order-web20cart"><form method="post" action="/cart.php?a=confproduct&i=0">
+              <div class="errorbox">Please correct configuration options</div>
+              <strong>VPS - Self-managed - 80G KVM - PROMO VPS</strong>
+            </form></div></body></html>`,
+            { status: 200 }
+          );
+        }
+        if (action === "view") {
+          viewCalls += 1;
+          return new Response(
+            '<html><body><div id="order-web20cart"><h1>Order Summary</h1>Your Shopping Cart is Empty<input name="promocode" /></div></body></html>',
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }
+    }
+  );
+  assert.equal(viewCalls, 1);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, "unknown");
+  assert.equal(records[0].statusLabel, "购物车核验异常");
+});
+
+test("monitorWhmcsPidWatch fails closed on HTTP 204, maintenance 200, and unconfirmed empty cart responses", async () => {
+  for (const [label, viewResFactory, expectedStatus] of [
+    ["HTTP 204", () => new Response(null, { status: 204 }), "error"],
+    ["HTTP 200 maintenance", () => new Response("<html><body><h2>Maintenance</h2></body></html>", { status: 200 }), "unknown"],
+    [
+      "HTTP 200 empty cart without conf form",
+      () =>
+        new Response(
+          '<html><body><div id="order-web20cart"><h1>Order Summary</h1>Your Shopping Cart is Empty<input name="promocode" /></div></body></html>',
+          { status: 200 }
+        ),
+      "unknown"
+    ]
+  ]) {
+    const records = await monitorWhmcsPidWatch(
+      { ...source, plans: [source.plans[0]] },
+      {
+        waitForRequestSlot: async () => {},
+        userAgent: "TestAgent/1.0",
+        isAntiBotResult: () => false,
+        baseRecord,
+        blockedRecord,
+        errorRecord,
+        fetchImpl: async (url) => {
+          const action = new URL(url).searchParams.get("a");
+          if (action === "add") {
+            return new Response("", {
+              status: 302,
+              headers: { location: "/cart.php?a=confproduct&i=0", "set-cookie": "PHPSESSID=s1; path=/" }
+            });
+          }
+          if (action === "confproduct") {
+            return new Response(confHtml({ title: "The Amsterdam Plan", invite: false }), { status: 200 });
+          }
+          if (action === "view") {
+            return viewResFactory();
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }
+      }
+    );
+    assert.equal(records.length, 1, label);
+    assert.equal(records[0].status, expectedStatus, label);
+    assert.notEqual(records[0].status, "available", label);
+  }
+});
+
+test("monitorWhmcsPidWatch confirms open plan via anonymous confproduct POST when initial GET cart view is empty", async () => {
+  let posted = false;
+  const records = await monitorWhmcsPidWatch(
+    { ...source, plans: [{ pid: "46", name: "80G KVM - PROMO VPS", region: "美国" }] },
+    {
+      waitForRequestSlot: async () => {},
+      userAgent: "TestAgent/1.0",
+      isAntiBotResult: () => false,
+      baseRecord,
+      blockedRecord,
+      errorRecord,
+      fetchImpl: async (url, options = {}) => {
+        const u = new URL(url);
+        const action = u.searchParams.get("a");
+        if (action === "add") {
+          return new Response("", {
+            status: 302,
+            headers: { location: "/cart.php?a=confproduct&i=0", "set-cookie": "WHMCSSESS=s46; path=/" }
+          });
+        }
+        if (action === "confproduct" && (!options.method || options.method === "GET")) {
+          return new Response(
+            `<html><body><form method="post" action="/cart.php?a=confproduct&i=0">
+              <input type="hidden" name="token" value="tok46" />
+              <input type="hidden" name="configure" value="true" />
+              <div class="cartbox">
+                <strong>VPS - Self-managed - 80G KVM - PROMO VPS</strong><br />
+                CPU: 2x AMD<br />RAM: 2048 MB<br />SSD: 40 GB<br />
+              </div>
+              <select name="billingcycle"><option value="monthly" selected="selected">$19.99 USD Monthly</option></select>
+            </form></body></html>`,
+            { status: 200 }
+          );
+        }
+        if (action === "confproduct" && options.method === "POST") {
+          posted = true;
+          assert.match(String(options.body || ""), /token=tok46/);
+          assert.match(String(options.headers?.cookie || ""), /WHMCSSESS=s46/);
+          return new Response("", { status: 302, headers: { location: "/cart.php?a=view" } });
+        }
+        if (action === "view") {
+          if (!posted) {
+            return new Response(
+              '<html><body><div id="order-web20cart"><h1>Order Summary</h1>Your Shopping Cart is Empty<input name="promocode" /></div></body></html>',
+              { status: 200 }
+            );
+          }
+          return new Response(
+            '<html><body><div id="order-web20cart"><h1>Order Summary</h1><td><strong>VPS - Self-managed - 80G KVM - PROMO VPS</strong></td><a href="/cart.php?a=confproduct&i=0">[Edit]</a><a href="/cart.php?a=checkout">Checkout</a></div></body></html>',
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }
+    }
+  );
+  assert.equal(posted, true);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, "available");
+  assert.equal(records[0].raw.cartViewChecked, true);
+});
+
+test("monitorWhmcsPidWatch refuses to send session cookies on cross-origin confproduct redirects", async () => {
+  let leakedCookie = false;
+  const records = await monitorWhmcsPidWatch(
+    { ...source, plans: [source.plans[0]] },
+    {
+      waitForRequestSlot: async () => {},
+      userAgent: "TestAgent/1.0",
+      isAntiBotResult: () => false,
+      baseRecord,
+      blockedRecord,
+      errorRecord,
+      fetchImpl: async (url, options = {}) => {
+        const u = new URL(url);
+        if (u.searchParams.get("a") === "add") {
+          return new Response("", {
+            status: 302,
+            headers: {
+              location: "https://billing.bandwagonhost.com/cart.php?a=confproduct&i=0",
+              "set-cookie": "WHMCSSESS=secret159; path=/"
+            }
+          });
+        }
+        if (options.headers?.cookie) leakedCookie = true;
+        return new Response(confHtml({ title: "The Amsterdam Plan" }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(leakedCookie, false);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, "unknown");
+  assert.equal(records[0].statusLabel, "跨源重定向未核验");
 });

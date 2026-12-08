@@ -3,6 +3,7 @@ import { computed, nextTick } from "vue";
 import { ElAlert, ElButton, ElDrawer, ElEmpty, ElIcon, ElSkeleton } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
 import { plain } from "@resnode-radar/contracts";
+import { isInviteRequiredPlan } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -281,6 +282,9 @@ function handleTrapTabKeydown(event) {
                   </template>
                   <span v-else-if="plan.status === 'unavailable'" class="pill pill-danger">
                     售罄
+                  </span>
+                  <span v-else-if="isInviteRequiredPlan(plan)" class="pill pill-warn">
+                    需邀请码 · 非公开可购
                   </span>
                   <span v-else class="pill pill-neutral">未公开</span>
                 </div>

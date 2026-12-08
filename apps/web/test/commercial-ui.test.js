@@ -646,4 +646,65 @@ describe("Track 2 Commercial UI: /go Affiliate Links, Promo Chips, Disclosure Fo
     expect(app.store.state.filters.provider).toBe("lisahost");
     expect(app.store.state.filters.status).toBe("available");
   });
+
+  it("excludes invite-only plans from default available view and renders explicit 需邀请码 badge in table, card, and saved drawer", async () => {
+    setupHostDom("https://vpsld.com/");
+    const now = Date.parse("2026-11-27T12:00:00.000Z");
+    const payload = makeCommercialPayload(now);
+    const invitePlan = {
+      ...payload.products[0],
+      id: "bwh-limited-pids:pid:159",
+      sourceId: "bwh-limited-pids",
+      name: "The Amsterdam Plan",
+      status: "unknown",
+      statusLabel: "需邀请码",
+      stockCount: null,
+      orderUrl: "https://bandwagonhost.com/cart.php?a=add&pid=159",
+      note: "限量款官方下单流程要求输入邀请码（Invite Code）才可结账，非公开自由购买库存。",
+      raw: { pid: "159", inviteRequired: true, inviteDetectedAt: "cart_view", cartViewChecked: true }
+    };
+    payload.products.push(invitePlan);
+
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: async () => Response.json(payload),
+      initialNowMs: now,
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+
+    // Excluded from default available view
+    expect(document.querySelector("tr[data-product-id='bwh-limited-pids:pid:159']")).toBeNull();
+
+    // Visible under all/unknown status filter with explicit 需邀请码 / 非公开可购 badge in table view
+    app.store.updateFilters({ status: "all" });
+    await flushUi();
+    const row = document.querySelector("tr[data-product-id='bwh-limited-pids:pid:159']");
+    expect(row).not.toBeNull();
+    expect(row.textContent).toContain("需邀请码");
+    expect(row.textContent).toContain("非公开可购");
+    expect(row.textContent).not.toContain("状态未标");
+
+    // Same explicit badge in card view
+    app.store.setLayout("grid");
+    await flushUi();
+    const card = document.querySelector(".plan-card[data-product-id='bwh-limited-pids:pid:159']");
+    expect(card).not.toBeNull();
+    expect(card.textContent).toContain("需邀请码");
+    expect(card.textContent).toContain("非公开可购");
+    expect(card.textContent).not.toContain("状态未标");
+
+    // Same explicit badge in SavedDrawer
+    const normalizedInvite = app.store.plans.value.find((p) => p.id === "bwh-limited-pids:pid:159");
+    expect(normalizedInvite).toBeTruthy();
+    app.store.toggleSave(normalizedInvite._key);
+    app.store.setSavedDrawerOpen(true);
+    await flushUi();
+    const savedItems = [...document.querySelectorAll("[data-saved-backdrop] .insp-card")];
+    const inviteSavedItem = savedItems.find((el) => el.textContent?.includes("The Amsterdam Plan"));
+    expect(inviteSavedItem?.textContent).toContain("需邀请码");
+    expect(inviteSavedItem?.textContent).toContain("非公开可购");
+    expect(inviteSavedItem?.textContent).not.toContain("未公开");
+  });
 });

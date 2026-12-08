@@ -246,3 +246,7 @@ export function smartBrandMonogram(provider) {
   if (/[\u4e00-\u9fff]/.test(init)) return [...init][0];
   return init;
 }
+
+export function isInviteRequiredPlan(plan) {
+  return Boolean(plan?.raw?.inviteRequired || /邀请码/.test(plain(plan?.statusLabel)));
+}
