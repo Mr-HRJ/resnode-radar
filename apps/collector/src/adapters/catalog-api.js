@@ -3,7 +3,9 @@ import { parse } from "node-html-parser";
 import {
   extractRouteClausesFromText,
   hasExplicitNonResidential,
-  hasExplicitUnoptimizedReturn
+  hasExplicitUnoptimizedReturn,
+  isMainlandDomesticText,
+  stripChinaCrossBorderContext
 } from "@resnode-radar/contracts";
 
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
@@ -165,7 +167,7 @@ const jdidcCycleLabels = {
   onetime: "一次性"
 };
 
-function jdidcRegion(text) {
+function jdidcOverseasRegion(text) {
   const choices = [
     ["香港", /香港|HKG/i],
     ["台湾", /台湾|台灣|台北/i],
@@ -181,10 +183,23 @@ function jdidcRegion(text) {
     ["加拿大", /加拿大|多伦多/i],
     ["越南", /越南/i],
     ["泰国", /泰国/i],
-    ["马来西亚", /马来/i],
-    ["中国内地", /中国内地|中国大陆|大陆|宁波|十堰|西安|内蒙|德阳|成都|广州|深圳|上海|北京|济南|山东|浙江|江苏|湖北|宿迁|枣庄|镇江|泉州|福州|厦门|佛山|重庆|四川|辽宁|青岛|河北|河南|湖南|安徽|江西|广西|贵州|云南|陕西/]
+    ["马来西亚", /马来/i]
   ];
   return choices.find(([, re]) => re.test(text))?.[0] || null;
+}
+
+function jdidcRegion(text) {
+  return jdidcOverseasRegion(text) || (isMainlandDomesticText(text) ? "中国内地" : null);
+}
+
+const JDIDC_NON_VPS_FG_RE = /物理机|面板服|SCDN|实名认证|云电脑|挂机宝/i;
+const JDIDC_NON_VPS_GROUP_RE = /物理机|面板服|CDN|实名认证|云电脑|挂机宝/i;
+const JDIDC_DOMESTIC_GROUP_RE = /大陆|国内|中国内地|中国大陆|三方资源/i;
+
+function isJdidcDomesticGroup(name) {
+  const stripped = stripChinaCrossBorderContext(name);
+  if (jdidcOverseasRegion(stripped)) return false;
+  return JDIDC_DOMESTIC_GROUP_RE.test(stripped) || isMainlandDomesticText(stripped);
 }
 
 export function parseJdidcApi(source, result, { baseRecord }) {
@@ -195,10 +210,10 @@ export function parseJdidcApi(source, result, { baseRecord }) {
   const records = [];
   for (const fg of fgs) {
     const fgName = clean(fg?.name);
-    if (/物理机|面板服|SCDN|实名认证|云电脑/i.test(fgName)) continue;
+    if (JDIDC_NON_VPS_FG_RE.test(fgName) || isJdidcDomesticGroup(fgName)) continue;
     for (const group of Array.isArray(fg?.group) ? fg.group : []) {
       const groupName = clean(group?.name);
-      if (/物理机|面板服|CDN|实名认证|云电脑/i.test(groupName)) continue;
+      if (JDIDC_NON_VPS_GROUP_RE.test(groupName) || isJdidcDomesticGroup(groupName)) continue;
       for (const item of Array.isArray(group?.products) ? group.products : []) {
         if (!["dcimcloud", "cloud"].includes(item?.type)) continue;
         const productId = parseStrictPositiveId(item?.id);
@@ -208,6 +223,9 @@ export function parseJdidcApi(source, result, { baseRecord }) {
         if (typeof item?.name !== "string" || !clean(item.name)) continue;
         const amount = parseStrictFiniteNumber(item.product_price);
         if (amount === null || amount <= 0) continue;
+        const itemName = clean(item.name);
+        const itemRegion = jdidcRegion(itemName) || jdidcRegion(groupName) || jdidcRegion(fgName);
+        if (itemRegion === "中国内地") continue;
         const cycleKey = String(item.billingcycle || "").toLowerCase();
         const cycleLabel = clean(item.billingcycle_zh) || jdidcCycleLabels[cycleKey] || "";
         const stockControl = parseStrictInt(item.stock_control);
@@ -226,6 +244,8 @@ export function parseJdidcApi(source, result, { baseRecord }) {
           }
         }
         const descLines = parse(String(item.description || "")).structuredText.split(/\r?\n/).map(clean).filter(Boolean);
+        const resolvedRegion = itemRegion || jdidcRegion(descLines.join(" "));
+        if (resolvedRegion === "中国内地") continue;
         const features = {};
         for (const line of descLines) {
           const m = line.match(/^([^:：]{1,12})[:：]\s*(.+)$/);
@@ -240,7 +260,7 @@ export function parseJdidcApi(source, result, { baseRecord }) {
           features["带宽"],
           features["流量"]
         ].filter(Boolean).join(" / ") || descLines.filter((l) => /带宽|流量|Mbps|Gbps/i.test(l)).slice(0, 2).join(" / ") || null;
-        const blob = `${fgName} ${groupName} ${item.name} ${descLines.join(" ")}`;
+        const blob = `${fgName} ${groupName} ${itemName} ${descLines.join(" ")}`;
         const routes = extractRouteClausesFromText(blob);
         const explicitLine = features["路线"] || features["线路"] || "";
         const route = explicitLine || routes || null;
@@ -249,9 +269,9 @@ export function parseJdidcApi(source, result, { baseRecord }) {
         records.push(baseRecord(source, result, {
           id: `${source.id}:plan:${productId}`,
           sourceUrl: source.url,
-          name: clean(item.name),
+          name: itemName,
           category: isHome ? "home" : "vps",
-          region: jdidcRegion(item.name) || jdidcRegion(groupName) || jdidcRegion(fgName) || jdidcRegion(descLines.join(" ")),
+          region: resolvedRegion,
           route,
           hardware,
           bandwidth,

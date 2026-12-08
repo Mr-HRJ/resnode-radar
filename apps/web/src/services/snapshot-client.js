@@ -2,6 +2,8 @@ import {
   buildEventIndex,
   decodeCompactSnapshot,
   fxFreshness,
+  isExcludedDomesticEvent,
+  isExcludedNonVpsRecord,
   normalizeProduct,
   parseLatestPointerStrict,
   parseSourceAuditStrict,
@@ -111,6 +113,18 @@ export function validV1Snapshot(payload) {
   );
 }
 
+function filterVisibleEvents(rawEvents, rawProducts) {
+  const excludedProductIds = new Set();
+  for (const prod of rawProducts || []) {
+    if (prod?.id && isExcludedNonVpsRecord(prod)) {
+      excludedProductIds.add(prod.id);
+    }
+  }
+  return [...(rawEvents || [])]
+    .filter((ev) => ev && !excludedProductIds.has(ev.productId) && !isExcludedDomesticEvent(ev))
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+}
+
 /**
  * Normalizes decoded v1-shaped payload records into rich UI models, yielding
  * cooperatively whenever wall-clock slice time reaches 8ms so input stays responsive.
@@ -119,7 +133,7 @@ export async function normalizeSnapshotPayload(
   payload,
   { nowMs = Date.now(), signal, sliceBudgetMs = FRAME_SLICE_BUDGET_MS } = {}
 ) {
-  const events = [...(payload.events || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const events = filterVisibleEvents(payload.events, payload.products);
   const eventIndex = buildEventIndex(events);
   const precomputedFx = fxFreshness(payload.exchangeRates, nowMs);
   const allRecords = [];
@@ -149,14 +163,20 @@ export async function normalizeSnapshotPayload(
 
   const plans = [];
   const diagnostics = [];
+  const visibleRecords = [];
   for (const rec of allRecords) {
-    if (rec.diagnostic) diagnostics.push(rec);
-    else if (!rec._excludedNonVps) plans.push(rec);
+    if (rec.diagnostic) {
+      diagnostics.push(rec);
+      visibleRecords.push(rec);
+    } else if (!rec._excludedNonVps) {
+      plans.push(rec);
+      visibleRecords.push(rec);
+    }
   }
 
   return {
     payload,
-    allRecords,
+    allRecords: visibleRecords,
     plans,
     diagnostics,
     events,
@@ -168,7 +188,7 @@ export async function normalizeSnapshotPayload(
  * Synchronous re-normalization used when reactive clock `nowMs` crosses the 7-day FX boundary.
  */
 export function normalizeSnapshotPayloadSync(payload, nowMs = Date.now()) {
-  const events = [...(payload.events || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const events = filterVisibleEvents(payload.events, payload.products);
   const eventIndex = buildEventIndex(events);
   const precomputedFx = fxFreshness(payload.exchangeRates, nowMs);
   const allRecords = payload.products.map((r, idx) =>
@@ -176,11 +196,17 @@ export function normalizeSnapshotPayloadSync(payload, nowMs = Date.now()) {
   );
   const plans = [];
   const diagnostics = [];
+  const visibleRecords = [];
   for (const rec of allRecords) {
-    if (rec.diagnostic) diagnostics.push(rec);
-    else if (!rec._excludedNonVps) plans.push(rec);
+    if (rec.diagnostic) {
+      diagnostics.push(rec);
+      visibleRecords.push(rec);
+    } else if (!rec._excludedNonVps) {
+      plans.push(rec);
+      visibleRecords.push(rec);
+    }
   }
-  return { payload, allRecords, plans, diagnostics, events, eventIndex };
+  return { payload, allRecords: visibleRecords, plans, diagnostics, events, eventIndex };
 }
 
 function raceWithSignal(promise, signal) {

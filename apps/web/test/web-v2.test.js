@@ -2338,6 +2338,193 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     expect(asyncRes.plans.map((p) => p.name)).toEqual(["🗻JPN.Pulse.Nano"]);
   });
 
+  it("excludes legacy China Mainland domestic plans and radar events (including region:null cities) while preserving JDIDC overseas plans/events", async () => {
+    const now = Date.parse("2026-12-07T08:00:00.000Z");
+    const payload = makeBasePayload(now);
+    const baseProd = payload.products[1];
+    payload.products = [
+      {
+        ...baseProd,
+        id: "catalog-jdidc:plan:hk-1",
+        sourceId: "catalog-jdidc",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "香港轻量云 2H2G",
+        region: "香港",
+        route: "CN2",
+        note: "海外 · 轻量云 · 香港CN2轻量云",
+        sourceUrl: "https://www.jdidc.cn/api/common/prolist-proxy.php",
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=1001"
+      },
+      {
+        ...baseProd,
+        id: "catalog-jdidc:plan:cn-jj",
+        sourceId: "catalog-jdidc",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "九江电信(通用型 g6)",
+        region: null,
+        route: null,
+        note: "KD · 三方资源 · 华东2 九江电信",
+        sourceUrl: "https://www.jdidc.cn/api/common/prolist-proxy.php",
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=2001"
+      },
+      {
+        ...baseProd,
+        id: "catalog-jdidc:plan:cn-i9",
+        sourceId: "catalog-jdidc",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        category: "vps",
+        adapter: "public_catalog",
+        name: "I9高频云 8H16G",
+        region: "中国内地",
+        route: null,
+        note: "大陆 · 单线经典云 · i9高频云",
+        sourceUrl: "https://www.jdidc.cn/api/common/prolist-proxy.php",
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=2002"
+      }
+    ];
+    payload.events = [
+      {
+        id: "2026-12-07T07:50:00.000Z|restock|catalog-jdidc:plan:hk-1",
+        at: "2026-12-07T07:50:00.000Z",
+        type: "restock",
+        productId: "catalog-jdidc:plan:hk-1",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "香港轻量云 2H2G",
+        region: "香港",
+        price: "CNY 13.9/月",
+        priceValue: 13.9,
+        currency: "CNY",
+        stockCount: 5,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=1001"
+      },
+      {
+        id: "2026-12-07T07:51:00.000Z|price|catalog-jdidc:plan:cn-jj",
+        at: "2026-12-07T07:51:00.000Z",
+        type: "price",
+        productId: "catalog-jdidc:plan:cn-jj",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "九江电信(通用型 g6)",
+        region: null,
+        price: "CNY 36/月",
+        priceValue: 36,
+        previousPrice: "CNY 40/月",
+        previousPriceValue: 40,
+        currency: "CNY",
+        stockCount: 5,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=2001"
+      },
+      {
+        id: "2026-12-07T07:52:00.000Z|restock|catalog-jdidc:plan:cn-i9",
+        at: "2026-12-07T07:52:00.000Z",
+        type: "restock",
+        productId: "catalog-jdidc:plan:cn-i9",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "I9高频云 8H16G",
+        region: null,
+        price: "CNY 235/月",
+        priceValue: 235,
+        currency: "CNY",
+        stockCount: 2,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=2002"
+      },
+      {
+        id: "2026-12-07T07:53:00.000Z|price|catalog-jdidc:plan:orphan-sy",
+        at: "2026-12-07T07:53:00.000Z",
+        type: "price",
+        productId: "catalog-jdidc:plan:orphan-sy",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "沈阳电信(通用型 ga)",
+        region: null,
+        price: "CNY 34/月",
+        priceValue: 34,
+        previousPrice: "CNY 40/月",
+        previousPriceValue: 40,
+        currency: "CNY",
+        stockCount: 2,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=2003"
+      }
+    ];
+
+    const syncRes = normalizeSnapshotPayloadSync(payload, now);
+    expect(syncRes.plans.map((p) => p.name)).toEqual(["香港轻量云 2H2G"]);
+    expect(syncRes.allRecords.map((p) => p.id)).toEqual(["catalog-jdidc:plan:hk-1"]);
+    expect(syncRes.payload.products.length).toBe(3);
+    expect(syncRes.events.map((e) => e.name)).toEqual(["香港轻量云 2H2G"]);
+
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    const asyncRes = await loadRadarSnapshot({
+      nowMs: now,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v1/pulse")) return Response.json(pointer);
+        if (u.endsWith(`/${snapshotId}/snapshot.json`)) return Response.json(snapshot);
+        return new Response("Not Found", { status: 404 });
+      }
+    });
+    expect(asyncRes.plans.map((p) => p.name)).toEqual(["香港轻量云 2H2G"]);
+    expect(asyncRes.allRecords.map((p) => p.id)).toEqual(["catalog-jdidc:plan:hk-1"]);
+    expect(asyncRes.payload.products.length).toBe(3);
+    expect(asyncRes.events.map((e) => e.name)).toEqual(["香港轻量云 2H2G"]);
+
+    // Paired region label parity: keep mixed mainland+HK/Macau while excluding explicit CN / 内地
+    for (const [regionLabel, expectedVisible] of [
+      ["中国内地 · 上海 / 香港", 1],
+      ["中国内地 · 上海 / 澳门", 1],
+      ["CN", 0],
+      ["内地", 0]
+    ]) {
+      const regionPayload = {
+        ...payload,
+        products: [
+          {
+            ...baseProd,
+            id: `catalog-demo:plan:${regionLabel}`,
+            sourceId: "catalog-demo",
+            providerId: "demo",
+            provider: "DemoCloud",
+            category: "vps",
+            adapter: "public_catalog",
+            name: "标准云 2H4G",
+            region: regionLabel,
+            route: null
+          }
+        ],
+        events: [
+          {
+            id: `2026-12-07T07:55:00.000Z|restock|catalog-demo:plan:${regionLabel}`,
+            at: "2026-12-07T07:55:00.000Z",
+            type: "restock",
+            productId: `catalog-demo:plan:${regionLabel}`,
+            providerId: "demo",
+            provider: "DemoCloud",
+            name: "标准云 2H4G",
+            region: regionLabel,
+            price: "CNY 39/月",
+            priceValue: 39,
+            currency: "CNY",
+            stockCount: 3,
+            orderUrl: "https://demo.example/order/1"
+          }
+        ]
+      };
+      const res = normalizeSnapshotPayloadSync(regionPayload, now);
+      expect(res.plans.length).toBe(expectedVisible);
+      expect(res.allRecords.length).toBe(expectedVisible);
+      expect(res.events.length).toBe(expectedVisible);
+    }
+  });
+
   it("replaces [data-boot-shell] on mount, sends priority:high on pulse, and keeps last-v2-pointer <256B and cleared on v1-fallback", async () => {
     const now = Date.parse("2026-12-03T08:00:00.000Z");
     const payload = makeBasePayload(now);

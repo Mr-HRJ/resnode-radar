@@ -304,8 +304,8 @@ test("numeric hardware/network spec filters, budget range, and flagship populari
       providerId: "jdidc",
       provider: "JDIDC",
       category: "vps",
-      name: "西安 NAT全能云",
-      region: "中国内地",
+      name: "香港 NAT全能云",
+      region: "香港",
       hardware: "2H / 512M / 50G+20G",
       bandwidth: "10 Mbps / 不限流量",
       price: "CNY 10/月",
@@ -1134,5 +1134,7 @@ test("tag rigor audit: optional add-ons, baremetal, negated home, Semi-Residenti
   assert.equal(domesticIdc._classify.isMainlandDomestic, true);
   assert.equal(domesticIdc._classify.isLanding, false);
   assert.equal(domesticIdc._classify.ipTier.label, "国内机房");
+  assert.equal(domesticIdc._excludedNonVps, true);
+  assert.equal(matchesFilters(domesticIdc, DEFAULT_FILTERS), false);
   assert.equal(matchesFilters(domesticIdc, { ...DEFAULT_FILTERS, track: "landing" }), false);
 });

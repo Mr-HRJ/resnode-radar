@@ -3,6 +3,7 @@ import { comparePrices } from "./pricing.js";
 import { savedKey } from "./identity.js";
 import { hasSharedIpEvidence } from "./network.js";
 import {
+  MAINLAND_DOMESTIC_RE,
   NON_NATIVE_IP_NEGATION_SOURCE,
   NON_RESIDENTIAL_NEGATION_SOURCE,
   hasExplicitNonNativeIp,
@@ -10,7 +11,8 @@ import {
   hasUrlNatEvidence,
   inferVerifiedSeriesRoute,
   isExcludedNonVpsRecord,
-  sanitizeDeclaredRoute
+  sanitizeDeclaredRoute,
+  stripChinaCrossBorderContext
 } from "./route-profiles.js";
 import {
   BANDWIDTH_OPTIONS,
@@ -287,12 +289,6 @@ export const EDITORIAL_SHOP_PROFILES = Object.freeze({
 });
 
 const SHARED_PORT_GUARD_RE = /住宅共享|共享\s*ipv4|ipv4\s*入站[^/,\n]*端口|包含\s*\d+\s*个端口/i;
-const SPECIAL_ADMIN_CHINA_PREFIX_RE = /(?:中国|中國|china)\s*[·\-/]?\s*(?=香港|澳门|澳門|台湾|台灣|臺灣|hong\s*kong|macau|macao|taiwan)/gi;
-const CHINA_CROSSBORDER_ROUTE_RE =
-  /\b(?:(?:standard|premium|direct|optimi[sz]ed)\s+)*china\s*(?:mainland\s*)?(?:standard\s*|premium\s*|direct\s*)?(?:optimi[sz]ed|route|direct|access|bandwidth|network|transit)\b/gi;
-const MAINLAND_DOMESTIC_RE =
-  /中国内地|中国大陆|大陆机房|国内机房|中国机房|华北|华东|华南|华中|西南|西北|东北|北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|广西|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙|宁夏|新疆|西藏|广州|深圳|东莞|佛山|珠海|中山|惠州|江门|汕头|湛江|肇庆|清远|韶关|杭州|宁波|温州|嘉兴|湖州|绍兴|金华|台州|丽水|衢州|舟山|南京|苏州|无锡|常州|镇江|南通|扬州|徐州|宿迁|泰州|盐城|连云港|淮安|济南|青岛|烟台|威海|潍坊|淄博|枣庄|临沂|济宁|东营|德州|日照|郑州|洛阳|开封|许昌|新乡|焦作|南阳|信阳|武汉|襄阳|十堰|宜昌|荆州|黄石|孝感|长沙|株洲|湘潭|衡阳|岳阳|常德|成都|绵阳|德阳|宜宾|泸州|南充|乐山|眉山|西安|咸阳|宝鸡|渭南|延安|石家庄|廊坊|保定|唐山|秦皇岛|张家口|邯郸|沧州|太原|大同|长治|沈阳|大连|鞍山|抚顺|营口|长春|哈尔滨|大庆|齐齐哈尔|合肥|芜湖|蚌埠|宿州|淮南|马鞍山|滁州|福州|厦门|泉州|漳州|莆田|龙岩|宁德|南昌|九江|赣州|上饶|南宁|柳州|桂林|北海|海口|三亚|贵阳|遵义|贵安|昆明|曲靖|大理|兰州|西宁|银川|中卫|乌鲁木齐|克拉玛依|拉萨|呼和浩特|包头|鄂尔多斯|乌兰察布|(?:^|[\s·\-/,()[\]])(?:中国|中國)(?:$|[\s·\-/,()[\]])|\b(?:mainland\s*china|china|beijing|shanghai|tianjin|chongqing|guangzhou|shenzhen|dongguan|foshan|zhuhai|guangdong|hangzhou|ningbo|wenzhou|jiaxing|shaoxing|taizhou|zhejiang|nanjing|suzhou|wuxi|changzhou|zhenjiang|nantong|yangzhou|xuzhou|suqian|jiangsu|jinan|qingdao|yantai|weihai|zaozhuang|shandong|zhengzhou|luoyang|henan|wuhan|xiangyang|shiyan|hubei|changsha|hunan|chengdu|sichuan|xi'?an|shaanxi|shijiazhuang|langfang|baoding|hebei|taiyuan|shanxi|shenyang|dalian|liaoning|changchun|jilin|harbin|heilongjiang|hefei|wuhu|anhui|fuzhou|xiamen|quanzhou|fujian|nanchang|jiangxi|nanning|guangxi|haikou|sanya|hainan|guiyang|guizhou|kunming|yunnan|lanzhou|gansu|xining|qinghai|yinchuan|zhongwei|ningxia|urumqi|xinjiang|lhasa|tibet|hohhot|inner\s*mongolia)\b/i;
-
 const MULTI_REGION_RE = /多地区|多地區|全球|多国|多國|\b(?:global|worldwide|multiple)\b/i;
 
 const EXPLICIT_OVERSEAS_REGION_RE =
@@ -302,14 +298,8 @@ const mainlandProviderIds = new Set(
   providers.filter((prov) => Array.isArray(prov.regions) && prov.regions.includes("CN")).map((prov) => prov.id.toLowerCase())
 );
 
-function stripSpecialAdminChina(text) {
-  return String(text || "")
-    .replace(SPECIAL_ADMIN_CHINA_PREFIX_RE, "")
-    .replace(CHINA_CROSSBORDER_ROUTE_RE, " ");
-}
-
 function isMainlandDomesticPlan(plan) {
-  const regText = stripSpecialAdminChina([...(plan._regions || []), plain(plan.region), plain(plan.name)].join(" "));
+  const regText = stripChinaCrossBorderContext([...(plan._regions || []), plain(plan.region), plain(plan.name)].join(" "));
   return MAINLAND_DOMESTIC_RE.test(regText);
 }
 
@@ -322,7 +312,7 @@ function isVerifiedCrossBorderPlan(plan) {
 
   let hasOverseasEvidence = false;
   for (const rawRegion of declaredRegions) {
-    const cleaned = stripSpecialAdminChina(rawRegion);
+    const cleaned = stripChinaCrossBorderContext(rawRegion);
     if (MAINLAND_DOMESTIC_RE.test(cleaned)) return false;
     if (EXPLICIT_OVERSEAS_REGION_RE.test(cleaned)) {
       hasOverseasEvidence = true;

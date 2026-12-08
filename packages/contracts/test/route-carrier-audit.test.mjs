@@ -9,6 +9,8 @@ import {
   describeRouteProfile,
   evaluateProviderTags,
   formatSnapshotId,
+  isExcludedDomesticEvent,
+  isExcludedNonVpsRecord,
   matchesFilters,
   matchesRoute,
   normalizeProduct,
@@ -899,4 +901,120 @@ test("Round 4 P1 regressions: VMRack Low Stock bms.* exclusion and Tier-1 return
   assert.equal(vpsKixNtt._classify.hasCnOpt, false);
   assert.equal(vpsKixNtt._classify.ipTier.label, "国际纯落地");
   assert.equal(matchesRoute(vpsKixNtt, "iij_sb"), false);
+});
+
+test("Pure China Mainland domestic VPS and events are excluded across contracts while overseas CN-opt & JDIDC overseas plans remain intact", () => {
+  const domesticSamples = [
+    { name: "十堰电信大带宽 4H4G", region: "中国内地", note: "大陆 · 单线流量云 · 华中十堰云" },
+    { name: "九江电信(通用型 g6)", region: null, note: "KD · 三方资源 · 华东2 九江电信" },
+    { name: "沈阳电信(通用型 ga)", region: null, note: "KD · 三方资源 · 东北1 沈阳电信" },
+    { name: "鞍山电信(内存型 ma)", region: null, note: "KD · 三方资源 · 东北2 鞍山电信" },
+    { name: "海口电信(通用型 g7)", region: null, note: "KD · 三方资源 · 华南4 海口电信" },
+    { name: "芜湖联通(内存型 mg7)", region: null, note: "KD · 三方资源 · 华东6 芜湖联通" },
+    { name: "新乡联通(峰驰型 pa)", region: null, note: "KD · 三方资源 · 华中3 新乡联通" },
+    { name: "郑州联通(通用型 g6)", region: null, note: "KD · 三方资源 · 华中4 郑州联通" },
+    { name: "济南移动-Xeon Gold", region: null, note: "KK · 三方资源 · 济南移动" },
+    { name: "I9高频云 8H16G", region: "中国内地", note: "大陆 · 单线经典云 · i9高频云" },
+    { name: "标准云 2H4G", region: "上海" },
+    { name: "标准云 2H4G", region: "Shanghai" },
+    { name: "标准云 2H4G", region: "河南" },
+    { name: "标准云 2H4G", region: "中国大陆" },
+    { name: "标准云 2H4G", region: "CN" },
+    { name: "标准云 2H4G", region: "内地" }
+  ];
+
+  for (const [idx, sample] of domesticSamples.entries()) {
+    const rec = norm({
+      id: `catalog-jdidc:plan:dom-${idx}`,
+      providerId: "jdidc",
+      provider: "JDIDC",
+      category: "vps",
+      ...sample
+    }, idx);
+    assert.equal(isExcludedNonVpsRecord(rec), true, `must exclude domestic plan ${sample.name}`);
+    assert.equal(rec._excludedNonVps, true, `normalized _excludedNonVps must be true for ${sample.name}`);
+    assert.equal(matchesFilters(rec, { ...DEFAULT_FILTERS, status: "all" }, new Set()), false);
+    assert.equal(
+      isExcludedDomesticEvent({
+        id: `2026-12-07T08:00:00.000Z|price|catalog-jdidc:plan:dom-${idx}`,
+        at: "2026-12-07T08:00:00.000Z",
+        type: "price",
+        productId: `catalog-jdidc:plan:dom-${idx}`,
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: sample.name,
+        region: sample.region
+      }),
+      true,
+      `must exclude domestic event ${sample.name}`
+    );
+  }
+
+  // Overseas plans (including JDIDC overseas & China-Optimized / China-Direct URLs & Shanghai-to-DE CNC) must stay visible
+  const overseasSamples = [
+    { providerId: "jdidc", provider: "JDIDC", name: "香港轻量云 2H2G", region: "香港", note: "海外 · 轻量云 · 香港CN2轻量云" },
+    { providerId: "jdidc", provider: "JDIDC", name: "美国3区9929 2H2G", region: "美国", note: "美国 · 经典云 · 美国3区9929精品云" },
+    { providerId: "jdidc", provider: "JDIDC", name: "德国双ISP住宅云主机◆2核 2GB A型", region: "德国", note: "双ISP · 德国家宽ISP A区" },
+    { providerId: "hhost", provider: "HHost", name: "Los Angeles · LA China Optimized 1C/2 GB/10 GB", region: "美国", sourceUrl: "https://www.hhost.com/#pricing" },
+    { providerId: "hostdare", provider: "HostDare", name: "CSSD4", region: "美国", sourceUrl: "https://bill.hostdare.com/store/premium-china-optimized-nvme-kvm" },
+    { providerId: "jindouyun", provider: "筋斗云", name: "TWPX-1", region: null, sourceUrl: "https://www.nimbus.com.tw/products/proxy-china-direct/" },
+    { providerId: "leikwanhost", provider: "LeiKwanHost", name: "上海德国 CNC - Alpha (DE)", region: "德国", sourceUrl: "https://buy.leikwanhost.com/index.php?rp=/store/cloud-network-connect" },
+    { providerId: "demo", provider: "DemoCloud", name: "跨境双线 2H4G", region: "中国内地 · 上海 / 香港" },
+    { providerId: "demo", provider: "DemoCloud", name: "跨境双线 2H4G", region: "中国内地 · 上海 / 澳门" }
+  ];
+
+  for (const [idx, sample] of overseasSamples.entries()) {
+    const rec = norm({ id: `overseas:${idx}`, category: "vps", ...sample }, 100 + idx);
+    assert.equal(isExcludedNonVpsRecord(rec), false, `must keep overseas plan ${sample.name}`);
+    assert.equal(rec._excludedNonVps, false);
+    assert.equal(matchesFilters(rec, { ...DEFAULT_FILTERS, status: "all" }, new Set()), true);
+  }
+
+  // Mixed mainland + overseas region (HK / Macau) must stay consistent across products and events
+  for (const mixedRegion of ["中国内地 · 上海 / 香港", "中国内地 · 上海 / 澳门"]) {
+    assert.equal(
+      isExcludedDomesticEvent({
+        id: "2026-12-07T08:00:00.000Z|restock|demo:mixed",
+        at: "2026-12-07T08:00:00.000Z",
+        type: "restock",
+        productId: "demo:mixed",
+        providerId: "demo",
+        provider: "DemoCloud",
+        name: "跨境双线 2H4G",
+        region: mixedRegion
+      }),
+      false,
+      `mixed region ${mixedRegion} event must not be excluded`
+    );
+  }
+
+  // Delisted domestic plan event with region:null & generic name is caught via orderUrl slug
+  assert.equal(
+    isExcludedDomesticEvent({
+      id: "2026-12-07T08:00:00.000Z|restock|catalog-leikwanhost:plan:delta",
+      at: "2026-12-07T08:00:00.000Z",
+      type: "restock",
+      productId: "catalog-leikwanhost:plan:delta",
+      providerId: "leikwanhost",
+      provider: "LeiKwanHost",
+      name: "Delta (Traffic)",
+      region: null,
+      orderUrl: "https://buy.leikwanhost.com/index.php?rp=/store/shanghai-vps/delta-traffic"
+    }),
+    true
+  );
+
+  assert.equal(
+    isExcludedDomesticEvent({
+      id: "2026-12-07T08:00:00.000Z|restock|webhorizon:1",
+      at: "2026-12-07T08:00:00.000Z",
+      type: "restock",
+      productId: "webhorizon:1",
+      providerId: "webhorizon",
+      provider: "WebHorizon",
+      name: "Ryzen-KVM-1GB (Singapore)",
+      region: "新加坡"
+    }),
+    false
+  );
 });

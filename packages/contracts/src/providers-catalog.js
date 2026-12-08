@@ -2181,7 +2181,6 @@ export const providers = [
     "regions": [
       "CNHK",
       "US",
-      "CN",
       "other"
     ],
     "features": [

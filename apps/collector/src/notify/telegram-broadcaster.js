@@ -27,6 +27,8 @@ import {
   formatCny,
   formatEventDelta,
   getAffiliateMeta,
+  isExcludedDomesticEvent,
+  isExcludedNonVpsRecord,
   isTrustedProviderUrl,
   monthlyCny,
   providerBaseWeight,
@@ -898,6 +900,7 @@ export function selectHighSignalEvents(events = []) {
   const seen = new Set();
   for (const ev of events) {
     if (!ev || typeof ev !== "object") continue;
+    if (isExcludedDomesticEvent(ev)) continue;
     const id = typeof ev.id === "string" ? ev.id.trim() : "";
     if (!id || seen.has(id)) continue;
 
@@ -1168,7 +1171,9 @@ export function buildDailyCommunityBrief(
       : Date.now();
   const dayLabel = beijingDayKey(refNow);
 
-  const available = products.filter((p) => p?.status === "available");
+  const available = products.filter(
+    (p) => p?.status === "available" && !p?.diagnostic && !isExcludedNonVpsRecord(p)
+  );
   const withCny = available.map((p) => {
     const profile = classifyProduct(p);
     const cny = monthlyCny(p, exchangeRates, refNow);
@@ -1196,6 +1201,8 @@ export function buildDailyCommunityBrief(
   const productsById = new Map(products.map((p) => [p.id, p]));
   const recentHighSignal = sortEventsByPriority(
     selectHighSignalEvents(events).filter((ev) => {
+      const prod = productsById.get(ev.productId);
+      if (prod && isExcludedNonVpsRecord(prod)) return false;
       const rawAt = typeof ev?.at === "string" ? ev.at.trim() : "";
       if (!rawAt) return false;
       const ts = Date.parse(rawAt);
@@ -1292,7 +1299,9 @@ export function formatTelegramPublicDailyDigest(
       : Date.now();
   const dayLabel = beijingDayKey(refNow);
 
-  const available = products.filter((p) => p?.status === "available" && !p?.diagnostic);
+  const available = products.filter(
+    (p) => p?.status === "available" && !p?.diagnostic && !isExcludedNonVpsRecord(p)
+  );
   const withCny = available.map((p) => ({
     product: p,
     profile: classifyProduct(p),
@@ -1311,6 +1320,8 @@ export function formatTelegramPublicDailyDigest(
   const productsById = new Map(products.filter((p) => p?.id).map((p) => [p.id, p]));
   const highSignal24h = sortEventsByPriority(
     selectHighSignalEvents(events).filter((ev) => {
+      const prod = productsById.get(ev.productId);
+      if (prod && isExcludedNonVpsRecord(prod)) return false;
       const rawAt = typeof ev?.at === "string" ? ev.at.trim() : "";
       if (!rawAt) return false;
       const ts = Date.parse(rawAt);
@@ -1439,7 +1450,7 @@ function isLiveDeliverableEvent(ev, productsById, hasProductInventory, refNowMs,
 
   if (hasProductInventory) {
     const product = productsById.get(ev.productId);
-    if (!product || product.diagnostic) return false;
+    if (!product || product.diagnostic || isExcludedNonVpsRecord(product)) return false;
     if (ev.type === "restock") {
       if (product.status !== "available" || product.stockCount === 0) return false;
     } else if (ev.type === "price") {

@@ -1,3 +1,4 @@
+import { isExcludedDomesticEvent, isExcludedNonVpsRecord } from "@resnode-radar/contracts";
 import { priceQuote } from "@resnode-radar/contracts/pricing";
 
 // A missing plan is not a sellout. A newly discovered plan is not a restock.
@@ -42,6 +43,7 @@ function isPlan(record) {
     record &&
     !record.diagnostic &&
     !record.error &&
+    !isExcludedNonVpsRecord(record) &&
     ["available", "unavailable"].includes(record.status) &&
     !["blocked", "error", "snapshot"].includes(record.evidenceLevel?.value) &&
     record.raw?.strategy !== "reader_snapshot" &&
@@ -311,7 +313,7 @@ export function isEventTracking(value, at) {
   );
 }
 
-export function mergeEvents(existing, fresh, at, startedAt) {
+export function mergeEvents(existing, fresh, at, startedAt, { excludedProductIds = null } = {}) {
   const now = timestampMs(at);
   if (!Number.isFinite(now)) return [];
   const cutoff = Math.max(
@@ -321,7 +323,12 @@ export function mergeEvents(existing, fresh, at, startedAt) {
   const seen = new Set();
   return [...(Array.isArray(fresh) ? fresh : []), ...(Array.isArray(existing) ? existing : [])]
     .filter(
-      (event) => isRadarEvent(event) && timestampMs(event.at) >= cutoff && timestampMs(event.at) <= now
+      (event) =>
+        isRadarEvent(event) &&
+        !(excludedProductIds && excludedProductIds.has(event.productId)) &&
+        !isExcludedDomesticEvent(event) &&
+        timestampMs(event.at) >= cutoff &&
+        timestampMs(event.at) <= now
     )
     .sort((a, b) => timestampMs(b.at) - timestampMs(a.at) || a.id.localeCompare(b.id))
     .filter((event) => {
@@ -355,12 +362,22 @@ export function trackEvents(previous, current) {
     tracked && now > previousTime
       ? diffRuns(previous.products, current.products, current.generatedAt, previous.generatedAt)
       : [];
+  const excludedProductIds = new Set();
+  for (const list of [previous?.products, current.products]) {
+    if (!Array.isArray(list)) continue;
+    for (const record of list) {
+      if (record?.id && isExcludedNonVpsRecord(record)) {
+        excludedProductIds.add(record.id);
+      }
+    }
+  }
   return {
     events: mergeEvents(
       tracked ? previous.events : [],
       fresh,
       current.generatedAt,
-      eventTracking.startedAt
+      eventTracking.startedAt,
+      { excludedProductIds }
     ),
     eventTracking
   };

@@ -486,15 +486,79 @@ export function hasUrlNatEvidence(product) {
   return /\/store\/(?:[a-z0-9_-]*-)?nat(?:-|[/?# ]|$)/i.test(slug);
 }
 
+const SPECIAL_ADMIN_CHINA_PREFIX_RE =
+  /(?:中国|中國|china)\s*[·\-_/]?\s*(?=香港|澳门|澳門|台湾|台灣|臺灣|hong[\s_-]*kong|macau|macao|taiwan)/gi;
+
+const CHINA_CROSSBORDER_ROUTE_RE =
+  /\b(?:(?:standard|premium|direct|optimi[sz]ed)[\s_-]+)*china(?:[\s_-]*mainland)?(?:[\s_-]*(?:standard|premium|direct))?[\s_-]*(?:optimi[sz](?:ed|ation)|route|direct|access|bandwidth|network|transit|telecom|unicom|mobile)\b|(?:中国|中國)?(?:大陆|大陸|内地|內地|国内|國內)(?:三网|三網)?(?:优化|優化|直连|直連|方向|回国|回國|精品)/gi;
+
+export const MAINLAND_DOMESTIC_RE =
+  /中国内地|中国大陆|大陆机房|国内机房|国内云|国内大带宽|中国机房|华北|华东|华南|华中|西南|西北|东北|北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|广西|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙|宁夏|新疆|西藏|广州|深圳|东莞|佛山|珠海|中山|惠州|江门|汕头|湛江|肇庆|清远|韶关|杭州|宁波|温州|嘉兴|湖州|绍兴|金华|台州|丽水|衢州|舟山|南京|苏州|无锡|常州|镇江|南通|扬州|徐州|宿迁|泰州|盐城|连云港|淮安|济南|青岛|烟台|威海|潍坊|淄博|枣庄|临沂|济宁|东营|德州|日照|郑州|洛阳|开封|许昌|新乡|焦作|南阳|信阳|武汉|襄阳|十堰|宜昌|荆州|黄石|孝感|长沙|株洲|湘潭|衡阳|岳阳|常德|成都|绵阳|德阳|宜宾|泸州|南充|乐山|眉山|西安|咸阳|宝鸡|渭南|延安|石家庄|廊坊|保定|唐山|秦皇岛|张家口|邯郸|沧州|太原|大同|长治|沈阳|大连|鞍山|抚顺|营口|长春|哈尔滨|大庆|齐齐哈尔|合肥|芜湖|蚌埠|宿州|淮南|马鞍山|滁州|福州|厦门|泉州|漳州|莆田|龙岩|宁德|南昌|九江|赣州|上饶|南宁|柳州|桂林|北海|海口|三亚|贵阳|遵义|贵安|昆明|曲靖|大理|兰州|西宁|银川|中卫|乌鲁木齐|克拉玛依|拉萨|呼和浩特|包头|鄂尔多斯|乌兰察布|(?:^|[\s·\-/,()[\]])(?:中国|中國)(?:$|[\s·\-/,()[\]])|\b(?:mainland[\s_-]*china|china|beijing|shang-?hai|tianjin|chongqing|guangzhou|shenzhen|dongguan|foshan|zhuhai|guangdong|hangzhou|ningbo|wenzhou|jiaxing|shaoxing|taizhou|zhejiang|nanjing|suzhou|wuxi|changzhou|zhenjiang|nantong|yangzhou|xuzhou|suqian|jiangsu|jinan|qingdao|yantai|weihai|zaozhuang|shandong|zhengzhou|luoyang|henan|wuhan|xiangyang|shiyan|hubei|changsha|hunan|chengdu|sichuan|xi'?an|shaanxi|shijiazhuang|langfang|baoding|hebei|taiyuan|shanxi|shenyang|dalian|liaoning|changchun|jilin|harbin|heilongjiang|hefei|wuhu|anhui|fuzhou|xiamen|quanzhou|fujian|nanchang|jiangxi|nanning|guangxi|haikou|sanya|hainan|guiyang|guizhou|kunming|yunnan|lanzhou|gansu|xining|qinghai|yinchuan|zhongwei|ningxia|urumqi|xinjiang|lhasa|tibet|hohhot|inner[\s_-]*mongolia)\b/i;
+
+export function stripChinaCrossBorderContext(text) {
+  return String(text || "")
+    .replace(SPECIAL_ADMIN_CHINA_PREFIX_RE, "")
+    .replace(CHINA_CROSSBORDER_ROUTE_RE, " ");
+}
+
+export function isMainlandDomesticText(text) {
+  return MAINLAND_DOMESTIC_RE.test(stripChinaCrossBorderContext(text));
+}
+
+const EXPLICIT_MAINLAND_REGION_LABEL_RE =
+  /^(?:cn|china|mainland[\s_-]*china|中国|中國|中国内地|中国大陆|中國大陸|内地|內地|大陆|大陸|国内|國內)$/i;
+
+const EXPLICIT_REGION_MACAU_CODE_RE = /(?:^|[\s·/,+&|()-])mo(?:$|[\s·/,+&|()-])/i;
+
+function matchExplicitRegionLabel(regionText) {
+  const cleaned = cleanText(regionText);
+  if (!cleaned) return [];
+  const countries = matchCountriesIn(cleaned);
+  if (EXPLICIT_REGION_MACAU_CODE_RE.test(cleaned) && !countries.includes("澳门")) {
+    countries.push("澳门");
+  }
+  if (countries.length > 0) return countries;
+  if (EXPLICIT_MAINLAND_REGION_LABEL_RE.test(cleaned)) return ["中国内地"];
+  return [];
+}
+
+function isExclusivelyMainlandRegionLabel(regionText) {
+  const countries = matchExplicitRegionLabel(regionText);
+  return countries.length > 0 && countries.every((c) => c === "中国内地");
+}
+
+function isPureMainlandDomesticRecord(product) {
+  if (!product || typeof product !== "object" || product.diagnostic) return false;
+  const regions = resolveNormalizedRegions(product);
+  if (regions.length > 0) {
+    return regions.every(isExclusivelyMainlandRegionLabel);
+  }
+  const name = cleanText(product.name);
+  const urlSlug = `${extractStoreUrlSlug(product.orderUrl)} ${extractStoreUrlSlug(product.sourceUrl)}`;
+  const nameCountries = matchCountriesIn(name);
+  if (nameCountries.some((c) => c !== "中国内地")) return false;
+  if (isMainlandDomesticText(`${name} ${urlSlug}`)) return true;
+  const pid = resolveProviderIdFast(product);
+  if (pid === "jdidc") {
+    const note = stripChinaCrossBorderContext(cleanText(product.note));
+    if (/大陆|国内|三方资源|中国内地|中国大陆/.test(note) || MAINLAND_DOMESTIC_RE.test(note)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Identifies non-VPS artifacts present in legacy snapshots so they are excluded from VPS plan lists
+ * Identifies excluded artifacts present in live or legacy snapshots so they are excluded from VPS plan lists
  * without altering raw snapshot records or breaking v1<->v2 parity:
+ * - Pure China Mainland domestic VPS (`中国内地`机房 / domestic city nodes)
  * - Gomami `HKG.Forge.*` dedicated bare-metal servers (`/store/hkg-forge`)
  * - VMRack `bms.*` bare-metal server SKUs
  * - Root homepage marketing summary cards whose CTA points only to generic `/store` or `/cart` index
  */
 export function isExcludedNonVpsRecord(product) {
   if (!product || typeof product !== "object" || product.diagnostic) return false;
+  if (isPureMainlandDomesticRecord(product)) return true;
   const pid = resolveProviderIdFast(product);
   if (pid !== "gomami" && pid !== "vmrack" && pid !== "yunyoo") return false;
   const name = cleanText(product.name);
@@ -517,6 +581,32 @@ export function isExcludedNonVpsRecord(product) {
       if (srcPath === "/" && (ordPath === "/store" || ordPath === "/cart")) return true;
     } catch {
       // ignore invalid URLs
+    }
+  }
+  return false;
+}
+
+export function isExcludedDomesticEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  const reg = cleanText(event.region);
+  if (reg) {
+    const regCountries = matchExplicitRegionLabel(reg);
+    if (regCountries.length > 0) {
+      return regCountries.every((c) => c === "中国内地");
+    }
+  }
+  const name = cleanText(event.name);
+  if (name) {
+    const nameCountries = matchCountriesIn(name);
+    if (nameCountries.length > 0) {
+      return nameCountries.every((c) => c === "中国内地");
+    }
+  }
+  const orderSlug = extractStoreUrlSlug(event.orderUrl);
+  if (orderSlug) {
+    const urlCountries = matchCountriesIn(orderSlug);
+    if (urlCountries.length > 0) {
+      return urlCountries.every((c) => c === "中国内地");
     }
   }
   return false;
@@ -569,8 +659,9 @@ const GENUINE_ITALY_EVIDENCE_RE =
   /意大利|米兰|米蘭|罗马|羅馬|\b(?:italy|italia|milan|milano|rome|roma|mil\d+)\b/i;
 
 const CLEAN_COUNTRY_RULES = [
-  ["中国内地", /中国内地|中国大陆|大陆机房|上海|北京|广州|深圳|济南|青岛|杭州|苏州|南京|成都|武汉|\b(?:shanghai|shang-hai|beijing|guangzhou|shenzhen)\b/i],
+  ["中国内地", MAINLAND_DOMESTIC_RE],
   ["香港", /香港|hong[-_ ]?kong|\bhkg\d*\b|\bhk\b|\bhkbn\b|\bhkt\b|\bhgc\b|\bwtt\b|\bcmhk\b|\bhkcd\d*\b|\bhkbgp/i],
+  ["澳门", /澳门|澳門|macau|macao|\bmfm\d*\b/i],
   ["台湾", /台湾|台灣|臺灣|台北|臺北|彰化|苗栗|台中|高雄|taiwan|taipei|\btpe\d*\b|\btwg\d*\b|\btwpx\b|\btw\b|\bhinet\b|\bseednet\b|\bapol\b|\bkbro\b/i],
   ["日本", /日本|东京|東京|大阪|japan|tokyo|osaka|\bjpn\d*\b|\btyo\d*\b|\bnrt\d*\b|\bkix\d*\b|\bosa\d*\b|\bjp\b/i],
   ["新加坡", /新加坡|singapore|\bsin\d*\b|\bsgp\b|\bsg\b/i],
@@ -652,7 +743,14 @@ export function explicitCityLabelForCountry(countryLabel, rawLocationText) {
 function matchCountriesIn(text) {
   const cleaned = stripLocaleUrlNoise(stripCpuCodenames(text));
   if (!cleaned) return [];
-  return CLEAN_COUNTRY_RULES.filter(([, re]) => re.test(cleaned)).map(([country]) => country);
+  let strippedChina = null;
+  return CLEAN_COUNTRY_RULES.filter(([country, re]) => {
+    if (country === "中国内地") {
+      if (strippedChina === null) strippedChina = stripChinaCrossBorderContext(cleaned);
+      return re.test(strippedChina);
+    }
+    return re.test(cleaned);
+  }).map(([country]) => country);
 }
 
 function inferCleanSingleRegion(product) {

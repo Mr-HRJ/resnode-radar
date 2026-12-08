@@ -1961,7 +1961,7 @@
     "url": "https://www.jdidc.cn/api/common/prolist-proxy.php",
     "website": "https://www.jdidc.cn/",
     "currency": "CNY",
-    "coverageNote": "已覆盖官方公开商品接口中的云服务器与双 ISP 住宅云套餐，自动排除物理机、CDN 与面板服。",
+    "coverageNote": "已覆盖官方公开商品接口中的海外云服务器与双 ISP 住宅云套餐，自动排除中国内地机房、物理机、CDN 与面板服。",
     "requestIntervalMs": 2000,
     "discover": false,
     "maxPages": 1

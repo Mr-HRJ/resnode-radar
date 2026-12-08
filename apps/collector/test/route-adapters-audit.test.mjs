@@ -15,6 +15,8 @@ import { parseCatalogApi, parseJdidcApi, parseNodeMach } from "../src/adapters/c
 import { parseDynamicCatalog } from "../src/adapters/dynamic-catalogs.js";
 import { parseAdditionalCatalog } from "../src/adapters/additional-catalogs.js";
 import { parseMarketingCatalog } from "../src/adapters/marketing-catalogs.js";
+import { trackEvents } from "../src/events/radar-events.js";
+import { buildDailyCommunityBrief, selectHighSignalEvents } from "../src/notify/telegram-broadcaster.js";
 
 const baseRecord = (source, result, values) => ({
   sourceId: source.id,
@@ -188,11 +190,79 @@ test("HaloCloud, FXTRANSIT, Neburst, ZgoCloud, V.PS, and JDIDC adapters extract 
   const [tll] = parseMarketingCatalog(vpsSrc, htmlRes(vpsHtml, vpsSrc.url), { baseRecord });
   assert.equal(tll.region, "爱沙尼亚");
 
-  // JDIDC maps Mainland China cities such as 济南 -> 中国内地
+  // JDIDC excludes China Mainland domestic groups/cities (济南/九江/沈阳/鞍山/海口/十堰/宁波) while retaining overseas VPS
   const jdidcSrc = { id: "catalog-jdidc", providerId: "jdidc", provider: "JDIDC", url: "https://www.jdidc.cn/api/common/prolist-proxy.php", website: "https://www.jdidc.cn/" };
-  const jdidcPayload = { data: { fgs: [{ name: "国内云", group: [{ name: "山东济南", products: [{ id: 1369, name: "济南移动云主机", type: "cloud", product_price: 50, billingcycle: "monthly", stock_control: 1, qty: 2, description: "<li>核心：2核</li>" }] }] }] } };
-  const [jinan] = parseJdidcApi(jdidcSrc, htmlRes(JSON.stringify(jdidcPayload), jdidcSrc.url), { baseRecord });
-  assert.equal(jinan.region, "中国内地");
+  const jdidcPayload = {
+    data: {
+      fgs: [
+        { name: "国内云", group: [{ name: "山东济南", products: [{ id: 1369, name: "济南移动云主机", type: "cloud", product_price: 50, billingcycle: "monthly", stock_control: 1, qty: 2, description: "<li>核心：2核</li>" }] }] },
+        { name: "KD · 三方资源", group: [{ name: "华东2 九江电信", products: [{ id: 2001, name: "九江电信(通用型 g6)", type: "cloud", product_price: 40, billingcycle: "monthly", stock_control: 1, qty: 5, description: "<li>核心：2核</li>" }] }] },
+        { name: "大陆 · 单线流量云", group: [{ name: "华中十堰云", products: [{ id: 2002, name: "十堰电信大带宽 4H4G", type: "cloud", product_price: 45, billingcycle: "monthly", stock_control: 1, qty: 3, description: "<li>核心：4核</li>" }] }] },
+        {
+          name: "活动区域",
+          group: [
+            {
+              name: "活动区域",
+              products: [
+                { id: 2003, name: "宁波电信 - 年付活动款1", type: "cloud", product_price: 99, billingcycle: "annually", stock_control: 1, qty: 2, description: "<li>核心：2核</li>" },
+                { id: 2004, name: "香港高防区 - 年付活动款", type: "cloud", product_price: 199, billingcycle: "annually", stock_control: 1, qty: 2, description: "<li>核心：2核</li><li>路线：CN2大陆优化</li>" }
+              ]
+            },
+            {
+              name: "特惠节点",
+              products: [
+                { id: 2005, name: "沈阳电信(通用型 ga)", type: "cloud", product_price: 42, billingcycle: "monthly", stock_control: 1, qty: 2, description: "<li>核心：2核</li>" },
+                { id: 2006, name: "海口电信(通用型 g7)", type: "cloud", product_price: 42, billingcycle: "monthly", stock_control: 1, qty: 2, description: "<li>核心：2核</li>" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  };
+  const jdidcRows = parseJdidcApi(jdidcSrc, htmlRes(JSON.stringify(jdidcPayload), jdidcSrc.url), { baseRecord });
+  assert.deepEqual(jdidcRows.map((r) => ({ id: r.id, region: r.region })), [
+    { id: "catalog-jdidc:plan:2004", region: "香港" }
+  ]);
+
+  // Paired regression: overseas group containing "大陆优化" (e.g. "香港 CN2 大陆优化") must NOT be dropped as domestic
+  const mkPair = (fgName, groupName) =>
+    parseJdidcApi(
+      jdidcSrc,
+      htmlRes(
+        JSON.stringify({
+          data: {
+            fgs: [
+              {
+                name: fgName,
+                group: [
+                  {
+                    name: groupName,
+                    products: [
+                      {
+                        id: 3001,
+                        name: "香港 2H2G",
+                        type: "cloud",
+                        product_price: 29,
+                        billingcycle: "monthly",
+                        stock_control: 1,
+                        qty: 5,
+                        description: "<li>核心：2核</li>"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }),
+        jdidcSrc.url
+      ),
+      { baseRecord }
+    );
+  assert.equal(mkPair("香港 · 经典云", "香港 CN2").length, 1);
+  assert.equal(mkPair("香港 · 大陆优化", "香港 CN2 大陆优化").length, 1);
+  assert.equal(mkPair("香港 · 大陆优化", "香港 CN2 大陆优化")[0].region, "香港");
 });
 
 test("Round 2 P1 end-to-end collector -> v1 & v2 CompactSnapshot parity: Zgo LA negation, outbound IIJ, single-carrier 9929, residential negations, genuine UK Starter card, and Terabix Milan CPU codename", () => {
@@ -464,4 +534,167 @@ test("Round 4 P1 end-to-end collector -> v1 & v2 parity: V.PS 三网回程 NTT, 
     assert.equal(nLondon._location.code, "GB");
     assert.equal(nLondon._location.primary, "伦敦");
   }
+});
+
+test("radar-events and telegram-broadcaster reject new and legacy China Mainland domestic events while preserving overseas events", () => {
+  const prevAt = "2026-12-07T07:40:00.000Z";
+  const currAt = "2026-12-07T08:00:00.000Z";
+  const makeRec = (overrides) => ({
+    sourceId: "catalog-jdidc",
+    providerId: "jdidc",
+    provider: "JDIDC",
+    adapter: "public_catalog",
+    sourceUrl: "https://www.jdidc.cn/api/common/prolist-proxy.php",
+    orderUrl: "https://www.jdidc.cn/user/product-config.php?id=10",
+    evidenceLevel: { value: "stock-count", label: "精确库存", className: "is-exact", rank: 1 },
+    price: "CNY 40/月",
+    priceValue: 40,
+    currency: "CNY",
+    status: "available",
+    stockCount: 5,
+    ...overrides
+  });
+
+  const previous = {
+    schemaVersion: 1,
+    generatedAt: prevAt,
+    eventTracking: { startedAt: "2026-12-01T00:00:00.000Z", retentionDays: 7, limit: 300 },
+    events: [
+      {
+        id: `${prevAt}|price|catalog-jdidc:plan:dom-jj`,
+        at: prevAt,
+        type: "price",
+        productId: "catalog-jdidc:plan:dom-jj",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "九江电信(通用型 g6)",
+        region: null,
+        price: "CNY 36/月",
+        priceValue: 36,
+        previousPrice: "CNY 40/月",
+        previousPriceValue: 40,
+        currency: "CNY",
+        stockCount: 5,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=10"
+      },
+      {
+        id: `${prevAt}|restock|catalog-jdidc:plan:dom-sy`,
+        at: prevAt,
+        type: "restock",
+        productId: "catalog-jdidc:plan:dom-sy",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "十堰电信大带宽 4H4G",
+        region: "中国内地",
+        price: "CNY 45/月",
+        priceValue: 45,
+        currency: "CNY",
+        stockCount: 3,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=11"
+      },
+      {
+        id: `${prevAt}|restock|catalog-leikwanhost:plan:delta`,
+        at: prevAt,
+        type: "restock",
+        productId: "catalog-leikwanhost:plan:delta",
+        providerId: "leikwanhost",
+        provider: "LeiKwanHost",
+        name: "Delta (Traffic)",
+        region: null,
+        price: "HK$533.00 Monthly",
+        priceValue: 533,
+        currency: "HKD",
+        stockCount: 2,
+        orderUrl: "https://buy.leikwanhost.com/index.php?rp=/store/shanghai-vps/delta-traffic"
+      },
+      {
+        id: `${prevAt}|restock|catalog-jdidc:plan:delisted-i9`,
+        at: prevAt,
+        type: "restock",
+        productId: "catalog-jdidc:plan:delisted-i9",
+        providerId: "jdidc",
+        provider: "JDIDC",
+        name: "I9高频云 8H16G",
+        region: null,
+        price: "CNY 235/月",
+        priceValue: 235,
+        currency: "CNY",
+        stockCount: 2,
+        orderUrl: "https://www.jdidc.cn/user/product-config.php?id=9999"
+      },
+      {
+        id: `${prevAt}|restock|catalog-webhorizon:plan:sg`,
+        at: prevAt,
+        type: "restock",
+        productId: "catalog-webhorizon:plan:sg",
+        providerId: "webhorizon",
+        provider: "WebHorizon",
+        name: "Ryzen-KVM-1GB (Singapore)",
+        region: "新加坡",
+        price: "USD 5/月",
+        priceValue: 5,
+        currency: "USD",
+        stockCount: 4,
+        orderUrl: "https://my.webhorizon.net/order/sg"
+      }
+    ],
+    products: [
+      makeRec({ id: "catalog-jdidc:plan:dom-hk2", name: "海口电信(通用型 g7)", region: null, status: "unavailable", stockCount: 0, fetchedAt: prevAt }),
+      makeRec({ id: "catalog-jdidc:plan:delisted-i9", name: "I9高频云 8H16G", region: "中国内地", note: "大陆 · 单线经典云 · i9高频云", status: "available", stockCount: 2, fetchedAt: prevAt }),
+      makeRec({ id: "catalog-jdidc:plan:overseas-hk", name: "香港轻量云 2H2G", region: "香港", status: "unavailable", stockCount: 0, fetchedAt: prevAt })
+    ]
+  };
+
+  const current = {
+    schemaVersion: 1,
+    generatedAt: currAt,
+    products: [
+      makeRec({ id: "catalog-jdidc:plan:dom-hk2", name: "海口电信(通用型 g7)", region: null, status: "available", stockCount: 4, fetchedAt: currAt }),
+      makeRec({ id: "catalog-jdidc:plan:overseas-hk", name: "香港轻量云 2H2G", region: "香港", status: "available", stockCount: 4, fetchedAt: currAt })
+    ]
+  };
+
+  const tracked = trackEvents(previous, current);
+  assert.deepEqual(
+    tracked.events.map((e) => e.productId),
+    ["catalog-jdidc:plan:overseas-hk", "catalog-webhorizon:plan:sg"]
+  );
+
+  const tgSelected = selectHighSignalEvents([
+    ...previous.events.filter((e) => e.productId !== "catalog-jdidc:plan:delisted-i9"),
+    {
+      id: `${currAt}|price|catalog-jdidc:plan:dom-as`,
+      at: currAt,
+      type: "price",
+      productId: "catalog-jdidc:plan:dom-as",
+      providerId: "jdidc",
+      provider: "JDIDC",
+      name: "鞍山电信(峰驰型 pa)",
+      region: null,
+      price: "CNY 34/月",
+      priceValue: 34,
+      previousPrice: "CNY 40/月",
+      previousPriceValue: 40,
+      currency: "CNY",
+      stockCount: 5,
+      orderUrl: "https://www.jdidc.cn/user/product-config.php?id=12"
+    }
+  ]);
+  assert.deepEqual(
+    tgSelected.map((e) => e.productId),
+    ["catalog-webhorizon:plan:sg"]
+  );
+
+  const brief = buildDailyCommunityBrief(
+    {
+      generatedAt: currAt,
+      products: current.products,
+      events: tracked.events
+    },
+    { nowMs: Date.parse(currAt) }
+  );
+  assert.equal(brief.includes("Delta (Traffic)"), false);
+  assert.equal(brief.includes("I9高频云"), false);
+  assert.equal(brief.includes("十堰电信"), false);
+  assert.equal(brief.includes("九江电信"), false);
 });
