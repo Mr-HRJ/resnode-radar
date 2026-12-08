@@ -30,15 +30,17 @@ export async function monitorPublicCatalog(source, helpers) {
   const attempts = [];
   const diagnostics = [];
   const maxPages = Math.max(1, Math.min(source.maxPages ?? 12, 32));
+  const fallbackQueue = [...new Set(Array.isArray(source.fallbackUrls) ? source.fallbackUrls : [])]
+    .slice(0, 4)
+    .map((url) => ({ url, label: "", depth: 0, isFallback: true }));
   let lastResult = null;
   let timeBudgetReached = false;
   let pagesChecked = 0;
-  while (queue.length && pagesChecked < maxPages) {
-    // A slow or flaky storefront must not delay the whole collection past its cadence.
-    if (now() >= deadline || source.signal?.aborted) { timeBudgetReached = true; break; }
-    const page = queue.shift();
+  let fallbackSucceeded = false;
+
+  const visitPage = async (page) => {
     const pageKey = canonicalCatalogPageKey(page.url);
-    if (seen.has(pageKey)) continue;
+    if (seen.has(pageKey)) return 0;
     seen.add(pageKey);
     pagesChecked += 1;
     let result;
@@ -56,14 +58,14 @@ export async function monitorPublicCatalog(source, helpers) {
       if (access) {
         attempts.push({ ...attempted, status: "blocked", reason: access });
         diagnostics.push(blockedRecord(source, result, `公开页面访问受限（HTTP ${result.statusCode}${title ? `，${title}` : ""}），库存无法确认`));
-        continue;
+        return 0;
       }
       if (!result.ok) throw new Error(`公开目录返回 HTTP ${result.statusCode}`);
       const destination = new URL(result.finalUrl);
       if (/\/(?:login|signin|sign-in|clientarea)(?:\/|$|[?#])/i.test(`${destination.pathname}${destination.search}`)) {
         attempts.push({ ...attempted, status: "blocked", reason: "login-required" });
         diagnostics.push({ ...blockedRecord(source, result, "公开产品入口跳转到登录页，当前采集环境无法读取套餐；不能据此判断售罄。"), statusLabel: "需登录访问" });
-        continue;
+        return 0;
       }
       const records = SPA_CONSOLE_FORMATS.includes(source.catalogFormat) ? parseSpaConsole(source, result, helpers)
         : VPS_SITE_CATALOG_FORMATS.includes(source.catalogFormat) ? parseVpsSiteCatalog(source, result, helpers)
@@ -95,11 +97,34 @@ export async function monitorPublicCatalog(source, helpers) {
             .map((link) => ({ ...link, depth: page.depth + 1 }))
         );
       }
+      return records.length;
     } catch (error) {
       const transport = transportErrorDetails(error, page.url);
       attempts.push({ url: page.url, status: "error", message: transport.message, ...(transport.code ? { code: transport.code, hostname: transport.hostname } : {}) });
       diagnostics.push(errorRecord(source, error, { sourceUrl: page.url, finalUrl: result?.finalUrl ?? page.url, httpStatus: result?.statusCode ?? null }));
-      if (source.signal?.aborted) { timeBudgetReached = true; break; }
+      if (source.signal?.aborted) { timeBudgetReached = true; }
+      return 0;
+    }
+  };
+
+  while (queue.length && pagesChecked < maxPages) {
+    // A slow or flaky storefront must not delay the whole collection past its cadence.
+    if (now() >= deadline || source.signal?.aborted) { timeBudgetReached = true; break; }
+    await visitPage(queue.shift());
+    if (timeBudgetReached) break;
+  }
+
+  // Official mirror failover when primary catalog host is blocked/errored and yielded 0 products.
+  if (products.size === 0 && fallbackQueue.length && !timeBudgetReached && !source.signal?.aborted) {
+    for (const fallbackPage of fallbackQueue) {
+      if (now() >= deadline || source.signal?.aborted) { timeBudgetReached = true; break; }
+      const parsedCount = await visitPage(fallbackPage);
+      if (parsedCount > 0) {
+        diagnostics.length = 0;
+        fallbackSucceeded = true;
+        break;
+      }
+      if (timeBudgetReached) break;
     }
   }
   if (timeBudgetReached && !diagnostics.length) {
@@ -117,7 +142,13 @@ export async function monitorPublicCatalog(source, helpers) {
       evidence: source.accessNote || "公开页面未返回可解析的 VPS 套餐；可能需要登录或动态加载，不能据此判断库存。", raw: coverage
     }));
   }
-  return records.map((record) => ({ ...record, collection: { pagesChecked: coverage.pagesChecked, pageLimitReached: coverage.pageLimitReached, ...(timeBudgetReached ? { timeBudgetReached } : {}), failedPages: diagnostics.length, ...(source.coverageNote ? { scopeNote: source.coverageNote } : {}) } }));
+  return records.map((record) => ({
+    ...record,
+    ...(fallbackSucceeded && !record.diagnostic
+      ? { raw: { ...(record.raw && typeof record.raw === "object" ? record.raw : {}), attempts } }
+      : {}),
+    collection: { pagesChecked: coverage.pagesChecked, pageLimitReached: coverage.pageLimitReached, ...(timeBudgetReached ? { timeBudgetReached } : {}), failedPages: diagnostics.length, ...(source.coverageNote ? { scopeNote: source.coverageNote } : {}) }
+  }));
 }
 
 export function parseUsvps24(source, result, { baseRecord }) {

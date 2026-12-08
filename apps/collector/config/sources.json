@@ -945,7 +945,18 @@
     "category": "vps",
     "adapter": "public_catalog",
     "catalogFormat": "bwh",
-    "url": "https://bandwagonhost.com/cart.php",
+    "url": "https://bwh81.net/cart.php",
+    "fallbackUrls": [
+      "https://bwh88.net/cart.php",
+      "https://bwh89.net/cart.php",
+      "https://bandwagonhost.com/cart.php"
+    ],
+    "allowedOrigins": [
+      "https://bwh81.net",
+      "https://bwh88.net",
+      "https://bwh89.net",
+      "https://bandwagonhost.com"
+    ],
     "currency": "USD",
     "coverageNote": "已覆盖搬瓦工官方 cart.php 全部公开产品线（含 CN2 GIA-E、香港/东京/大阪/新加坡 CN2 GIA、常规 KVM 与迪拜系列）；另由 bwh-limited-pids 专项监控限量促销款。",
     "requestIntervalMs": 2000,
@@ -958,7 +969,18 @@
     "provider": "搬瓦工(BWH)",
     "category": "vps",
     "adapter": "whmcs_pid_watch",
-    "url": "https://bandwagonhost.com/cart.php",
+    "url": "https://bwh81.net/cart.php",
+    "fallbackUrls": [
+      "https://bwh88.net/cart.php",
+      "https://bwh89.net/cart.php",
+      "https://bandwagonhost.com/cart.php"
+    ],
+    "allowedOrigins": [
+      "https://bwh81.net",
+      "https://bwh88.net",
+      "https://bwh89.net",
+      "https://bandwagonhost.com"
+    ],
     "currency": "USD",
     "requestIntervalMs": 1500,
     "plans": [

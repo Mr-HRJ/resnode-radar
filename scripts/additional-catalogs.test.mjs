@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseAdditionalCatalog } from "./adapters/additional-catalogs.mjs";
+import { monitorPublicCatalog } from "../apps/collector/src/adapters/public-catalog.js";
 
 const helpers = {
   baseRecord: (source, result, fields) => ({
@@ -226,4 +227,55 @@ test("NOSLA and BandwagonHost match Semi-Annually / 半年 strictly before Annua
   assert.doesNotMatch(bwhRows[0].note, /52\.99/);
   assert.doesNotMatch(bwhRows[1].note, /年付/, "Semi-Annually alone must never be labeled 年付");
   assert.match(bwhRows[2].note, /年付 USD 99\.99/, "When primary is Semi-Annually, must still attach Annually note");
+});
+
+test("monitorPublicCatalog fails over to official fallbackUrls even with maxPages=1 when primary BWH host returns 403", async () => {
+  const bwhSource = {
+    id: "catalog-bwh",
+    providerId: "bwh",
+    provider: "搬瓦工(BWH)",
+    category: "vps",
+    adapter: "public_catalog",
+    catalogFormat: "bwh",
+    url: "https://bandwagonhost.com/cart.php",
+    fallbackUrls: ["https://bwh81.net/cart.php"],
+    allowedOrigins: ["https://bandwagonhost.com", "https://bwh81.net"],
+    discover: false,
+    maxPages: 1
+  };
+  const bwhHtml = `
+    <div class="cartbox"><table><tr>
+      <td><strong>SPECIAL 40G KVM PROMO V5 - CN2 GIA ECOMMERCE VPS</strong><br />SSD: 40 GB RAID-10<br />RAM: 2048 MB<br />CPU: 3x AMD<br />Location: Los Angeles</td>
+      <td class="pricing">$299.99 USD Annually</td>
+      <td><input type="button" value="Order Now" onclick="window.location='cart.php?a=add&pid=88'" /></td>
+    </tr></table></div>
+  `;
+  const visited = [];
+  const records = await monitorPublicCatalog(bwhSource, {
+    ...helpers,
+    isAntiBotResult: (r) => r.statusCode === 403,
+    blockedRecord: (s, r, reason) => ({ sourceId: s.id, status: "blocked", error: reason }),
+    errorRecord: (s, err) => ({ sourceId: s.id, status: "error", error: err.message }),
+    fetchHtml: async (_src, url) => {
+      visited.push(url);
+      if (url.startsWith("https://bandwagonhost.com/")) {
+        return { ok: false, statusCode: 403, finalUrl: url, headers: { "cf-mitigated": "challenge" }, html: "<title>Just a moment...</title>" };
+      }
+      return { ok: true, statusCode: 200, finalUrl: url, headers: {}, html: bwhHtml };
+    }
+  });
+
+  assert.deepEqual(visited, ["https://bandwagonhost.com/cart.php", "https://bwh81.net/cart.php"]);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].diagnostic, undefined);
+  assert.equal(records[0].status, "available");
+  assert.equal(records[0].orderUrl, "https://bwh81.net/cart.php?a=add&pid=88");
+  assert.equal(Array.isArray(records[0].raw?.attempts), true);
+  assert.equal(records[0].raw.attempts.length, 2);
+  assert.equal(records[0].raw.attempts[0].url, "https://bandwagonhost.com/cart.php");
+  assert.equal(records[0].raw.attempts[0].status, "blocked");
+  assert.equal(records[0].raw.attempts[0].httpStatus, 403);
+  assert.equal(records[0].raw.attempts[1].url, "https://bwh81.net/cart.php");
+  assert.equal(records[0].raw.attempts[1].status, "parsed");
+  assert.equal(records[0].raw.attempts[1].httpStatus, 200);
 });

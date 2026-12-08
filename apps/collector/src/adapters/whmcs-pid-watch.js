@@ -269,13 +269,23 @@ export async function monitorWhmcsPidWatch(source, helpers) {
     return [errorRecord(source, new Error("whmcs_pid_watch source has no configured plans"))];
   }
 
-  const baseCartUrl = cleanPublicUrl(source.url);
-  if (!baseCartUrl) {
+  const primaryCartUrl = cleanPublicUrl(source.url);
+  if (!primaryCartUrl) {
     return [errorRecord(source, new Error("whmcs_pid_watch source url is invalid"))];
   }
 
-  const records = [];
-  for (const plan of plans) {
+  const candidateCartUrls = [
+    primaryCartUrl,
+    ...(Array.isArray(source.fallbackUrls) ? source.fallbackUrls : [])
+      .map((u) => cleanPublicUrl(u))
+      .filter((u) => u && catalogUrlAllowed(u, source))
+  ].filter((u, idx, arr) => arr.indexOf(u) === idx);
+
+  let lastRecords = [];
+  for (let mirrorIdx = 0; mirrorIdx < candidateCartUrls.length; mirrorIdx += 1) {
+    const baseCartUrl = candidateCartUrls[mirrorIdx];
+    const records = [];
+    for (const plan of plans) {
     const pid = String(plan?.pid ?? "").trim();
     if (!pid) continue;
     const addUrlObj = new URL(baseCartUrl);
@@ -698,7 +708,15 @@ export async function monitorWhmcsPidWatch(source, helpers) {
       }));
       if (source.signal?.aborted) break;
     }
+    }
+
+    lastRecords = records;
+    const nonDiagnosticCount = records.filter((r) => !r.diagnostic).length;
+    const hostBlocked = records.length > 0 && nonDiagnosticCount === 0 && records.every((r) => r.status === "blocked");
+    if (!hostBlocked || source.signal?.aborted) {
+      return records;
+    }
   }
 
-  return records;
+  return lastRecords;
 }

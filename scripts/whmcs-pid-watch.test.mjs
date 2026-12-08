@@ -611,3 +611,58 @@ test("monitorWhmcsPidWatch refuses to send session cookies on cross-origin confp
   assert.equal(records[0].status, "unknown");
   assert.equal(records[0].statusLabel, "跨源重定向未核验");
 });
+
+test("monitorWhmcsPidWatch fails over to configured official fallbackUrls when primary host is Cloudflare-blocked", async () => {
+  const visitedHosts = [];
+  const failoverSource = {
+    ...source,
+    url: "https://bandwagonhost.com/cart.php",
+    fallbackUrls: ["https://bwh81.net/cart.php"],
+    allowedOrigins: ["https://bandwagonhost.com", "https://bwh81.net"],
+    plans: [source.plans[0], source.plans[2]]
+  };
+  const records = await monitorWhmcsPidWatch(failoverSource, {
+    waitForRequestSlot: async () => {},
+    userAgent: "TestAgent/1.0",
+    isAntiBotResult: (meta) => meta.statusCode === 403,
+    baseRecord,
+    blockedRecord,
+    errorRecord,
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      visitedHosts.push(u.hostname);
+      if (u.hostname === "bandwagonhost.com") {
+        return new Response("<html><title>Just a moment...</title></html>", { status: 403 });
+      }
+      const action = u.searchParams.get("a");
+      if (action === "add" && u.searchParams.get("pid") === "159") {
+        return new Response("", {
+          status: 302,
+          headers: { location: "/cart.php?a=confproduct&i=0", "set-cookie": "WHMCSSESS=bwh81; path=/" }
+        });
+      }
+      if (action === "add" && u.searchParams.get("pid") === "157") {
+        return new Response("<html><body><h2>Out of Stock</h2></body></html>", { status: 200 });
+      }
+      if (action === "confproduct") {
+        return new Response(confHtml({ title: "The Amsterdam Plan", invite: false }), { status: 200 });
+      }
+      if (action === "view") {
+        return new Response(
+          '<html><body><div id="order-web20cart"><strong>Invite Code Required</strong><input type="text" name="invite_code" /></div></body></html>',
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+
+  assert.ok(visitedHosts.includes("bandwagonhost.com"));
+  assert.ok(visitedHosts.includes("bwh81.net"));
+  assert.equal(records.some((r) => r.diagnostic), false);
+  const byPid = Object.fromEntries(records.map((r) => [r.raw.pid, r]));
+  assert.equal(byPid["159"].status, "unknown");
+  assert.equal(byPid["159"].statusLabel, "需邀请码");
+  assert.equal(byPid["159"].orderUrl, "https://bwh81.net/cart.php?a=add&pid=159");
+  assert.equal(byPid["157"].status, "unavailable");
+});
