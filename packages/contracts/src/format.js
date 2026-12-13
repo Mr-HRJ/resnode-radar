@@ -123,6 +123,15 @@ export function normalizeSearch(value) {
   return (NFKC_SAFE_RE.test(str) ? str : str.normalize("NFKC")).toLowerCase();
 }
 
+// Split once per query. Plan search indexes are already normalized.
+export function searchTerms(query) {
+  return normalizeSearch(query).split(/\s+/).filter(Boolean);
+}
+
+export function matchesSearchTerms(normalizedText, terms) {
+  return terms.every((term) => normalizedText.includes(term));
+}
+
 export function escapeHtml(value) {
   return text(value, "")
     .replaceAll("&", "&amp;")

@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { ElButton, ElProgress } from "element-plus";
 import {
   DEFAULT_FILTERS,
+  PRESETS,
   PLAN_TAG_DEFS,
   PLAN_TAG_ORDER,
   SHOP_TAG_DEFS,
@@ -24,86 +25,65 @@ const ROUTE_LADDER = [
   {
     key: "cn2",
     group: "ct",
-    tier: "T0 旗舰",
-    tierClass: "is-t0",
-    name: "电信 CN2 GIA",
+    name: "电信 CN2",
     asn: "AS4809",
     badgeTone: "is-cn2",
-    stability: 95,
-    peakNote: "三网晚高峰抖动最低、跨洋拥塞控制最强",
-    pitfall: "核对是「三网双程 GIA」还是「仅电信单网回程 GIA」"
+    note: "留意 GIA、GT 的具体标注",
+    pitfall: "核对覆盖的运营商，以及承诺的是双向还是仅回程。"
   },
   {
     key: "9929",
     group: "cu",
-    tier: "T0 旗舰",
-    tierClass: "is-t0",
     name: "联通精品网 9929",
     asn: "AS9929 / CUII",
     badgeTone: "is-9929",
-    stability: 92,
-    peakNote: "联通高端国际骨干，欧美方向晚高峰表现极稳",
-    pitfall: "常见于美西与法兰克福双 ISP 住宅回程方案"
+    note: "优先核对目的地和回程入口",
+    pitfall: "商家可能只在部分机房使用 9929，核对所选区域。"
   },
   {
     key: "cmin2",
     group: "cm",
-    tier: "T0 旗舰",
-    tierClass: "is-t0",
     name: "移动精品网 CMIN2",
     asn: "AS58807",
     badgeTone: "is-cmin2",
-    stability: 91,
-    peakNote: "移动新一代高端专网，彻底改善移动宽带跨洋丢包",
-    pitfall: "区分高端 CMIN2 (AS58807) 与普通 CMI 直连 (AS58453)"
+    note: "核对线路名称和路由记录",
+    pitfall: "区分 CMIN2 与 CMI，查看实际经过的网络。"
   },
   {
     key: "4837",
     group: "cu",
-    tier: "T1 主力",
-    tierClass: "is-t1",
     name: "联通 4837 直连",
     asn: "AS4837",
     badgeTone: "is-4837",
-    stability: 76,
-    peakNote: "大带宽、高流量性价比之选，许多美西双 ISP 采用",
-    pitfall: "晚高峰带宽竞争大于 9929，需关注端口是独享还是共享峰值"
+    note: "留意直连范围和端口限制",
+    pitfall: "查看带宽是独享还是共享，确认晚高峰速度。"
   },
   {
     key: "iij_sb",
     group: "apac",
-    tier: "T1 亚太",
-    tierClass: "is-t1",
     name: "日本 软银 / IIJ",
     asn: "AS17676 / AS2497",
     badgeTone: "is-jp",
-    stability: 74,
-    peakNote: "联通直连软银低延迟，日本本土民宅常见 SoftBank 宿主",
-    pitfall: "部分南方电信直连晚高峰存在绕路或波动"
+    note: "分清日本本地接入与国际出口",
+    pitfall: "不同地区的去回程可能不同，用常用宽带实测。"
   },
   {
     key: "hinet",
     group: "apac",
-    tier: "T1 亚太",
-    tierClass: "is-t1",
     name: "台湾中华电信 HiNet",
     asn: "AS3462",
     badgeTone: "is-jp",
-    stability: 72,
-    peakNote: "台湾原生家宽标杆，流媒体与繁体业务解锁纯净度高",
-    pitfall: "大多为动态 IP 或共享 NAT 端口，买前务必确认交付形态"
+    note: "确认 IP 交付方式",
+    pitfall: "查看是否为动态 IP 或 NAT 共享端口。"
   },
   {
     key: "bgp",
     group: "apac",
-    tier: "T2 落地",
-    tierClass: "is-t2",
     name: "BGP 国际互联",
     asn: "NTT / Cogent / GTT",
     badgeTone: "is-bgp",
-    stability: 42,
-    peakNote: "海外互联带宽充沛、单价极低，适合做中转后端纯落地",
-    pitfall: "无内地直连保障，切勿当作直连主力机裸连使用"
+    note: "查看具体上游和目标地区",
+    pitfall: "BGP 标签无法保证直连，购买前查看实际路径。"
   }
 ];
 
@@ -112,7 +92,7 @@ const CHECKLIST_STEPS = [
     id: "chk-nat",
     step: "STEP 01 · 下单前",
     title: "确认「独立 IPv4」还是「NAT 共享端口」",
-    desc: "在本站套餐详情抽屉查看是否带有 NAT/共享 警告；动态共享端口无法绑定 80/443 且邻里风控互相牵连。",
+    desc: "在套餐详情里查看 NAT 和共享端口提示。需要建站时，先向商家确认 80、443 端口能否使用。",
     toolLabel: "开启排除 NAT 选机",
     toolAction: "guide-jump-nonat"
   },
@@ -120,7 +100,7 @@ const CHECKLIST_STEPS = [
     id: "chk-asn",
     step: "STEP 02 · 交付后",
     title: "在 bgp.tools 核验上游 ASN 宿主属性",
-    desc: "输入分配到的 IPv4，查看归属 ASN 是否为真实宽带运营商（如 AT&T AS7018 / Verizon AS701），而非机房 IDC。",
+    desc: "输入分配到的 IP，核对网络运营方与商家标注是否一致。再向商家确认实际接入方式。",
     toolLabel: "打开 bgp.tools ↗",
     toolHref: "https://bgp.tools/"
   },
@@ -128,7 +108,7 @@ const CHECKLIST_STEPS = [
     id: "chk-ipinfo",
     step: "STEP 03 · 交付后",
     title: "在 IPinfo 校验 asn.type 与 company.type 双字段",
-    desc: '只有 asn.type = "isp" 且 company.type = "isp" 同时成立，才属于严格意义上的「真双 ISP 住宅段」。',
+    desc: '核对网络与公司类型是否都标为 isp。这两个字段只能作为线索，还要核对实际接入和地址用途。',
     toolLabel: "打开 IPinfo.io ↗",
     toolHref: "https://ipinfo.io/"
   },
@@ -136,7 +116,7 @@ const CHECKLIST_STEPS = [
     id: "chk-mtr",
     step: "STEP 04 · 晚高峰",
     title: "20:30–23:00 实测三网回程路由与持续丢包",
-    desc: "在退换期内使用 ping.pe 或 NextTrace 跑三网回程，确认去回程均命中商家承诺的 4809 / 9929 / 58807 节点。",
+    desc: "在退换期内用自己的常用网络测试速度和延迟。分开查看去程与回程，核对商家承诺的线路。",
     toolLabel: "打开 ping.pe ↗",
     toolHref: "https://ping.pe/"
   }
@@ -144,7 +124,7 @@ const CHECKLIST_STEPS = [
 
 function countMatching(patch) {
   const list = props.store.plans.value;
-  if (!list.length) return null;
+  if (props.store.state.loadState !== "ready") return null;
   const f = { ...DEFAULT_FILTERS, status: "available", ...patch };
   let n = 0;
   for (const p of list) {
@@ -153,32 +133,37 @@ function countMatching(patch) {
   return n;
 }
 
+const snapshotLabel = computed(() => props.store.isStale.value ? "快照" : "当前");
+
+function inventoryCount(count) {
+  return props.store.isStale.value ? `快照 ${count} 款` : `${count} 款在售`;
+}
+
 const stats = computed(() => {
   const list = props.store.plans.value;
-  let homeTotal = 0;
-  let nativeDcTotal = 0;
+  let availableTotal = 0;
   let natTotal = 0;
   let snapTotal = 0;
   let orderOnlyTotal = 0;
   for (const p of list) {
     if (p.status !== "available") continue;
-    if (p._classify?.isResidential) homeTotal += 1;
-    else if (p._classify?.isNativeIp) nativeDcTotal += 1;
+    availableTotal += 1;
     if (p._classify?.isNat) natTotal += 1;
     if (p._isSnapshot) snapTotal += 1;
-    else if (!p._isExactStock) orderOnlyTotal += 1;
+    else if (p.evidenceLevel?.value === "official-order") orderOnlyTotal += 1;
   }
   const blockedCount = props.store.diagnostics.value.filter(
     (d) => d.status === "blocked" || d.status === "error"
   ).length;
 
   return {
-    usHomeCount: countMatching({ track: "home", region: "US", noNat: true }),
-    cn2Count: countMatching({ route: "cn2" }),
-    budgetCount: countMatching({ budget: "60", cycle: "monthly", fixedPriceOnly: true }),
-    exactCount: countMatching({ exactOnly: true }),
-    homeTotal,
-    nativeDcTotal,
+    availableTotal,
+    usHomeCount: countMatching(PRESETS["us-home-dedicated"]),
+    cn2Count: countMatching(PRESETS["cn2-opt"]),
+    budgetCount: countMatching(PRESETS["budget-monthly"]),
+    exactCount: countMatching(PRESETS["exact-stock"]),
+    homeTotal: countMatching({ track: "home" }),
+    nativeDcTotal: countMatching({ opt: "native", track: "vps" }),
     natTotal,
     snapTotal,
     orderOnlyTotal,
@@ -190,10 +175,11 @@ const visibleRoutes = computed(() => {
   const tab = props.store.state.guideRouteTab || "all";
   return ROUTE_LADDER.filter((r) => tab === "all" || r.group === tab).map((rt) => {
     const list = props.store.plans.value;
-    const liveCnt = list.length
+    const liveCnt = props.store.state.loadState === "ready"
       ? list.filter((p) => p.status === "available" && matchesRoute(p, rt.key)).length
       : null;
-    return { ...rt, liveCnt };
+    const share = stats.value.availableTotal ? (liveCnt / stats.value.availableTotal) * 100 : 0;
+    return { ...rt, liveCnt, share };
   });
 });
 
@@ -208,12 +194,12 @@ function jumpTerminal(patch) {
 </script>
 
 <template>
-  <section class="prov-deck guide-hero-deck" aria-label="选机避坑与交互核验工坊">
+  <section class="prov-deck guide-hero-deck" aria-label="选机与核验指南">
     <div class="prov-deck-top">
       <div class="prov-deck-heading">
-        <h1 class="radar-deck-title">选机避坑手册 · 真伪核验交互工坊</h1>
+        <h1 class="radar-deck-title">选机避坑手册</h1>
         <span class="prov-deck-sub">
-          用工程证据拆穿营销话术：从「真假双 ISP 隔离」「三网回程天梯」到「账单防套路熔断」一站自检
+          先按用途筛选，再核对 IP 归属、回程线路、库存和实际账单。
         </span>
       </div>
       <div style="display: flex; gap: 8px; align-items: center">
@@ -223,7 +209,6 @@ function jumpTerminal(patch) {
     </div>
   </section>
 
-  <!-- 1. 四大高频选机发射台 -->
   <div class="guide-presets" aria-label="高频业务场景一键直达">
     <button
       type="button"
@@ -236,11 +221,11 @@ function jumpTerminal(patch) {
       <div class="preset-card-head">
         <span class="badge-solid badge-solid-home">跨境社媒 / TikTok</span>
         <span v-if="stats.usHomeCount !== null" class="preset-live-cnt num">
-          {{ stats.usHomeCount }} 款可购 →
+          {{ inventoryCount(stats.usHomeCount) }} →
         </span>
       </div>
       <strong>美区真家宽（剔除 NAT）</strong>
-      <span>强制隔离机房假“原生 IP”，排除动态共享端口，直达美区本土住宅宿主。</span>
+      <span>查看标注美区住宅宽带的套餐，排除已识别的 NAT。下单前确认是否提供独立 IP。</span>
     </button>
 
     <button
@@ -254,7 +239,7 @@ function jumpTerminal(patch) {
       <div class="preset-card-head">
         <span class="badge-solid badge-solid-opt">低延迟建站 / 远程</span>
         <span v-if="stats.cn2Count !== null" class="preset-live-cnt num">
-          {{ stats.cn2Count }} 款可购 →
+          {{ inventoryCount(stats.cn2Count) }} →
         </span>
       </div>
       <strong>电信 CN2 回程线路</strong>
@@ -272,11 +257,11 @@ function jumpTerminal(patch) {
       <div class="preset-card-head">
         <span class="badge-solid badge-solid-landing">低成本月付试错</span>
         <span v-if="stats.budgetCount !== null" class="preset-live-cnt num">
-          {{ stats.budgetCount }} 款可购 →
+          {{ inventoryCount(stats.budgetCount) }} →
         </span>
       </div>
       <strong>≤ ￥60/月 明码固定月付</strong>
-      <span>剔除选配起步价与长周期绑定，基于有效 ECB 汇率锁定低门槛月付方案。</span>
+      <span>只看固定月付价格，排除选配起价和年付方案。汇率过期时仅比较人民币报价。</span>
     </button>
 
     <button
@@ -288,25 +273,24 @@ function jumpTerminal(patch) {
       @click="store.applyPreset('exact-stock')"
     >
       <div class="preset-card-head">
-        <span class="badge-solid badge-solid-native">最高库存确定性</span>
+        <span class="badge-solid badge-solid-native">查看库存数量</span>
         <span v-if="stats.exactCount !== null" class="preset-live-cnt num">
-          {{ stats.exactCount }} 款可购 →
+          {{ inventoryCount(stats.exactCount) }} →
         </span>
       </div>
-      <strong>官方明报精确余量现货</strong>
-      <span>只看官方接口/页面返回明确正整数库存（余 N）的方案，告别下单后缺货。</span>
+      <strong>已公开具体库存的套餐</strong>
+      <span>只展示采集时有明确余量的套餐。库存可能变动，下单前请到官网确认。</span>
     </button>
   </div>
 
-  <!-- 2. IP 宿主对比 + 4 步交互验真器 -->
   <div class="guide-bento-grid">
     <section class="guide-panel" style="--stagger-i: 4" aria-label="真家宽与机房原生IP本质对比">
       <div class="guide-panel-head">
         <div>
-          <span class="guide-step-kicker">ONTOLOGY ISOLATION</span>
+          <span class="guide-step-kicker">01 / IP 类型</span>
           <h2>一图分清「真家宽 · 双ISP」与「机房原生 IP」</h2>
         </div>
-        <span class="pill pill-home">风控核心分水岭</span>
+        <span class="pill pill-home">核对接入类型</span>
       </div>
 
       <div class="ip-spectrum-grid">
@@ -314,12 +298,12 @@ function jumpTerminal(patch) {
           <div class="ip-tier-top">
             <span class="badge-solid badge-solid-home">家宽·双ISP</span>
             <span class="mono num" style="font-size: 11px; color: var(--home-fg)">
-              在售 {{ stats.homeTotal }} 款
+              {{ store.state.loadState === "ready" ? inventoryCount(stats.homeTotal) : "—" }}
             </span>
           </div>
           <div class="ip-tier-asn mono">asn.type: <strong>isp</strong> + company: <strong>isp</strong></div>
           <p>
-            上游与归属均为真实宽带运营商（AT&amp;T / Verizon / Frontier / SoftBank / HiNet），社媒、支付风控信任度最高。
+            核对运营商、IP 归属和实际接入方式。即使两个字段均标为 isp，也不能单独证明住宅接入。
           </p>
           <ElButton
             size="small"
@@ -338,12 +322,12 @@ function jumpTerminal(patch) {
           <div class="ip-tier-top">
             <span class="badge-solid badge-solid-native">机房原生IP</span>
             <span class="mono num" style="font-size: 11px; color: var(--purple-fg)">
-              在售 {{ stats.nativeDcTotal }} 款
+              {{ store.state.loadState === "ready" ? inventoryCount(stats.nativeDcTotal) : "—" }}
             </span>
           </div>
           <div class="ip-tier-asn mono">asn.type: <strong>hosting</strong> (本地注册)</div>
           <p>
-            WHOIS 国籍与机房物理所在地一致，可解锁部分流媒体，但宿主仍是数据中心，<strong>绝不可混充住宅宽带</strong>。
+            机房 IP 的注册地区可以与机房所在地相同。<strong>原生 IP 不代表住宅接入。</strong>
           </p>
           <ElButton
             size="small"
@@ -361,12 +345,12 @@ function jumpTerminal(patch) {
           <div class="ip-tier-top">
             <span class="pill pill-warn">NAT 共享端口</span>
             <span class="mono num" style="font-size: 11px; color: var(--warn-fg)">
-              在售 {{ stats.natTotal }} 款
+              {{ store.state.loadState === "ready" ? inventoryCount(stats.natTotal) : "—" }}
             </span>
           </div>
           <div class="ip-tier-asn mono">1 个公网 IPv4 · 多户共享端口段</div>
           <p>
-            价格低廉（常见于 HiNet/日本民宅合租），适合轻量解锁中转，但无独立 80/443 端口且易受邻居牵连。
+            多位用户共用公网地址，可用端口由商家分配。需要对外提供服务时先核对端口范围。
           </p>
           <ElButton
             size="small"
@@ -382,18 +366,18 @@ function jumpTerminal(patch) {
       <div class="scene-fit-matrix" aria-label="主流业务场景IP宿主准入速查">
         <div class="scene-fit-row">
           <strong>TikTok 运营 / 跨境电商店铺</strong>
-          <span class="net-micro-tag is-home">必须真家宽·双ISP</span>
-          <span class="scene-fit-note">严查宿主 ASN，禁用机房段与共享端口</span>
+          <span class="net-micro-tag is-home">核实网络归属</span>
+          <span class="scene-fit-note">核对平台条款、IP 使用历史和共享情况</span>
         </div>
         <div class="scene-fit-row">
-          <strong>AI 工具解锁 / 流媒体日常观看</strong>
-          <span class="net-micro-tag is-native">家宽 / 机房原生均可</span>
-          <span class="scene-fit-note">关注 IP 归属国与 DNS 原生解锁纯净度</span>
+          <strong>在线工具 / 流媒体观看</strong>
+          <span class="net-micro-tag is-native">确认服务地区</span>
+          <span class="scene-fit-note">核对服务可用地区和常用网络下的体验</span>
         </div>
         <div class="scene-fit-row">
           <strong>建站 / API 网关 / 自建独立服务</strong>
-          <span class="net-micro-tag is-9929">必须独立 IPv4</span>
-          <span class="scene-fit-note">需独占 80/443 端口，务必排除 NAT</span>
+          <span class="net-micro-tag is-9929">核对入站端口</span>
+          <span class="scene-fit-note">确认能使用业务所需的端口和协议</span>
         </div>
         <div class="scene-fit-row">
           <strong>中转后端落地 / 大流量传输备份</strong>
@@ -406,7 +390,7 @@ function jumpTerminal(patch) {
     <section class="guide-panel" style="--stagger-i: 5" aria-label="交互式四步验真自检清单">
       <div class="guide-panel-head">
         <div>
-          <span class="guide-step-kicker">INTERACTIVE CHECKLIST</span>
+          <span class="guide-step-kicker">02 / 下单与交付</span>
           <h2 id="guide-checklist-heading">买前 &amp; 交付后 4 步验真自检表</h2>
         </div>
         <span
@@ -477,18 +461,17 @@ function jumpTerminal(patch) {
     </section>
   </div>
 
-  <!-- 3. 交互式三网回程等级天梯 -->
   <section
     class="guide-panel"
     style="--stagger-i: 6; margin-top: var(--sp-4)"
-    aria-label="回程骨干线路交互式天梯"
+    aria-label="按线路筛选套餐"
   >
     <div class="guide-panel-head">
       <div>
-        <span class="guide-step-kicker">BACKBONE TIER EXPLORER</span>
-        <h2>三网回程骨干等级天梯与实时现货直达</h2>
+        <span class="guide-step-kicker">03 / 线路选择</span>
+        <h2>按运营商查看线路与在售占比</h2>
       </div>
-      <div class="facet-wrap" role="group" aria-label="按运营商筛选线路天梯">
+      <div class="facet-wrap" role="group" aria-label="按运营商筛选线路">
         <button
           v-for="[val, lbl] in [
             ['all', '全部骨干'],
@@ -503,6 +486,7 @@ function jumpTerminal(patch) {
           :class="{ 'is-active': store.state.guideRouteTab === val }"
           data-action="set-guide-route-tab"
           :data-route-tab="val"
+          :aria-pressed="store.state.guideRouteTab === val"
           @click="store.setGuideRouteTab(val)"
         >
           {{ lbl }}
@@ -510,26 +494,26 @@ function jumpTerminal(patch) {
       </div>
     </div>
 
+    <p class="ladder-legend">在售占比按本次快照统计，一款套餐可标注多条线路。实际延迟和丢包率需单独测试。</p>
     <div class="route-ladder-list">
       <div v-for="rt in visibleRoutes" :key="rt.key" class="route-ladder-row">
         <div class="ladder-col-ident">
-          <span class="ladder-tier" :class="rt.tierClass">{{ rt.tier }}</span>
           <div>
             <div style="display: flex; align-items: center; gap: 6px">
               <strong>{{ rt.name }}</strong>
               <span class="net-micro-tag mono" :class="rt.badgeTone">{{ rt.asn }}</span>
             </div>
-            <div class="ladder-sub">{{ rt.peakNote }}</div>
+            <div class="ladder-sub">{{ rt.note }}</div>
           </div>
         </div>
 
-        <div class="ladder-col-meter" title="架构抗拥塞等级示意（非实测延迟跑分）">
+        <div class="ladder-col-meter" title="标注该线路的在售套餐数 / 全部在售套餐数">
           <div class="ladder-meter-lbl">
-            <span>晚高峰架构优先级</span>
-            <span class="mono">{{ rt.tier.split(" ")[0] }}</span>
+            <span>在售</span>
+            <span class="mono num">{{ rt.liveCnt === null ? "—" : `${rt.liveCnt} / ${stats.availableTotal}` }}</span>
           </div>
-          <div class="region-bar-track">
-            <span class="region-bar-fill" :style="{ width: `${rt.stability}%` }"></span>
+          <div class="region-bar-track" aria-hidden="true">
+            <span class="region-bar-fill" :style="{ width: rt.share + '%' }"></span>
           </div>
         </div>
 
@@ -548,20 +532,19 @@ function jumpTerminal(patch) {
             :data-route="rt.key"
             @click="jumpTerminal({ route: rt.key })"
           >
-            {{ rt.liveCnt !== null ? `看现货 (${rt.liveCnt}) →` : "筛选此线路 →" }}
+            筛选此线路 →
           </ElButton>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 4. 库存证据四级天梯 & 账单防套路 -->
   <div class="guide-bento-grid" style="margin-top: var(--sp-4)">
     <section class="guide-panel" style="--stagger-i: 7" aria-label="库存证据可信度四级天梯">
       <div class="guide-panel-head">
         <div>
-          <span class="guide-step-kicker">EVIDENCE TRUST LADDER</span>
-          <h2>库存证据四级可信度分级（拒绝假有货）</h2>
+          <span class="guide-step-kicker">04 / 库存来源</span>
+          <h2>读懂库存信息的四种来源</h2>
         </div>
         <span class="pill pill-ok">20 分钟级源站巡检</span>
       </div>
@@ -569,14 +552,14 @@ function jumpTerminal(patch) {
       <div class="pricing-anatomy-list">
         <div class="anatomy-row is-good">
           <div class="anatomy-quote">
-            <span class="pill pill-ok num">● 余 8 · 精确现货</span>
+            <span class="pill pill-ok num">● 已报余量</span>
             <span class="mono num" style="font-size: 11px; color: var(--ok-fg)">
-              当前 {{ stats.exactCount ?? "-" }} 款
+              {{ snapshotLabel }} {{ store.state.loadState === "ready" ? stats.exactCount : "—" }} 款
             </span>
           </div>
           <div class="anatomy-desc">
             <strong>L1 最高置信 · 官方明报余量</strong>
-            <span>官方公开页或账单接口直接返回明确正整数库存，下单确定性最高。</span>
+            <span>采集时官方页面或接口提供了明确的剩余台数。</span>
           </div>
         </div>
 
@@ -584,7 +567,7 @@ function jumpTerminal(patch) {
           <div class="anatomy-quote">
             <span class="pill pill-vps">● 可订购入口</span>
             <span class="mono num" style="font-size: 11px; color: var(--vps-fg)">
-              当前 {{ stats.orderOnlyTotal }} 款
+              {{ snapshotLabel }} {{ store.state.loadState === "ready" ? stats.orderOnlyTotal : "—" }} 款
             </span>
           </div>
           <div class="anatomy-desc">
@@ -597,12 +580,12 @@ function jumpTerminal(patch) {
           <div class="anatomy-quote">
             <span class="pill pill-warn">快照有货</span>
             <span class="mono num" style="font-size: 11px; color: var(--warn-fg)">
-              当前 {{ stats.snapTotal }} 款
+              {{ snapshotLabel }} {{ store.state.loadState === "ready" ? stats.snapTotal : "—" }} 款
             </span>
           </div>
           <div class="anatomy-desc">
-            <strong>L3 第三方公开快照回退（高风险提醒）</strong>
-            <span>源站开启挑战盾时回退公开 Reader 快照，强制高亮提示前往官网复核。</span>
+            <strong>L3 公开快照 · 需复核</strong>
+            <span>无法直连时展示带时间的公开快照，当前库存需到官网核实。</span>
           </div>
         </div>
 
@@ -610,12 +593,12 @@ function jumpTerminal(patch) {
           <div class="anatomy-quote">
             <span class="pill pill-danger">✕ 直连受阻</span>
             <span class="mono num" style="font-size: 11px; color: var(--danger-fg)">
-              隔离 {{ stats.blockedCount }} 条
+              隔离 {{ store.state.loadState === "ready" ? stats.blockedCount : "—" }} 条
             </span>
           </div>
           <div class="anatomy-desc">
-            <strong>L4 异常诊断独立隔离（绝不混充缺货）</strong>
-            <span>WAF 拦截全部收纳于「商家名录」附原始 HTTP 尝试记录；超 30 分钟自动弹出陈旧预警。</span>
+            <strong>L4 访问受阻 · 库存未知</strong>
+            <span>商家名录保留采集异常记录。访问受阻时无法确认库存，不能据此判断已售罄。</span>
           </div>
         </div>
       </div>
@@ -624,26 +607,26 @@ function jumpTerminal(patch) {
     <section class="guide-panel" style="--stagger-i: 8" aria-label="账单防套路与ECB汇率红线">
       <div class="guide-panel-head">
         <div>
-          <span class="guide-step-kicker">HONEST PRICING ANATOMY</span>
-          <h2>价格防套路拆解与 7 天 ECB 汇率熔断</h2>
+          <span class="guide-step-kicker">05 / 计费规则</span>
+          <h2>如何比较账单与月均价格</h2>
         </div>
       </div>
 
       <div class="pricing-anatomy-list">
         <div class="anatomy-row is-good">
           <div class="anatomy-quote">
-            <span class="mono" style="font-weight: 800; color: var(--price-main)">$72/年</span>
-            <span class="mono" style="font-size: 11px; color: var(--price-cny)">折合 ￥42.0/月</span>
+            <span class="mono" style="font-weight: 800; color: var(--price-main)">年付总额 ÷ 12</span>
+            <span class="mono" style="font-size: 11px; color: var(--price-cny)">每月平均成本</span>
           </div>
           <div class="anatomy-desc">
-            <strong>原币种账单置顶 + 明码自然月折算</strong>
-            <span>保留官方实际结算周期与原金额（绝不把年付伪装成月付低价），下方基于欧洲央行（ECB）汇率单列月均比价参考。</span>
+            <strong>先看实际账单，再看月均参考</strong>
+            <span>首行是原币种和实际付款周期。年付需要一次缴清，折合月均仅供比价。</span>
           </div>
         </div>
 
         <div class="anatomy-row is-warn">
           <div class="anatomy-quote">
-            <span class="mono" style="font-weight: 800; color: var(--ink-primary)">$9.99/月起</span>
+            <span class="mono" style="font-weight: 800; color: var(--ink-primary)">选配报价</span>
             <span class="pill pill-warn">起步价 · 停算</span>
           </div>
           <div class="anatomy-desc">
@@ -684,9 +667,9 @@ function jumpTerminal(patch) {
             </span>
           </div>
           <div class="anatomy-desc">
-            <strong>店铺（7 维）与商品亮点（8 维）分口径严格核验（绝不瞎给标签）</strong>
+            <strong>商家标签和套餐亮点分别计算</strong>
             <span>
-              店铺「热门」「老牌」按真实品牌资历核定，「家宽」「优线」「高配」「性价比」「低价」按实时非 NAT 现货占比核验；商品「爆款」「便宜量大」「年付惠」「性价比」「家宽直连」「高配」「紧俏」「低价」逐项校验真实核数、内存、端口带宽与流量底线，彻底剔除 1C/1G 假高配、10–30M 小水管、玩具容器与高价大切片。
+              商家标签综合品牌资料和在售目录，套餐亮点按具体配置、价格与库存判断。请在套餐详情中核对实际资源和限制。
             </span>
           </div>
         </div>
@@ -694,8 +677,8 @@ function jumpTerminal(patch) {
 
       <div class="dossier-cta-strip">
         <div>
-          <strong>站长一手实测档案库（诚实草稿标注，零虚构跑分）</strong>
-          <span>共享同一套实时监控快照水合引擎</span>
+          <strong>查看商家实测档案</strong>
+          <span>进入档案查看测试状态、套餐和库存来源。</span>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap">
           <a class="btn btn-xs btn-primary" href="reviews/aaitr.html">AaITR 住宅实测 →</a>

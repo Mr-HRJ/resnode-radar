@@ -14,7 +14,7 @@ import {
   safeUrl
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
-import { resolveGoHref } from "../../utils/plan-presenters.js";
+import { needsOrderCheck, resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -66,6 +66,10 @@ const affMeta = computed(() =>
     ? getAffiliateMeta(plan.value._providerId || plan.value.providerId)
     : { hasPromo: false, promoCode: "", promoLabel: "" }
 );
+const checkOrder = computed(() =>
+  needsOrderCheck(plan.value, props.store.nowMs.value, props.store.isStale.value)
+);
+
 const orderHref = computed(() => {
   if (!plan.value) return "";
   const raw = safeUrl(plan.value.orderUrl);
@@ -272,7 +276,10 @@ function eventPill(ev) {
               <span v-if="plan._classify.isNat" class="pill pill-warn">NAT / 共享</span>
               <span v-else class="pill">IP 独享性未核验</span>
 
-              <span v-if="plan.status === 'available'" class="pill pill-ok">
+              <span v-if="plan.status === 'available' && checkOrder" class="pill pill-warn">
+                {{ plan._isExactStock ? `快照余 ${plan.stockCount} · 待核验` : "库存待核验" }}
+              </span>
+              <span v-else-if="plan.status === 'available'" class="pill pill-ok">
                 {{
                   plan._isExactStock
                     ? `精确库存 ${plan.stockCount}`
@@ -421,7 +428,7 @@ function eventPill(ev) {
             target="_blank"
             rel="sponsored nofollow noopener noreferrer"
           >
-            前往官方订购页 ↗
+            {{ checkOrder ? "前往官网核验" : "前往官方订购页" }} ↗
           </a>
           <ElButton v-else class="radar-el-btn" style="flex: 1" disabled>
             无官方直达订购链接

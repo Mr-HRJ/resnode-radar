@@ -26,7 +26,6 @@ export const PRESETS = Object.freeze({
   }),
   "budget-monthly": Object.freeze({
     ...DEFAULT_FILTERS,
-    budget: "0-50",
     maxPrice: "60",
     cycle: "monthly",
     fixedPriceOnly: true,
@@ -65,6 +64,7 @@ export const PRESETS = Object.freeze({
 });
 
 export const DEFAULT_RADAR_FILTERS = Object.freeze({
+  page: 1,
   type: "all",
   window: "7d",
   region: "all",
@@ -73,12 +73,19 @@ export const DEFAULT_RADAR_FILTERS = Object.freeze({
 });
 
 export const DEFAULT_PROVIDER_FILTERS = Object.freeze({
+  page: 1,
   q: "",
   region: "all",
   feature: "all",
   tag: "all",
   health: "all"
 });
+
+function parsePage(value) {
+  if (!/^[1-9]\d*$/.test(value)) return 1;
+  const page = Number(value);
+  return Number.isSafeInteger(page) ? page : 1;
+}
 
 export function parseUrlState(
   href = globalThis.window?.location?.href || "https://resnode-radar.local/"
@@ -105,7 +112,10 @@ export function parseUrlState(
     dealRaw === "all" || dealRaw === "any" || PLAN_TAG_ORDER.includes(dealRaw) ? dealRaw : "all";
 
   const rawBudget = p.get("budget") || "all";
-  const budget = rawBudget === "le25" ? "0-25" : rawBudget;
+  // Legacy links predate the current price bands. Keep custom input authoritative.
+  const legacyMax = rawBudget === "le25" || rawBudget === "0-25" ? "25" : rawBudget === "0-50" ? "50" : "";
+  const minPrice = p.get("minP") || "";
+  const maxPrice = p.get("maxP") || (minPrice ? "" : legacyMax);
 
   const filters = {
     track,
@@ -124,9 +134,9 @@ export function parseUrlState(
     disk: p.get("disk") || "all",
     bandwidth: p.get("bw") || "all",
     traffic: p.get("traffic") || "all",
-    budget,
-    minPrice: p.get("minP") || "",
-    maxPrice: p.get("maxP") || "",
+    budget: minPrice || maxPrice ? "all" : rawBudget,
+    minPrice,
+    maxPrice,
     cycle: p.get("cycle") || "all",
     provider: p.get("provider") || "all",
     q: p.get("q") || "",
@@ -136,6 +146,7 @@ export function parseUrlState(
   const layout = p.get("layout") === "grid" ? "grid" : "table";
 
   const radar = {
+    page: parsePage(p.get("radarPage")),
     type: ["all", "restock", "soldout", "price"].includes(p.get("radarType"))
       ? p.get("radarType")
       : "all",
@@ -147,6 +158,7 @@ export function parseUrlState(
 
   const provTagRaw = p.get("provTag") || "all";
   const providersFilter = {
+    page: parsePage(p.get("provPage")),
     q: p.get("provQ") || "",
     region: p.get("provRegion") || "all",
     feature: p.get("provFeature") || "all",
@@ -220,6 +232,7 @@ export function serializeUrlState(
   if (f.sort && f.sort !== DEFAULT_FILTERS.sort) p.set("sort", f.sort);
 
   const r = state.radar || DEFAULT_RADAR_FILTERS;
+  if (r.page > 1) p.set("radarPage", String(r.page));
   if (r.type !== "all") p.set("radarType", r.type);
   if (r.window !== "7d") p.set("radarWin", r.window);
   if (r.region !== "all") p.set("radarRegion", r.region);
@@ -227,6 +240,7 @@ export function serializeUrlState(
   if (r.q && r.q.trim()) p.set("radarQ", r.q.trim());
 
   const pv = state.providersFilter || DEFAULT_PROVIDER_FILTERS;
+  if (pv.page > 1) p.set("provPage", String(pv.page));
   if (pv.q && pv.q.trim()) p.set("provQ", pv.q.trim());
   if (pv.region !== "all") p.set("provRegion", pv.region);
   if (pv.feature !== "all") p.set("provFeature", pv.feature);

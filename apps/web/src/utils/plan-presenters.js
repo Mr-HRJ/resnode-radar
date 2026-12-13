@@ -1,4 +1,4 @@
-import { buildGoUrl, plain, providerInitial } from "@resnode-radar/contracts";
+import { buildGoUrl, formatEventDelta, monitorFreshness, plain, providerInitial } from "@resnode-radar/contracts";
 
 /**
  * Computes the base-aware `/go` route prefix from `<meta name="radar-base">` and the current URL.
@@ -249,4 +249,63 @@ export function smartBrandMonogram(provider) {
 
 export function isInviteRequiredPlan(plan) {
   return Boolean(plan?.raw?.inviteRequired || /邀请码/.test(plain(plan?.statusLabel)));
+}
+
+export function isPlanEvidenceStale(plan, nowMs) {
+  if (!plan) return false;
+  if (
+    plan._isSnapshot ||
+    plan.evidenceLevel?.value === "snapshot" ||
+    plan.evidenceLevel?.value === "unverified"
+  ) {
+    return true;
+  }
+  const verification =
+    plan.verification && typeof plan.verification === "object" ? plan.verification : null;
+  if (verification) {
+    if (verification.state && verification.state !== "verified") return true;
+    if ("verifiedAt" in verification) {
+      if (!verification.verifiedAt) return true;
+      return Boolean(monitorFreshness(verification.verifiedAt, nowMs).stale);
+    }
+  }
+  const ts = plan.fetchedAt;
+  if (ts && monitorFreshness(ts, nowMs).stale) return true;
+  return false;
+}
+
+export function needsOrderCheck(plan, nowMs, snapshotStale) {
+  return !plan || plan.status !== "available" || snapshotStale ||
+    isInviteRequiredPlan(plan) || isPlanEvidenceStale(plan, nowMs);
+}
+
+export function resolveDealBadge(plan, activeDeal) {
+  const tags = plan?._planTags || [];
+  if (!tags.length) return null;
+  const filtered = activeDeal && activeDeal !== "all" && activeDeal !== "any";
+  const chosen = (filtered && tags.find((tag) => tag.key === activeDeal)) || plan._primaryPlanTag;
+  if (!chosen) return null;
+  const reason = tags.length === 1
+    ? chosen.reason
+    : tags.map((tag) => `【${tag.shortLabel}】${tag.reason}`).join("；");
+  return { tag: { ...chosen, reason }, isActiveFilter: Boolean(filtered && chosen.key === activeDeal) };
+}
+
+export function recentPlanEvent(plan, nowMs) {
+  const ev = plan._latestEvent;
+  if (!ev) return null;
+  const age = nowMs - Date.parse(ev.at);
+  if (!Number.isFinite(age) || age < 0 || age > 72 * 3600 * 1000) return null;
+  if (ev.type === "restock" && plan.status === "available") {
+    return { cls: "tag-badge is-restock", title: "近 72h 观测到补货上架", text: "补货" };
+  }
+  if (ev.type !== "price") return null;
+  const delta = formatEventDelta(ev);
+  if (delta?.direction === "down") {
+    return { cls: "pill pill-ok num", title: "近 72h 降价", text: `↓ ${delta.label}` };
+  }
+  if (delta?.direction === "up") {
+    return { cls: "pill pill-danger num", title: "近 72h 涨价", text: `↑ ${delta.label}` };
+  }
+  return null;
 }

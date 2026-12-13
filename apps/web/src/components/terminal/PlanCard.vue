@@ -3,15 +3,17 @@ import { computed } from "vue";
 import { ElButton, ElIcon } from "element-plus";
 import { Star, StarFilled, Switch } from "@element-plus/icons-vue";
 import {
-  formatEventDelta,
   getAffiliateMeta,
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
+import PlanStock from "./PlanStock.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import {
   buildPriceMeta,
-  isInviteRequiredPlan,
+  needsOrderCheck,
+  recentPlanEvent,
+  resolveDealBadge,
   renderSpecsParts,
   resolveGoHref,
   roleSolidBadgeClass,
@@ -26,10 +28,6 @@ const props = defineProps({
   store: {
     type: Object,
     required: true
-  },
-  rowIndex: {
-    type: Number,
-    default: 0
   }
 });
 
@@ -51,48 +49,11 @@ const orderHref = computed(() => {
   });
 });
 
-const dealBadge = computed(() => {
-  const tags = props.plan?._planTags || [];
-  if (tags.length === 0) return null;
-  const activeDeal = props.store.state.filters?.deal;
-  const isFiltered = Boolean(activeDeal && activeDeal !== "all" && activeDeal !== "any");
-  const chosen = isFiltered
-    ? tags.find((t) => t.key === activeDeal) || props.plan._primaryPlanTag
-    : props.plan._primaryPlanTag;
-  if (!chosen) return null;
-  const reason =
-    tags.length > 1
-      ? tags.map((t) => `【${t.shortLabel}】${t.reason}`).join("；")
-      : chosen.reason;
-  return {
-    tag: { ...chosen, reason },
-    isActiveFilter: isFiltered && chosen.key === activeDeal
-  };
-});
-
-const hasRestockLead = computed(() => {
-  if (props.plan.status !== "available") return false;
-  const ev = props.plan._latestEvent;
-  return Boolean(
-    ev &&
-      ev.type === "restock" &&
-      props.store.nowMs.value - (Date.parse(ev.at) || 0) <= 72 * 3600 * 1000
-  );
-});
-
-const eventSpark = computed(() => {
-  const ev = props.plan._latestEvent;
-  if (!ev || ev.type !== "price") return null;
-  if (props.store.nowMs.value - (Date.parse(ev.at) || 0) > 72 * 3600 * 1000) return null;
-  const delta = formatEventDelta(ev);
-  if (delta?.direction === "down") {
-    return { cls: "pill pill-ok num", title: "近 72h 降价", text: `↓ ${delta.label}` };
-  }
-  if (delta?.direction === "up") {
-    return { cls: "pill pill-danger num", title: "近 72h 涨价", text: `↑ ${delta.label}` };
-  }
-  return null;
-});
+const dealBadge = computed(() => resolveDealBadge(props.plan, props.store.state.filters.deal));
+const eventSpark = computed(() => recentPlanEvent(props.plan, props.store.nowMs.value));
+const checkOrder = computed(() =>
+  needsOrderCheck(props.plan, props.store.nowMs.value, props.store.isStale.value)
+);
 
 const regionLabel = computed(() => {
   const loc = props.plan._location;
@@ -125,7 +86,6 @@ function handleCardClick(event) {
       'is-inspected': isInspected,
       'is-soldout': isSoldout
     }"
-    :style="{ '--stagger-i': Math.min(rowIndex, 14) }"
     data-action="inspect-plan"
     :data-product-id="plan.id"
     @click="handleCardClick"
@@ -139,11 +99,7 @@ function handleCardClick(event) {
           :is-active-filter="dealBadge.isActiveFilter"
           @select="store.toggleDealFilter($event)"
         />
-        <span v-if="hasRestockLead" class="tag-badge is-restock" title="近 72h 观测到补货上架">
-          补货
-        </span>
         <strong :title="plan._providerName">{{ plan._providerName }}</strong>
-        <span class="vendor-dot" aria-hidden="true">·</span>
         <span
           class="region-tag"
           :title="regionLabel.pending ? undefined : regionLabel.title"
@@ -153,53 +109,7 @@ function handleCardClick(event) {
         </span>
       </div>
 
-      <div class="stock-stack">
-        <template v-if="plan.status === 'available'">
-          <template v-if="plan._isExactStock">
-            <span
-              class="pill pill-ok num"
-              :class="{ 'pill-low-stock': plan.stockCount <= 5 }"
-            >
-              <span
-                class="radar-ping-dot"
-                style="width: 6px; height: 6px"
-                aria-hidden="true"
-              ></span>
-              余 {{ plan.stockCount }}
-            </span>
-            <span class="stock-sub" style="color: var(--ok-fg); font-weight: 600">
-              {{ plan.stockCount <= 5 ? "紧俏现货" : "精确现货" }}
-            </span>
-          </template>
-          <template v-else-if="plan._isSnapshot">
-            <span class="pill pill-warn">快照有货</span>
-            <span class="stock-sub">第三方快照</span>
-          </template>
-          <template v-else>
-            <span class="pill pill-ok">
-              <span
-                class="radar-ping-dot"
-                style="width: 6px; height: 6px"
-                aria-hidden="true"
-              ></span>
-              可订购
-            </span>
-            <span class="stock-sub">官方入口 · 未报数</span>
-          </template>
-        </template>
-        <template v-else-if="plan.status === 'unavailable'">
-          <span class="pill pill-danger">缺货售罄</span>
-          <span class="stock-sub">暂不可购</span>
-        </template>
-        <template v-else-if="isInviteRequiredPlan(plan)">
-          <span class="pill pill-warn">需邀请码</span>
-          <span class="stock-sub">非公开可购</span>
-        </template>
-        <template v-else>
-          <span class="pill pill-neutral pill-outline">状态未标</span>
-          <span class="stock-sub">需进官网核验</span>
-        </template>
-      </div>
+      <PlanStock :plan="plan" :needs-check="checkOrder" />
     </div>
 
     <button
@@ -318,13 +228,14 @@ function handleCardClick(event) {
         <a
           v-if="orderHref"
           class="btn-buy-cta"
-          style="height: 30px; padding: 0 12px"
+          :class="{ 'is-verify': checkOrder }"
+          :aria-label="`${checkOrder ? '去官网核验' : '前往官方订购页'}：${plain(plan.name)}`"
           :href="orderHref"
           target="_blank"
           rel="sponsored nofollow noopener noreferrer"
           @click.stop
         >
-          直达购买 ↗
+          {{ checkOrder ? "官网核验" : "直达购买" }} ↗
         </a>
         <ElButton
           v-else

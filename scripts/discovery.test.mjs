@@ -5,6 +5,7 @@ import { providers } from "../providers.js";
 import { loadSaved, saveSaved, savedKey } from "../saved.js";
 import {
   DEFAULT_FILTERS,
+  PRESETS,
   ROUTE_OPTIONS,
   classifyProduct,
   computeFacetCounts,
@@ -32,6 +33,60 @@ import {
 } from "@resnode-radar/contracts";
 
 const unknown = { cpu: "未标明", memory: "未标明", disk: "未标明", bandwidth: "未标明", traffic: "未标明" };
+
+test("deep links keep valid event and provider pages, omitting the first or an invalid page", () => {
+  const state = parseUrlState("/?view=providers&radarPage=4&provPage=2&provSort=price-asc");
+  const restored = parseUrlState(serializeUrlState(state));
+  assert.equal(restored.radar.page, 4);
+  assert.equal(restored.providersFilter.page, 2);
+  assert.equal(restored.providersSort, "price-asc");
+  for (const value of ["0", "-2", "1", "1.5", "2e4", "abc", "9999999999999999999"]) {
+    const parsed = parseUrlState(`/?radarPage=${value}&provPage=${value}`);
+    assert.equal(parsed.radar.page, 1);
+    assert.equal(parsed.providersFilter.page, 1);
+    assert.doesNotMatch(serializeUrlState(parsed), /radarPage|provPage/);
+  }
+});
+
+test("legacy budgets retain their actual ceiling and custom prices override obsolete presets", () => {
+  for (const [query, limit] of [["budget=le25", 25], ["budget=0-25", 25], ["budget=0-50", 50], ["budget=0-50&maxP=60", 60]]) {
+    const parsed = parseUrlState(`/?${query}`);
+    const reloaded = parseUrlState(serializeUrlState(parsed));
+    for (const { filters } of [parsed, reloaded]) {
+      const plan = normalizeProduct({ name: "Plan", status: "available", price: `¥${limit}/月`, priceValue: limit, currency: "CNY" }, 0);
+      assert.equal(matchesFilters(plan, filters), true, query);
+      plan._pricing.cnyMonthly = limit + 0.01;
+      assert.equal(matchesFilters(plan, filters), false, query);
+      assert.equal(filters.budget, "all");
+      assert.equal(filters.maxPrice, String(limit));
+    }
+  }
+  assert.equal(PRESETS["budget-monthly"].budget, "all");
+  assert.equal(PRESETS["budget-monthly"].maxPrice, "60");
+});
+
+test("each facet ignores only its own filter, including saved, search and multi-route combinations", () => {
+  const plans = [
+    ["bwh", "荷兰", "CN2 GIA / 9929 / CMIN2", "available"],
+    ["lisahost", "日本", "双 ISP 住宅 CN2 GIA", "available"],
+    ["dmit", "美国", "BGP", "unavailable"],
+    ["misaka", "美国", "BGP", "available"]
+  ].map(([providerId, region, route, status], i) =>
+    normalizeProduct({ id: `p${i}`, name: `Basic ${providerId}`, providerId, category: "vps", region, route, status }, i)
+  );
+  const saved = new Set(plans.slice(0, 2).map((p) => p._key));
+  for (const patch of [{}, { track: "home" }, { status: "all", region: "US" }, { route: "cn2", savedOnly: true, q: "basic  GIA" }, { track: "vps", provider: "lisahost" }, { deal: "any", route: "9929" }]) {
+    const f = { ...DEFAULT_FILTERS, ...patch };
+    const counts = computeFacetCounts(plans, f, saved);
+    for (const [key, bucket] of [["track", new Map(Object.entries(counts.tracks))], ["route", counts.routes], ["region", counts.regions], ["deal", counts.deals], ["provider", counts.providerCounts]]) {
+      const choices = key === "provider" ? plans.map((p) => p._providerId) : bucket.keys();
+      for (const value of choices) {
+        const expected = plans.filter((p) => matchesFilters(p, { ...f, [key]: value }, saved)).length;
+        assert.equal(bucket.get(value) || 0, expected, `${key}=${value} with ${JSON.stringify(patch)}`);
+      }
+    }
+  }
+});
 
 test("route choices classify declared multi-carrier routes and exclude response evidence", () => {
   assert.deepEqual(ROUTE_OPTIONS.map(({ value }) => value), ["all", "cn2", "9929", "cmin2", "4837", "iij_sb", "hinet", "bgp", "other"]);

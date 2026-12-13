@@ -23,9 +23,8 @@ const props = defineProps({
 });
 
 const canvasRef = ref(null);
+const listRef = ref(null);
 const viewportWidth = ref(globalThis.window?.innerWidth || 1280);
-const isCanvasRefreshing = ref(false);
-let resizeTimer = null;
 
 function onWindowResize() {
   viewportWidth.value = globalThis.window?.innerWidth || 1280;
@@ -38,7 +37,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   globalThis.window?.removeEventListener?.("resize", onWindowResize);
-  if (resizeTimer) clearTimeout(resizeTimer);
 });
 
 const matchedPlans = computed(() => props.store.filteredTerminalPlans.value);
@@ -46,8 +44,8 @@ const matchedPlans = computed(() => props.store.filteredTerminalPlans.value);
 const facets = computed(() =>
   computeFacetCounts(
     props.store.plans.value,
-    props.store.state.filters,
-    props.store.state.savedKeys
+    props.store.terminalCriteria.value,
+    props.store.state.filters.savedOnly ? props.store.state.savedKeys : undefined
   )
 );
 
@@ -77,7 +75,7 @@ const pendingProviderEmpty = computed(() => {
 });
 
 const zeroDiag = computed(() => {
-  if (matchedPlans.value.length > 0 || pendingProviderEmpty.value) return null;
+  if (matchedPlans.value.length > 0 || pendingProviderEmpty.value || emptyWatchlist.value) return null;
   return diagnoseZeroResults(
     props.store.plans.value,
     props.store.state.filters,
@@ -85,37 +83,39 @@ const zeroDiag = computed(() => {
   );
 });
 
+const emptyWatchlist = computed(() =>
+  props.store.state.filters.savedOnly && props.store.state.savedKeys.size === 0
+);
+
 function terminalViewportTop() {
   const headerEl = globalThis.document?.querySelector?.("[data-app-header]");
   return Math.max(0, headerEl?.getBoundingClientRect?.().bottom || 0) + 8;
 }
 
+function scrollToResults() {
+  if (listRef.value) listRef.value.scrollToStart(terminalViewportTop());
+  else canvasRef.value?.scrollIntoView?.({ block: "start", behavior: "instant" });
+}
+
+function skipToResults() {
+  scrollToResults();
+  canvasRef.value?.querySelector("button:not(:disabled), a[href]")?.focus({ preventScroll: true });
+}
+
 watch(
-  () => [props.store.state.layout, JSON.stringify(props.store.state.filters)],
+  () => [props.store.state.layout, props.store.terminalCriteria.value, props.store.state.filters.sort],
   async () => {
     if (props.store.state.loadState !== "ready") return;
-    isCanvasRefreshing.value = true;
     const beforeTop = canvasRef.value?.getBoundingClientRect?.().top;
-    const viewportTop = terminalViewportTop();
+    if (!Number.isFinite(beforeTop) || beforeTop >= terminalViewportTop()) return;
     await nextTick();
-    if (Number.isFinite(beforeTop) && beforeTop < viewportTop) {
-      const afterTop = canvasRef.value?.getBoundingClientRect?.().top;
-      if (Number.isFinite(afterTop)) {
-        globalThis.window?.scrollBy?.({
-          top: afterTop - viewportTop,
-          behavior: "instant"
-        });
-      }
-    }
-    if (resizeTimer) clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      isCanvasRefreshing.value = false;
-    }, 240);
+    scrollToResults();
   }
 );
 </script>
 
 <template>
+  <h1 class="sr-only">VPS 现货选机与价格对比</h1>
   <!-- Loading skeleton -->
   <div v-if="store.state.loadState === 'loading'" class="terminal-shell">
     <div
@@ -164,7 +164,7 @@ watch(
     role="alert"
   >
     <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-      <span class="pill pill-danger">诚实降级 · 拒绝模拟数据</span>
+      <span class="pill pill-danger">暂时无法获取库存</span>
       <span v-if="store.state.errorDetail?.status" class="pill pill-danger mono">
         HTTP {{ store.state.errorDetail.status }}
       </span>
@@ -173,8 +173,8 @@ watch(
       {{ store.state.errorDetail?.message || "库存快照加载失败" }}
     </h2>
     <p class="empty-state-desc">
-      错误详情：<code class="mono">{{ store.state.errorDetail?.detail || "Unknown fetch failure" }}</code>。
-      根据 VPS雷达 (vpsld) 数据诚实性原则，当上游 <code>data/products.json</code> 不可达时绝不回退或编造任何本地假库存。
+      请检查网络后重试。读取成功前无法确认套餐的价格和余量。
+      <code v-if="store.state.errorDetail?.detail" class="mono">{{ store.state.errorDetail.detail }}</code>
     </p>
     <div style="display: flex; gap: 8px; flex-wrap: wrap">
       <ElButton
@@ -198,8 +198,11 @@ watch(
 
   <!-- Ready Terminal Workbench -->
   <div v-else class="terminal-shell">
+    <a class="skip-link" href="#terminal-results" @click.prevent="skipToResults">跳到匹配套餐</a>
     <LiveTickerRibbon
-      :events="store.events.value"
+      :events="store.recentEvents.value"
+      :stale="store.isStale.value"
+      :paused="store.state.eventMotionPaused"
       :matched-plans="matchedPlans"
       :active-filter-count="activeFilterCount"
       @inspect="store.openInspector($event)"
@@ -218,12 +221,21 @@ watch(
     <div
       ref="canvasRef"
       class="terminal-canvas"
-      :class="{ 'is-refreshing': isCanvasRefreshing }"
+      id="terminal-results"
       data-terminal-canvas
     >
+      <section v-if="emptyWatchlist" class="empty-state-card" data-zero-results>
+        <ElEmpty :image-size="64" description="还没有收藏套餐。点击套餐旁的星标，即可在本机保存。">
+          <ElButton class="radar-el-btn" type="primary" data-action="exit-saved-only"
+            @click="store.updateFilters({ savedOnly: false })">
+            返回选机列表
+          </ElButton>
+        </ElEmpty>
+      </section>
+
       <!-- Pending provider empty state -->
       <section
-        v-if="pendingProviderEmpty"
+        v-else-if="pendingProviderEmpty"
         class="empty-state-card"
         data-zero-results
       >
@@ -285,15 +297,15 @@ watch(
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center">
                 <span class="pill pill-warn">0 匹配结果</span>
                 <span style="font-size: var(--text-xs); color: var(--ink-muted)">
-                  当前生效 {{ zeroDiag.activeCount }} 项筛选条件存在互斥
+                  {{ zeroDiag.activeCount ? `已选 ${zeroDiag.activeCount} 项条件` : "当前库存快照" }}
                 </span>
               </div>
-              <h2 class="empty-state-title" style="margin: 0">当前配置组合下暂无匹配套餐</h2>
+              <h2 class="empty-state-title" style="margin: 0">没有符合条件的套餐</h2>
               <p class="empty-state-desc" style="margin: 0">
                 {{
                   zeroDiag.suggestions.length
-                    ? "系统已自动定位冲突条件，点击下方任意按钮即可一键放宽对应维度："
-                    : "当前多维配置约束叠加过严，建议直接重置筛选条件重新选择。"
+                    ? "调整下方任一条件，即可查看对应的套餐。"
+                    : "试试其他关键词、放宽库存范围，或查看商家名录中的采集状态。"
                 }}
               </p>
             </div>
@@ -339,6 +351,7 @@ watch(
       <!-- Virtualized Table / Grid -->
       <template v-else>
         <VirtualPlanTable
+          ref="listRef"
           :items="matchedPlans"
           :store="store"
           :is-table-mode="isTableMode"

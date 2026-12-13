@@ -4,16 +4,18 @@ import { ElButton, ElIcon } from "element-plus";
 import { Star, StarFilled, Switch } from "@element-plus/icons-vue";
 import { useWindowVirtualizer } from "@tanstack/vue-virtual";
 import {
-  formatEventDelta,
   getAffiliateMeta,
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
+import PlanStock from "./PlanStock.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import PlanCard from "./PlanCard.vue";
 import {
   buildPriceMeta,
-  isInviteRequiredPlan,
+  needsOrderCheck,
+  recentPlanEvent,
+  resolveDealBadge,
   renderSpecsParts,
   resolveGoHref,
   roleSolidBadgeClass,
@@ -46,8 +48,6 @@ const props = defineProps({
 const containerRef = ref(null);
 const scrollMargin = ref(0);
 const measuredContainerWidth = ref(0);
-const measuredTableRowSize = ref(58);
-const measuredCardRowSize = ref(196);
 let containerObserver = null;
 
 function updateScrollMargin() {
@@ -113,32 +113,31 @@ const virtualizerOptions = computed(() => ({
     props.isTableMode
       ? props.items[index]?.id ?? `row-${index}`
       : `grid-${resolvedColumns.value}-${index}`,
-  estimateSize: () => (props.isTableMode ? measuredTableRowSize.value : measuredCardRowSize.value),
+  // Only estimate unseen rows. A first measurement during a breakpoint change can be over twice as tall.
+  estimateSize: () => (props.isTableMode ? 76 : 272),
   overscan: props.isTableMode ? 8 : 4,
   scrollMargin: scrollMargin.value,
   initialRect: { width: 1280, height: 896 },
-  shouldAdjustScrollPositionOnItemSizeChange: (item, _delta, instance) =>
-    instance.scrollDirection !== "backward" && item.end <= instance.getScrollOffset(),
   measureElement: (element, entry, instance) => {
     const boxSize = entry?.borderBoxSize?.[0]?.blockSize;
     const rectHeight =
       typeof boxSize === "number" && boxSize > 0
         ? boxSize
         : element?.getBoundingClientRect?.().height || 0;
-    if (rectHeight > 0) {
-      const rounded = Math.ceil(rectHeight);
-      if (props.isTableMode) {
-        if (measuredTableRowSize.value === 58) measuredTableRowSize.value = rounded;
-      } else if (measuredCardRowSize.value === 196) {
-        measuredCardRowSize.value = rounded;
-      }
-      return rounded;
-    }
+    if (rectHeight > 0) return Math.ceil(rectHeight);
     return instance.options.estimateSize(instance.indexFromElement(element));
   }
 }));
 
 const rowVirtualizer = useWindowVirtualizer(virtualizerOptions);
+
+// An explicit virtualizer command takes precedence over pending row-height corrections.
+function scrollToStart(inset) {
+  updateScrollMargin();
+  rowVirtualizer.value.scrollToOffset(Math.max(0, scrollMargin.value - inset));
+}
+
+defineExpose({ scrollToStart });
 
 function bindMeasureRef(el) {
   rowVirtualizer.value.measureElement(el);
@@ -200,49 +199,6 @@ function handleSortCol(col) {
   }
 }
 
-function resolveDealBadge(plan) {
-  const tags = plan?._planTags || [];
-  if (tags.length === 0) return null;
-  const activeDeal = props.store.state.filters?.deal;
-  const isFiltered = Boolean(activeDeal && activeDeal !== "all" && activeDeal !== "any");
-  const chosen = isFiltered
-    ? tags.find((t) => t.key === activeDeal) || plan._primaryPlanTag
-    : plan._primaryPlanTag;
-  if (!chosen) return null;
-  const reason =
-    tags.length > 1
-      ? tags.map((t) => `【${t.shortLabel}】${t.reason}`).join("；")
-      : chosen.reason;
-  return {
-    tag: { ...chosen, reason },
-    isActiveFilter: isFiltered && chosen.key === activeDeal
-  };
-}
-
-function hasRestockLead(plan) {
-  if (plan.status !== "available") return false;
-  const ev = plan._latestEvent;
-  return Boolean(
-    ev &&
-      ev.type === "restock" &&
-      props.store.nowMs.value - (Date.parse(ev.at) || 0) <= 72 * 3600 * 1000
-  );
-}
-
-function getEventSpark(plan) {
-  const ev = plan._latestEvent;
-  if (!ev || ev.type !== "price") return null;
-  if (props.store.nowMs.value - (Date.parse(ev.at) || 0) > 72 * 3600 * 1000) return null;
-  const delta = formatEventDelta(ev);
-  if (delta?.direction === "down") {
-    return { cls: "pill pill-ok num", title: "近 72h 降价", text: `↓ ${delta.label}` };
-  }
-  if (delta?.direction === "up") {
-    return { cls: "pill pill-danger num", title: "近 72h 涨价", text: `↑ ${delta.label}` };
-  }
-  return null;
-}
-
 function getRouteChips(plan) {
   const rp = plan._classify.routeProfile || { chips: [] };
   const chips = [...(rp.chips || [])];
@@ -250,10 +206,6 @@ function getRouteChips(plan) {
     chips.push({ label: "快照", tone: "warn" });
   }
   return chips.slice(0, 3);
-}
-
-function getPriceMeta(plan) {
-  return buildPriceMeta(plan);
 }
 
 const affCache = new Map();
@@ -279,6 +231,37 @@ function getOrderHref(plan) {
   });
 }
 
+// Normalize display fields once per plan, independent of scrolling, selection and the clock.
+// New snapshots and FX expiry replace the plan objects, so old entries can be collected.
+const displayCache = new WeakMap();
+function getDisplay(plan) {
+  let display = displayCache.get(plan);
+  if (!display) {
+    display = {
+      specs: renderSpecsParts(plan),
+      price: buildPriceMeta(plan),
+      routeChips: getRouteChips(plan),
+      orderHref: getOrderHref(plan),
+      aff: getAffMeta(plan)
+    };
+    displayCache.set(plan, display);
+  }
+  return display;
+}
+
+const tableRows = computed(() => virtualRows.value.map(({ index }) => {
+  const plan = props.items[index];
+  const now = props.store.nowMs.value;
+  return {
+    index,
+    plan,
+    display: getDisplay(plan),
+    deal: resolveDealBadge(plan, props.store.state.filters.deal),
+    event: recentPlanEvent(plan, now),
+    checkOrder: needsOrderCheck(plan, now, props.store.isStale.value)
+  };
+}));
+
 function handleRowClick(event, planId) {
   if (event?.target?.closest?.("[data-stop-row]")) return;
   props.store.openInspector(planId);
@@ -287,10 +270,7 @@ function handleRowClick(event, planId) {
 function cardsForVirtualRow(rowIndex) {
   const cols = resolvedColumns.value;
   const start = rowIndex * cols;
-  return props.items.slice(start, start + cols).map((plan, offset) => ({
-    plan,
-    flatIndex: start + offset
-  }));
+  return props.items.slice(start, start + cols);
 }
 </script>
 
@@ -305,12 +285,12 @@ function cardsForVirtualRow(rowIndex) {
       >
         <thead>
           <tr>
-            <th class="col-plan">定位 / 商家与型号</th>
+            <th class="col-plan">类型 / 商家与套餐</th>
             <th class="col-loc">机房位置</th>
-            <th class="col-net">回程线路 · 三网明细</th>
+            <th class="col-net">回程线路</th>
             <th class="col-hw">核心配置</th>
             <th class="col-bw">带宽 / 流量</th>
-            <th class="col-price col-num">
+            <th class="col-price col-num" :aria-sort="priceSorted ? (priceArrow === '↑' ? 'ascending' : 'descending') : undefined">
               <button
                 type="button"
                 class="th-sort-btn"
@@ -319,10 +299,10 @@ function cardsForVirtualRow(rowIndex) {
                 data-sort-col="price"
                 @click="handleSortCol('price')"
               >
-                <span>价格 / 折合月均</span><span class="mono">{{ priceArrow }}</span>
+                <span>价格 / 月均</span><span class="mono" aria-hidden="true">{{ priceArrow }}</span>
               </button>
             </th>
-            <th class="col-stock">
+            <th class="col-stock" :aria-sort="stockSorted ? 'descending' : undefined">
               <button
                 type="button"
                 class="th-sort-btn"
@@ -331,7 +311,7 @@ function cardsForVirtualRow(rowIndex) {
                 data-sort-col="stock"
                 @click="handleSortCol('stock')"
               >
-                <span>实时库存</span><span class="mono">{{ stockArrow }}</span>
+                <span>库存</span><span class="mono" aria-hidden="true">{{ stockArrow }}</span>
               </button>
             </th>
             <th class="col-act col-num">操作</th>
@@ -344,78 +324,70 @@ function cardsForVirtualRow(rowIndex) {
           </tr>
 
           <tr
-            v-for="vRow in virtualRows"
-            :key="items[vRow.index].id"
+            v-for="{ index, plan, display, deal, event, checkOrder } in tableRows"
+            :key="plan.id"
             :ref="bindMeasureRef"
-            :data-index="vRow.index"
-            :aria-rowindex="vRow.index + 2"
+            :data-index="index"
+            :aria-rowindex="index + 2"
             :class="{
-              'is-inspected': store.state.inspectId === items[vRow.index].id,
-              'is-soldout': items[vRow.index].status === 'unavailable',
-              'is-home-row': items[vRow.index]._classify.isResidential
+              'is-inspected': store.state.inspectId === plan.id,
+              'is-soldout': plan.status === 'unavailable',
+              'is-home-row': plan._classify.isResidential
             }"
-            :style="{ '--stagger-i': Math.min(vRow.index, 14) }"
             data-action="inspect-plan"
-            :data-product-id="items[vRow.index].id"
-            @click="handleRowClick($event, items[vRow.index].id)"
+            :data-product-id="plan.id"
+            @click="handleRowClick($event, plan.id)"
           >
             <!-- Col 1: Plan & vendor -->
             <td class="col-plan">
               <div class="plan-cell-split">
                 <span
                   :class="[
-                    roleSolidBadgeClass(items[vRow.index]._classify.ipTier.tone),
+                    roleSolidBadgeClass(plan._classify.ipTier.tone),
                     'role-pill-fixed'
                   ]"
                 >
-                  {{ items[vRow.index]._classify.ipTier.label }}
+                  {{ plan._classify.ipTier.label }}
                 </span>
                 <div class="plan-main-stack">
                   <div class="plan-vendor-row">
                     <PlanTagBadge
-                      v-if="resolveDealBadge(items[vRow.index])"
-                      :tag="resolveDealBadge(items[vRow.index]).tag"
+                      v-if="deal"
+                      :tag="deal.tag"
                       interactive
-                      :is-active-filter="resolveDealBadge(items[vRow.index]).isActiveFilter"
+                      :is-active-filter="deal.isActiveFilter"
                       @select="store.toggleDealFilter($event)"
                     />
                     <strong
                       class="provider-brand"
-                      :title="items[vRow.index]._providerName"
+                      :title="plan._providerName"
                     >
-                      {{ shortProviderLabel(items[vRow.index]._providerName) }}
+                      {{ shortProviderLabel(plan._providerName) }}
                     </strong>
                     <span
-                      v-if="hasRestockLead(items[vRow.index])"
-                      class="tag-badge is-restock"
-                      title="近 72h 观测到补货上架"
-                    >
-                      补货
-                    </span>
-                    <span
-                      v-if="getEventSpark(items[vRow.index])"
-                      :class="getEventSpark(items[vRow.index]).cls"
+                      v-if="event"
+                      :class="event.cls"
                       style="height: 19px; padding: 0 5px"
-                      :title="getEventSpark(items[vRow.index]).title"
+                      :title="event.title"
                     >
-                      {{ getEventSpark(items[vRow.index]).text }}
+                      {{ event.text }}
                     </span>
                     <button
-                      v-if="getAffMeta(items[vRow.index]).hasPromo"
+                      v-if="display.aff.hasPromo"
                       type="button"
                       class="promo-copy-chip"
                       data-stop-row
                       data-action="copy-promo"
-                      :data-promo-code="getAffMeta(items[vRow.index]).promoCode"
-                      :title="`${getAffMeta(items[vRow.index]).promoLabel} · 点击复制`"
+                      :data-promo-code="display.aff.promoCode"
+                      :title="`${display.aff.promoLabel} · 点击复制`"
                       @click.stop="
                         store.copyPromoCode(
-                          getAffMeta(items[vRow.index]).promoCode,
-                          items[vRow.index]._providerName
+                          display.aff.promoCode,
+                          plan._providerName
                         )
                       "
                     >
-                      优惠码 {{ getAffMeta(items[vRow.index]).promoCode }}
+                      优惠码 {{ display.aff.promoCode }}
                     </button>
                   </div>
                   <button
@@ -423,12 +395,12 @@ function cardsForVirtualRow(rowIndex) {
                     class="plan-title plan-title-btn"
                     data-stop-row
                     data-action="inspect-plan-title"
-                    :data-product-id="items[vRow.index].id"
-                    :title="plain(items[vRow.index].name)"
-                    :aria-label="`查看套餐证据详情：${plain(items[vRow.index].name)}`"
-                    @click.stop="store.openInspector(items[vRow.index].id)"
+                    :data-product-id="plan.id"
+                    :title="plain(plan.name)"
+                    :aria-label="`查看套餐证据详情：${plain(plan.name)}`"
+                    @click.stop="store.openInspector(plan.id)"
                   >
-                    {{ plain(items[vRow.index].name) }}
+                    {{ plain(plan.name) }}
                   </button>
                 </div>
               </div>
@@ -437,9 +409,9 @@ function cardsForVirtualRow(rowIndex) {
             <!-- Col 2: Location -->
             <td class="col-loc">
               <div
-                v-if="items[vRow.index]._location?.isPending"
+                v-if="plan._location?.isPending"
                 class="loc-cell is-pending"
-                :title="items[vRow.index]._location?.fullTitle || '地区待核验'"
+                :title="plan._location?.fullTitle || '地区待核验'"
               >
                 <div class="loc-primary-row">
                   <span class="iso-code">--</span>
@@ -449,14 +421,14 @@ function cardsForVirtualRow(rowIndex) {
               <div
                 v-else
                 class="loc-cell"
-                :title="items[vRow.index]._location.fullTitle"
+                :title="plan._location.fullTitle"
               >
                 <div class="loc-primary-row">
-                  <span class="iso-code">{{ items[vRow.index]._location.code }}</span>
-                  <strong class="loc-city">{{ items[vRow.index]._location.primary }}</strong>
+                  <span class="iso-code">{{ plan._location.code }}</span>
+                  <strong class="loc-city">{{ plan._location.primary }}</strong>
                 </div>
-                <span v-if="items[vRow.index]._location.sub" class="loc-sub">
-                  {{ items[vRow.index]._location.sub }}
+                <span v-if="plan._location.sub" class="loc-sub">
+                  {{ plan._location.sub }}
                 </span>
               </div>
             </td>
@@ -466,22 +438,22 @@ function cardsForVirtualRow(rowIndex) {
               <div
                 class="route-cell-stack"
                 :title="
-                  plain(items[vRow.index].route) ||
-                  items[vRow.index]._classify.routeProfile?.headline ||
+                  plain(plan.route) ||
+                  plan._classify.routeProfile?.headline ||
                   '国际标准互联'
                 "
               >
                 <div class="route-headline-row">
                   <span
                     class="route-headline"
-                    :class="`is-${items[vRow.index]._classify.routeProfile?.headlineTone || 'intl'}`"
+                    :class="`is-${plan._classify.routeProfile?.headlineTone || 'intl'}`"
                   >
-                    {{ items[vRow.index]._classify.routeProfile?.headline || "国际标准互联" }}
+                    {{ plan._classify.routeProfile?.headline || "国际标准互联" }}
                   </span>
                 </div>
                 <div class="route-chips-row">
                   <span
-                    v-for="ch in getRouteChips(items[vRow.index])"
+                    v-for="ch in display.routeChips"
                     :key="ch.label"
                     :class="routeChipClass(ch.tone)"
                   >
@@ -495,19 +467,19 @@ function cardsForVirtualRow(rowIndex) {
             <td class="col-hw">
               <div class="hw-stack">
                 <span
-                  v-if="renderSpecsParts(items[vRow.index]).hwChipText"
+                  v-if="display.specs.hwChipText"
                   class="hw-chip num"
-                  :title="renderSpecsParts(items[vRow.index]).fullHw"
+                  :title="display.specs.fullHw"
                 >
-                  {{ renderSpecsParts(items[vRow.index]).hwChipText }}
+                  {{ display.specs.hwChipText }}
                 </span>
                 <span v-else class="spec-line is-missing">未标明</span>
                 <span
-                  v-if="renderSpecsParts(items[vRow.index]).hwSub"
+                  v-if="display.specs.hwSub"
                   class="hw-sub"
-                  :title="renderSpecsParts(items[vRow.index]).fullHw"
+                  :title="display.specs.fullHw"
                 >
-                  {{ renderSpecsParts(items[vRow.index]).hwSub }}
+                  {{ display.specs.hwSub }}
                 </span>
               </div>
             </td>
@@ -516,33 +488,33 @@ function cardsForVirtualRow(rowIndex) {
             <td class="col-bw">
               <div class="bw-stack">
                 <span
-                  v-if="renderSpecsParts(items[vRow.index]).bw"
+                  v-if="display.specs.bw"
                   class="bw-highlight num"
-                  :title="renderSpecsParts(items[vRow.index]).compactNet"
+                  :title="display.specs.compactNet"
                 >
-                  {{ renderSpecsParts(items[vRow.index]).bw }}
+                  {{ display.specs.bw }}
                 </span>
                 <span
-                  v-else-if="renderSpecsParts(items[vRow.index]).fallbackNet"
+                  v-else-if="display.specs.fallbackNet"
                   class="spec-line"
-                  :title="renderSpecsParts(items[vRow.index]).fallbackNet"
+                  :title="display.specs.fallbackNet"
                 >
-                  {{ renderSpecsParts(items[vRow.index]).fallbackNet }}
+                  {{ display.specs.fallbackNet }}
                 </span>
                 <span v-else class="spec-line is-missing">未标明</span>
 
                 <span
-                  v-if="renderSpecsParts(items[vRow.index]).isUnlimited"
+                  v-if="display.specs.isUnlimited"
                   class="traffic-unlimited"
                 >
                   不限流量
                 </span>
                 <span
-                  v-else-if="renderSpecsParts(items[vRow.index]).traffic"
+                  v-else-if="display.specs.traffic"
                   class="spec-line is-sub num"
-                  :title="items[vRow.index]._specs.traffic"
+                  :title="plan._specs.traffic"
                 >
-                  {{ renderSpecsParts(items[vRow.index]).traffic }}
+                  {{ display.specs.traffic }}
                 </span>
               </div>
             </td>
@@ -553,71 +525,25 @@ function cardsForVirtualRow(rowIndex) {
                 <span
                   class="price-primary num"
                   :class="{
-                    'is-promo price-promo-pulse': getPriceMeta(items[vRow.index]).isPromo
+                    'is-promo price-promo-pulse': display.price.isPromo
                   }"
-                  :title="items[vRow.index]._pricing.originalLabel"
+                  :title="plan._pricing.originalLabel"
                 >
-                  {{ items[vRow.index]._pricing.displayLabel }}
+                  {{ plan._pricing.displayLabel }}
                 </span>
                 <span
                   class="num"
-                  :class="getPriceMeta(items[vRow.index]).subClass"
-                  :title="getPriceMeta(items[vRow.index]).subTitle"
+                  :class="display.price.subClass"
+                  :title="display.price.subTitle"
                 >
-                  {{ getPriceMeta(items[vRow.index]).cnyDisplay }}
+                  {{ display.price.cnyDisplay }}
                 </span>
               </div>
             </td>
 
             <!-- Col 7: Stock evidence -->
             <td class="col-stock">
-              <div class="stock-stack">
-                <template v-if="items[vRow.index].status === 'available'">
-                  <template v-if="items[vRow.index]._isExactStock">
-                    <span
-                      class="pill pill-ok num"
-                      :class="{ 'pill-low-stock': items[vRow.index].stockCount <= 5 }"
-                    >
-                      <span
-                        class="radar-ping-dot"
-                        style="width: 6px; height: 6px"
-                        aria-hidden="true"
-                      ></span>
-                      余 {{ items[vRow.index].stockCount }}
-                    </span>
-                    <span class="stock-sub" style="color: var(--ok-fg); font-weight: 600">
-                      {{ items[vRow.index].stockCount <= 5 ? "紧俏现货" : "精确现货" }}
-                    </span>
-                  </template>
-                  <template v-else-if="items[vRow.index]._isSnapshot">
-                    <span class="pill pill-warn">快照有货</span>
-                    <span class="stock-sub">第三方快照</span>
-                  </template>
-                  <template v-else>
-                    <span class="pill pill-ok">
-                      <span
-                        class="radar-ping-dot"
-                        style="width: 6px; height: 6px"
-                        aria-hidden="true"
-                      ></span>
-                      可订购
-                    </span>
-                    <span class="stock-sub">官方入口 · 未报数</span>
-                  </template>
-                </template>
-                <template v-else-if="items[vRow.index].status === 'unavailable'">
-                  <span class="pill pill-danger">缺货售罄</span>
-                  <span class="stock-sub">暂不可购</span>
-                </template>
-                <template v-else-if="isInviteRequiredPlan(items[vRow.index])">
-                  <span class="pill pill-warn">需邀请码</span>
-                  <span class="stock-sub">非公开可购</span>
-                </template>
-                <template v-else>
-                  <span class="pill pill-neutral pill-outline">状态未标</span>
-                  <span class="stock-sub">需进官网核验</span>
-                </template>
-              </div>
+              <PlanStock :plan="plan" :needs-check="checkOrder" />
             </td>
 
             <!-- Col 8: Actions -->
@@ -627,23 +553,23 @@ function cardsForVirtualRow(rowIndex) {
                   size="small"
                   class="radar-row-btn btn btn-icon btn-xs btn-star"
                   :class="{
-                    'is-active': store.state.savedKeys.has(items[vRow.index]._key)
+                    'is-active': store.state.savedKeys.has(plan._key)
                   }"
                   data-action="toggle-save"
-                  :data-key="items[vRow.index]._key"
+                  :data-key="plan._key"
                   :aria-label="
-                    store.state.savedKeys.has(items[vRow.index]._key) ? '取消收藏' : '收藏套餐'
+                    store.state.savedKeys.has(plan._key) ? '取消收藏' : '收藏套餐'
                   "
                   :aria-pressed="
-                    String(store.state.savedKeys.has(items[vRow.index]._key))
+                    String(store.state.savedKeys.has(plan._key))
                   "
                   :title="
-                    store.state.savedKeys.has(items[vRow.index]._key) ? '取消收藏' : '收藏'
+                    store.state.savedKeys.has(plan._key) ? '取消收藏' : '收藏'
                   "
-                  @click.stop="store.toggleSave(items[vRow.index]._key)"
+                  @click.stop="store.toggleSave(plan._key)"
                 >
                   <ElIcon class="row-act-icon" aria-hidden="true">
-                    <StarFilled v-if="store.state.savedKeys.has(items[vRow.index]._key)" />
+                    <StarFilled v-if="store.state.savedKeys.has(plan._key)" />
                     <Star v-else />
                   </ElIcon>
                 </ElButton>
@@ -651,45 +577,46 @@ function cardsForVirtualRow(rowIndex) {
                   size="small"
                   class="radar-row-btn btn btn-icon btn-xs"
                   :class="{
-                    'is-active': store.state.compareKeys.includes(items[vRow.index]._key)
+                    'is-active': store.state.compareKeys.includes(plan._key)
                   }"
                   data-action="toggle-compare"
-                  :data-key="items[vRow.index]._key"
+                  :data-key="plan._key"
                   :aria-label="
-                    store.state.compareKeys.includes(items[vRow.index]._key)
+                    store.state.compareKeys.includes(plan._key)
                       ? '移出对比'
                       : '加入对比'
                   "
                   :aria-pressed="
-                    String(store.state.compareKeys.includes(items[vRow.index]._key))
+                    String(store.state.compareKeys.includes(plan._key))
                   "
                   :title="
-                    store.state.compareKeys.includes(items[vRow.index]._key)
+                    store.state.compareKeys.includes(plan._key)
                       ? '移出对比'
                       : '加入对比'
                   "
-                  @click.stop="store.toggleCompare(items[vRow.index]._key)"
+                  @click.stop="store.toggleCompare(plan._key)"
                 >
                   <ElIcon class="row-act-icon" aria-hidden="true"><Switch /></ElIcon>
                 </ElButton>
                 <a
-                  v-if="getOrderHref(items[vRow.index])"
+                  v-if="display.orderHref"
                   class="btn-buy-cta"
-                  :href="getOrderHref(items[vRow.index])"
+                  :href="display.orderHref"
                   target="_blank"
                   rel="sponsored nofollow noopener noreferrer"
-                  aria-label="直达官方订购页"
+                  :class="{ 'is-verify': checkOrder }"
+                  :aria-label="`${checkOrder ? '去官网核验' : '直达官方订购页'}：${plain(plan.name)}`"
                   @click.stop
                 >
-                  直达 ↗
+                  {{ checkOrder ? "核验" : "直达" }} ↗
                 </a>
                 <ElButton
                   v-else
                   size="small"
                   class="radar-row-btn btn btn-xs"
                   data-action="inspect-plan"
-                  :data-product-id="items[vRow.index].id"
-                  @click.stop="store.openInspector(items[vRow.index].id)"
+                  :data-product-id="plan.id"
+                  @click.stop="store.openInspector(plan.id)"
                 >
                   详情
                 </ElButton>
@@ -722,11 +649,10 @@ function cardsForVirtualRow(rowIndex) {
           :style="{ '--virtual-columns': resolvedColumns }"
         >
           <PlanCard
-            v-for="entry in cardsForVirtualRow(vRow.index)"
-            :key="entry.plan.id"
-            :plan="entry.plan"
+            v-for="plan in cardsForVirtualRow(vRow.index)"
+            :key="plan.id"
+            :plan="plan"
             :store="store"
-            :row-index="entry.flatIndex"
           />
         </div>
       </div>

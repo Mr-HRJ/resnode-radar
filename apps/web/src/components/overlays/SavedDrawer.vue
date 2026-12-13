@@ -3,7 +3,8 @@ import { computed, nextTick } from "vue";
 import { ElAlert, ElButton, ElDrawer, ElEmpty, ElIcon, ElSkeleton } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
 import { plain } from "@resnode-radar/contracts";
-import { isInviteRequiredPlan } from "../../utils/plan-presenters.js";
+import PlanStock from "../terminal/PlanStock.vue";
+import { needsOrderCheck } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -273,20 +274,11 @@ function handleTrapTabKeydown(event) {
                     </strong>
                   </span>
 
-                  <template v-if="plan.status === 'available'">
-                    <span v-if="plan._isExactStock" class="pill pill-ok num">
-                      余 {{ plan.stockCount }}
-                    </span>
-                    <span v-else-if="plan._isSnapshot" class="pill pill-warn">快照有货</span>
-                    <span v-else class="pill pill-ok">可订购</span>
-                  </template>
-                  <span v-else-if="plan.status === 'unavailable'" class="pill pill-danger">
-                    售罄
-                  </span>
-                  <span v-else-if="isInviteRequiredPlan(plan)" class="pill pill-warn">
-                    需邀请码 · 非公开可购
-                  </span>
-                  <span v-else class="pill pill-neutral">未公开</span>
+                  <PlanStock
+                    :plan="plan"
+                    :needs-check="needsOrderCheck(plan, store.nowMs.value, store.isStale.value)"
+                    compact
+                  />
                 </div>
 
                 <div

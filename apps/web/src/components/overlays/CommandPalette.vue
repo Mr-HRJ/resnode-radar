@@ -4,10 +4,11 @@ import { ElButton, ElDialog, ElIcon, ElInput } from "element-plus";
 import { Search } from "@element-plus/icons-vue";
 import {
   DEFAULT_FILTERS,
-  evaluateProviderTags,
+  matchesSearchTerms,
   normalizeSearch,
   plain,
-  providers
+  providers,
+  searchTerms
 } from "@resnode-radar/contracts";
 import ShopTagBadge from "../icons/ShopTagBadge.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
@@ -26,7 +27,7 @@ const props = defineProps({
 const inputRef = ref(null);
 const visible = computed(() => props.store.state.paletteOpen);
 const rawQ = computed(() => props.store.state.paletteQuery.trim());
-const normQ = computed(() => normalizeSearch(rawQ.value));
+const terms = computed(() => searchTerms(rawQ.value));
 
 let hasAutoFocusedForOpen = false;
 const isComposing = ref(false);
@@ -72,27 +73,25 @@ async function handleOpenedFallback() {
 }
 
 const matchedProviders = computed(() => {
-  if (!normQ.value) return [];
-  return providers
-    .filter((p) =>
-      normalizeSearch([p.name, p.id, ...(p.aliases || [])].join(" ")).includes(normQ.value)
+  if (!terms.value.length) return [];
+  return props.store.catalogShops.value
+    .filter(({ provider: p }) =>
+      matchesSearchTerms(normalizeSearch([p.name, p.id, ...(p.aliases || [])].join(" ")), terms.value)
     )
-    .slice(0, 5)
-    .map((p) => {
-      const pPlans = props.store.plans.value.filter((pl) => pl._providerId === p.id);
-      const { primaryTag } = evaluateProviderTags(p, pPlans);
-      return { provider: p, primaryTag };
-    });
+    .slice(0, 5);
 });
 
-const matchedPlans = computed(() =>
-  props.store.plans.value
-    .filter((p) => {
-      if (!normQ.value) return p.status === "available" && p._isExactStock;
-      return p._search.includes(normQ.value);
-    })
-    .slice(0, 6)
-);
+const matchedPlans = computed(() => {
+  const list = [];
+  const query = terms.value;
+  for (const p of props.store.plans.value) {
+    if (query.length ? matchesSearchTerms(p._search, query) : p.status === "available" && p._isExactStock) {
+      list.push(p);
+      if (list.length === 6) break;
+    }
+  }
+  return list;
+});
 
 const quickCommands = computed(() =>
   [
@@ -112,9 +111,9 @@ const quickCommands = computed(() =>
       label: "家宽直连精选（真家宽 / 双 ISP 叠加回国优化免中转）",
       sub: "精选亮点"
     },
-    { id: "preset-scarce", label: "紧俏余量精选（实测精确余量仅剩 1–5 台）", sub: "精选亮点" },
+    { id: "preset-scarce", label: "紧俏余量精选（采集时剩余 1–5 台）", sub: "精选亮点" },
     { id: "preset-us-home", label: "美区真家宽（排除 NAT 共享 / 仅看现货）", sub: "场景直达" },
-    { id: "preset-cn2", label: "电信 CN2 GIA 优化回程（仅看现货）", sub: "场景直达" },
+    { id: "preset-cn2", label: "电信 CN2 线路（含 GIA / GT，仅看现货）", sub: "场景直达" },
     { id: "go-radar", label: "进入全网大盘（实时补货 / 售罄 / 变价流）", sub: "工作区" },
     {
       id: "go-providers",
@@ -127,8 +126,20 @@ const quickCommands = computed(() =>
       label: `切换为${props.store.state.theme === "dark" ? "亮色冰透" : "深空暗夜"}主题`,
       sub: "外观"
     }
-  ].filter((cmd) => !normQ.value || normalizeSearch(cmd.label).includes(normQ.value))
+  ].filter((cmd) => matchesSearchTerms(normalizeSearch(cmd.label), terms.value))
 );
+
+function navigateResults(event) {
+  if (!["ArrowDown", "ArrowUp"].includes(event.key) || event.isComposing ||
+      isComposing.value || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  const targets = [...event.currentTarget.querySelectorAll("[data-palette-input], button.palette-item")];
+  const index = targets.indexOf(event.target);
+  if (index < 0) return;
+  const target = targets[index + (event.key === "ArrowDown" ? 1 : -1)];
+  if (!target) return;
+  event.preventDefault();
+  target.focus();
+}
 
 function handleBeforeClose(done) {
   props.store.setPaletteOpen(false);
@@ -181,7 +192,7 @@ function handleQuickCmd(cmd) {
 </script>
 
 <template>
-  <div class="ep-overlay-host" data-palette-backdrop :hidden="!visible">
+  <div class="ep-overlay-host" data-palette-backdrop :hidden="!visible" @keydown="navigateResults">
     <ElDialog
       v-if="visible"
       class="radar-palette-dialog"
@@ -205,7 +216,9 @@ function handleQuickCmd(cmd) {
           clearable
           data-palette-input
           :model-value="store.state.paletteQuery"
-          placeholder="输入商家、地区、线路或型号（如 搬瓦工 / 香港 / 9929 / 双ISP），回车直接过滤列表…"
+          aria-label="搜索商家、地区、线路或型号，空格分隔多个关键词"
+          placeholder="搜索，如「搬瓦工 9929」"
+          enterkeyhint="search"
           autocomplete="off"
           @update:model-value="store.setPaletteQuery($event)"
           @compositionstart="isComposing = true"
@@ -221,6 +234,7 @@ function handleQuickCmd(cmd) {
           size="small"
           text
           data-action="close-palette"
+          aria-label="关闭搜索"
           @click="store.setPaletteOpen(false)"
         >
           Esc
@@ -229,7 +243,7 @@ function handleQuickCmd(cmd) {
 
       <div class="palette-results">
         <div v-if="rawQ">
-          <div class="palette-group-label">列表过滤</div>
+          <div class="palette-group-label">回车筛选当前列表，方向键选择下方结果</div>
           <button
             type="button"
             class="palette-item is-focused"
@@ -238,7 +252,7 @@ function handleQuickCmd(cmd) {
             @click="handleFilterQuery(rawQ)"
           >
             <span>
-              <strong>在选机列表中筛选包含「{{ rawQ }}」的全部方案</strong>
+              <strong>在当前条件下搜索「{{ rawQ }}」</strong>
             </span>
             <span class="palette-item-sub">按回车直达 ↵</span>
           </button>
@@ -265,7 +279,7 @@ function handleQuickCmd(cmd) {
 
         <div v-if="matchedPlans.length">
           <div class="palette-group-label">
-            {{ normQ ? "匹配方案（点击直接核验详情）" : "精确库存现货" }}
+            {{ rawQ ? "全站匹配套餐" : "采集时已报余量的套餐" }}
           </div>
           <button
             v-for="p in matchedPlans"
@@ -292,7 +306,11 @@ function handleQuickCmd(cmd) {
           </button>
         </div>
 
-        <div>
+        <p v-if="rawQ && !matchedPlans.length && !matchedProviders.length && !quickCommands.length"
+           class="palette-group-label" aria-live="polite">
+          未找到商家或套餐，试试更短的型号或地区名。
+        </p>
+        <div v-if="quickCommands.length">
           <div class="palette-group-label">快捷导航</div>
           <button
             v-for="cmd in quickCommands"

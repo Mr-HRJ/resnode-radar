@@ -282,8 +282,135 @@ async function runBrowserE2E() {
       .first()
       .getAttribute("data-product-id");
     assert.notEqual(scrolledTopRowId, firstTopRowId, "Virtual table must recycle rows on scroll");
+    const stickySort = await page.evaluate(() => {
+      const header = document.querySelector("[data-app-header]").getBoundingClientRect();
+      const sort = document.querySelector("[data-sort-col='price']");
+      const rect = sort.getBoundingClientRect();
+      return {
+        gap: sort.closest("th").getBoundingClientRect().top - header.bottom,
+        reachable: sort.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      };
+    });
+    assert.ok(Math.abs(stickySort.gap) <= 1 && stickySort.reachable, `Sticky sort must clear the full header: ${JSON.stringify(stickySort)}`);
+    // The virtualizer must settle at the start after the sticky sort changes the row order.
+    for (const [position, direction] of [[18000, "ascending"], [14000, "descending"]]) {
+      await page.evaluate((top) => window.scrollTo(0, top), position);
+      await page.waitForTimeout(250);
+      await page.locator("[data-sort-col='price']").click();
+      await page.waitForSelector(`th[aria-sort='${direction}']`);
+      await page.waitForTimeout(250);
+      const sorted = await page.evaluate(() => ({
+        first: document.querySelector(".terminal-table tr[data-product-id]")?.getAttribute("aria-rowindex"),
+        gap: document.querySelector("[data-terminal-canvas]").getBoundingClientRect().top -
+          document.querySelector("[data-app-header]").getBoundingClientRect().bottom
+      }));
+      assert.ok(sorted.first === "2" && sorted.gap >= 0 && sorted.gap <= 16, `After ${direction} sort: ${JSON.stringify(sorted)}`);
+    }
     await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(100);
+    await page.locator(".terminal-shell .skip-link").press("Enter");
+    const skipped = await page.evaluate(() => ({
+      focused: document.activeElement?.dataset.sortCol,
+      hash: location.hash
+    }));
+
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.locator("[data-action='open-palette']").click();
+    const mobileQuery = page.locator("[data-palette-input]");
+    await mobileQuery.fill("CN2");
+    await page.waitForSelector("[data-action='palette-plan']");
+    await mobileQuery.press("ArrowDown");
+    const suggestions = await page.evaluate(() => {
+      const panel = document.querySelector(".palette-results");
+      return {
+        focused: document.activeElement?.dataset.action,
+        overflow: panel.scrollWidth - panel.clientWidth,
+        clipped: [...panel.querySelectorAll(".palette-plan-title")].filter(
+          (name) => name.clientWidth < Math.min(name.scrollWidth - 1, 112)
+        ).map((name) => name.textContent)
+      };
+    });
+    assert.deepEqual(suggestions, { focused: "palette-filter-q", overflow: 0, clipped: [] });
+    assert.deepEqual(skipped, { focused: "price", hash: "" });
+    await page.keyboard.press("ArrowUp");
+    assert.ok(await mobileQuery.evaluate((input) => document.activeElement === input));
+    await page.keyboard.press("Escape");
+
+    // Changing from phone cards to a four-column grid must discard transient narrow measurements.
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const resultCount = Number(await page.locator(".terminal-table").getAttribute("aria-rowcount")) - 1;
+    await page.locator(".layout-view-toggle [data-layout='grid']").click();
+    await page.waitForSelector(".virtual-card-row .plan-card");
+    const rowHeights = await page.evaluate((count) => {
+      const grid = document.querySelector("[data-plan-grid]");
+      const rows = [...grid.querySelectorAll(".virtual-card-row")];
+      return {
+        estimated: grid.scrollHeight / Math.ceil(count / Number(grid.dataset.virtualCols)),
+        tallest: Math.max(...rows.map((row) => row.offsetHeight))
+      };
+    }, resultCount);
+    assert.ok(rowHeights.estimated < 1.5 * rowHeights.tallest, `Stale row heights: ${JSON.stringify(rowHeights)}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${baseUrl}/`, { waitUntil: "networkidle" });
+    await page.waitForSelector(".terminal-table tr[data-product-id]");
+
+    for (const width of [861, 1024, 1152, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.waitForFunction(() => window.scrollY < 2);
+      const layout = await page.evaluate(() => {
+        const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
+        const nav = rect(".ws-nav");
+        const controls = rect(".cmd-utils");
+        const table = rect(".terminal-table");
+        const last = rect(".terminal-table thead th:last-child");
+        return {
+          overlap: nav.right > controls.left && nav.top < controls.bottom && nav.bottom > controls.top,
+          remaining: table.right - last.right,
+          clippedBrands: [...document.querySelectorAll(".shop-choice-name")].filter(
+            (name) => name.clientWidth < Math.min(name.scrollWidth - 1, 36)
+          ).map((name) => name.textContent),
+          titleWidth: rect(".terminal-table [data-action='inspect-plan-title']").width,
+          overflow: document.documentElement.scrollWidth - innerWidth
+        };
+      });
+      assert.ok(!layout.overlap && layout.overflow <= 0, `Clear navigation at ${width}px: ${JSON.stringify(layout)}`);
+      assert.deepEqual(layout.clippedBrands, [], `Common shops must be legible at ${width}px`);
+      assert.ok(Math.abs(layout.remaining) <= 1 && layout.titleWidth >= 80, `Usable table at ${width}px: ${JSON.stringify(layout)}`);
+    }
+
+    // A long table must not leave the next workspace scrolled halfway down.
+    await page.evaluate(() => window.scrollTo(0, 6000));
+    await page.locator(".ws-nav [data-nav-view='providers']").click();
+    await page.waitForSelector(".provider-card");
+    const directory = await page.evaluate(() => ({
+      top: window.scrollY,
+      cards: document.querySelectorAll(".provider-card").length,
+      dom: document.querySelectorAll("*").length
+    }));
+    assert.equal(directory.top, 0);
+    assert.ok(directory.cards > 0 && directory.cards <= 60 && directory.dom < 4000, `Directory: ${JSON.stringify(directory)}`);
+    const firstProvider = await page.locator(".provider-card").first().getAttribute("data-provider-id");
+    await page.locator(".result-pager").last().getByRole("button", { name: "下一页" }).click();
+    await page.waitForFunction(() =>
+      location.search.includes("provPage=2") && document.activeElement?.getAttribute("data-page") === "2"
+    );
+    assert.notEqual(await page.locator(".provider-card").first().getAttribute("data-provider-id"), firstProvider);
+    assert.equal(await page.evaluate(() => window.scrollY), 0);
+    await page.goBack();
+    await page.waitForFunction((id) => document.querySelector(".provider-card")?.dataset.providerId === id, firstProvider);
+    await page.locator(".ws-nav [data-nav-view='radar']").click();
+    await page.waitForSelector(".tape-row");
+    const tape = await page.evaluate(() => ({
+      rows: document.querySelectorAll(".tape-row").length,
+      dom: document.querySelectorAll("*").length,
+      pricesFit: [...document.querySelectorAll(".tape-price-curr")].every((price) => {
+        const cell = price.closest("td").getBoundingClientRect();
+        const text = price.getBoundingClientRect();
+        return text.left >= cell.left - 1 && text.right <= cell.right + 1;
+      })
+    }));
+    assert.ok(tape.rows > 0 && tape.rows <= 60 && tape.dom < 4000 && tape.pricesFit, `Event tape: ${JSON.stringify(tape)}`);
+    await page.locator(".ws-nav [data-nav-view='terminal']").click();
+    await page.waitForSelector(".terminal-table tr[data-product-id]");
 
     // Verify [data-tag-hud] stays strictly inside viewport bounds when focusing a focusable tag button & hovering a shop badge
     const firstTagBtn = page.locator("[data-filter-dock] button[data-tag-tip]").first();
@@ -3954,6 +4081,21 @@ async function runBrowserE2E() {
     assert.equal(terminalUnfilteredMobile.vendorNotCrushed, true, `PlanCard 390px provider brand name must not crush: ${JSON.stringify(terminalUnfilteredMobile)}`);
     assert.equal(terminalUnfilteredMobile.stockRightAligned, true, `PlanCard stock-stack pill must right-align: ${JSON.stringify(terminalUnfilteredMobile)}`);
 
+    const phoneControls = await mobilePage.evaluate(() => {
+      const quick = document.querySelector(".mobile-quick-row");
+      const toolbar = document.querySelector(".mobile-results-toolbar");
+      return {
+        tracks: quick.querySelectorAll("button").length,
+        quickOverflow: quick.scrollWidth - quick.clientWidth,
+        toolbarOverflow: toolbar.scrollWidth - toolbar.clientWidth,
+        sort: toolbar.querySelector("[data-filter-select='sort']").clientWidth,
+        share: toolbar.querySelector("[data-action='copy-share-url']").clientWidth
+      };
+    });
+    assert.equal(phoneControls.tracks, 5);
+    assert.ok(phoneControls.quickOverflow <= 1 && phoneControls.toolbarOverflow <= 1, JSON.stringify(phoneControls));
+    assert.ok(phoneControls.sort > 100 && phoneControls.share >= 32, JSON.stringify(phoneControls));
+
     // Apply quick mobile filter -> active chips + reset button + filtered ticker appear; reset clears them
     await mobilePage.locator(".mobile-quick-row button", { hasText: "真家宽" }).click();
     await mobilePage.waitForSelector("[data-mobile-active-chips] [data-action='mobile-reset-filters']");
@@ -3971,10 +4113,10 @@ async function runBrowserE2E() {
     await mobilePage.locator("[data-action='mobile-reset-filters']").click();
     await mobilePage.waitForFunction(() => !document.querySelector("[data-mobile-active-chips]"));
 
-    // Verify 360px narrow screen + dark theme keeps single-row header & zero horizontal overflow across all 4 views, plus 768px tablet
+    // Verify 320px and 360px narrow screens + dark theme keeps single-row header & zero horizontal overflow across all 4 views, plus 768px tablet
     await mobilePage.locator("[data-app-header] [data-action='toggle-theme']").click();
     await mobilePage.waitForFunction(() => document.documentElement.classList.contains("dark"));
-    for (const width of [360, 768]) {
+    for (const width of [320, 360, 768]) {
       await mobilePage.setViewportSize({ width, height: 800 });
       for (const view of ["terminal", "radar", "providers", "guide"]) {
         await mobilePage.locator(`.ws-nav [data-nav-view='${view}']`).click();

@@ -1,4 +1,4 @@
-import { computed, reactive, ref, shallowRef } from "vue";
+import { computed, reactive, ref, shallowRef, watch } from "vue";
 import {
   DEFAULT_FILTERS,
   DEFAULT_PROVIDER_FILTERS,
@@ -16,7 +16,9 @@ import {
   monitorFreshness,
   normalizeCommunityConfig,
   parseUrlState,
+  rankProvidersByPopularity,
   saveSaved,
+  searchTerms,
   serializeUrlState,
   sortProducts
 } from "@resnode-radar/contracts";
@@ -37,6 +39,9 @@ import {
   visitStatsDay
 } from "../services/visits-client.js";
 import { safeGetStorage } from "../utils/safe-storage.js";
+
+const criteriaKeys = Object.keys(DEFAULT_FILTERS).filter((key) => key !== "sort");
+const emptySavedKeys = new Set();
 
 export function createRadarStore(options = {}) {
   const win = options.window ?? globalThis.window;
@@ -90,6 +95,7 @@ export function createRadarStore(options = {}) {
     guideRouteTab: "all",
     guideChecked: new Set(),
     specsExpanded: false,
+    eventMotionPaused: false,
     paletteOpen: false,
     paletteQuery: "",
     communityModalOpen: false,
@@ -513,16 +519,63 @@ export function createRadarStore(options = {}) {
     return Boolean(monitorFreshness(payload.generatedAt, nowMs.value).stale);
   });
 
-  // Computed terminal filtered & sorted plans
-  const filteredTerminalPlans = computed(() => {
-    const list = plans.value.filter((p) => matchesFilters(p, state.filters, state.savedKeys));
-    return sortProducts(list, state.filters.sort);
+  // Share one seven-day window across the header, ticker and event tape.
+  const recentEvents = computed(() => {
+    const now = nowMs.value;
+    const cutoff = now - 7 * 86400_000;
+    return events.value.filter((event) => {
+      const at = Date.parse(event.at);
+      return at >= cutoff && at <= now;
+    });
   });
 
-  const comparedPlans = computed(() => {
-    const byKey = new Map(plans.value.map((p) => [p._key, p]));
-    return state.compareKeys.map((k) => byKey.get(k)).filter(Boolean);
+  // Read each reactive criterion once. Sorting and unrelated bookmarks do not invalidate matches.
+  const terminalCriteria = computed(() =>
+    Object.fromEntries(criteriaKeys.map((key) => [key, state.filters[key]]))
+  );
+  const matchingPlans = computed(() => {
+    const filters = terminalCriteria.value;
+    const saved = filters.savedOnly ? state.savedKeys : emptySavedKeys;
+    const terms = searchTerms(filters.q);
+    return plans.value.filter((p) => matchesFilters(p, filters, saved, terms));
   });
+  const filteredTerminalPlans = computed(() => sortProducts(matchingPlans.value, state.filters.sort));
+  const catalogShops = computed(() => rankProvidersByPopularity(plans.value));
+
+  const plansByKey = computed(() => new Map(plans.value.map((p) => [p._key, p])));
+  const comparedPlans = computed(() => state.compareKeys.map((k) => plansByKey.value.get(k)).filter(Boolean));
+
+  function navigate() {
+    syncUrl(false);
+    if (win?.scrollY > 0) win.scrollTo?.({ top: 0, behavior: "instant" });
+  }
+
+  // Called during view setup so the watcher is disposed with the view.
+  function useResultPage(matches, filters) {
+    const paging = computed(() => {
+      const total = matches.value.length;
+      const pages = Math.max(1, Math.ceil(total / PAGE_STEP));
+      const page = Math.min(filters.value.page, pages);
+      const offset = (page - 1) * PAGE_STEP;
+      return { total, pages, page, offset, end: Math.min(offset + PAGE_STEP, total) };
+    });
+    const visible = computed(() => matches.value.slice(paging.value.offset, paging.value.end));
+
+    // A refresh or shared link can point beyond the last remaining page.
+    watch([paging, () => state.loadState], ([{ page }, status]) => {
+      if (status === "ready" && filters.value.page !== page) {
+        filters.value.page = page;
+        syncUrl();
+      }
+    }, { immediate: true });
+
+    function goToPage(page) {
+      if (page === filters.value.page || page < 1 || page > paging.value.pages) return;
+      filters.value.page = page;
+      navigate();
+    }
+    return { paging, visible, goToPage };
+  }
 
   // Action mutations
   function setView(view) {
@@ -531,7 +584,7 @@ export function createRadarStore(options = {}) {
     if (view !== "terminal") {
       state.mobileRailOpen = false;
     }
-    syncUrl(false);
+    navigate();
   }
 
   function setLayout(layout) {
@@ -553,7 +606,7 @@ export function createRadarStore(options = {}) {
   }
 
   function patchRadar(patch) {
-    Object.assign(state.radar, patch);
+    Object.assign(state.radar, patch, { page: 1 });
     syncUrl(true);
   }
 
@@ -563,7 +616,7 @@ export function createRadarStore(options = {}) {
   }
 
   function patchProviders(patch) {
-    Object.assign(state.providersFilter, patch);
+    Object.assign(state.providersFilter, patch, { page: 1 });
     syncUrl(true);
   }
 
@@ -581,7 +634,7 @@ export function createRadarStore(options = {}) {
     state.pageLimit = PAGE_STEP;
     state.mobileRailOpen = false;
     state.paletteOpen = false;
-    syncUrl(false);
+    navigate();
   }
 
   function toggleDealFilter(dealKey) {
@@ -593,8 +646,9 @@ export function createRadarStore(options = {}) {
   function filterByProviderTag(tagKey) {
     state.view = "providers";
     state.mobileRailOpen = false;
+    state.providersFilter.page = 1;
     state.providersFilter.tag = state.providersFilter.tag === tagKey ? "all" : tagKey;
-    syncUrl(false);
+    navigate();
   }
 
   function drillProvider(providerId, status = "all") {
@@ -607,7 +661,7 @@ export function createRadarStore(options = {}) {
       status
     });
     state.pageLimit = PAGE_STEP;
-    syncUrl(false);
+    navigate();
   }
 
   function toggleSave(key) {
@@ -837,6 +891,7 @@ export function createRadarStore(options = {}) {
 
   function setProvidersSort(sort) {
     state.providersSort = sort || "recommended";
+    state.providersFilter.page = 1;
     syncUrl(true);
   }
 
@@ -1037,10 +1092,13 @@ export function createRadarStore(options = {}) {
     plans,
     diagnostics,
     events,
+    recentEvents,
     eventIndex,
     activeAudit,
     auditLoading,
     isStale,
+    catalogShops,
+    terminalCriteria,
     filteredTerminalPlans,
     comparedPlans,
     tickClock,
@@ -1049,6 +1107,7 @@ export function createRadarStore(options = {}) {
     syncVisitCounterOnce,
     loadInspectorAuditForCurrentPlan,
     setView,
+    useResultPage,
     setLayout,
     updateFilters,
     patchFilters: updateFilters,

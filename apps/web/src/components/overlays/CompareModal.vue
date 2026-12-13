@@ -9,7 +9,7 @@ import {
   safeUrl
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
-import { resolveGoHref } from "../../utils/plan-presenters.js";
+import { needsOrderCheck, resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -442,7 +442,7 @@ function handleTrapTabKeydown(event) {
                     class="pill"
                     :class="
                       p.status === 'available'
-                        ? p._isSnapshot
+                        ? needsOrderCheck(p, store.nowMs.value, store.isStale.value)
                           ? 'pill-warn'
                           : 'pill-ok'
                         : p.status === 'unavailable'
@@ -451,9 +451,9 @@ function handleTrapTabKeydown(event) {
                     "
                   >
                     {{
-                      p._isExactStock
-                        ? `精确库存 ${p.stockCount}`
-                        : plain(p.statusLabel) || p.status
+                      p.status === 'available' && needsOrderCheck(p, store.nowMs.value, store.isStale.value)
+                        ? p._isExactStock ? `快照余 ${p.stockCount} · 待核验` : "库存待核验"
+                        : p._isExactStock ? `精确库存 ${p.stockCount}` : plain(p.statusLabel) || p.status
                     }}
                   </span>
                   <span
@@ -511,7 +511,7 @@ function handleTrapTabKeydown(event) {
                     target="_blank"
                     rel="sponsored nofollow noopener noreferrer"
                   >
-                    去官网下单 ↗
+                    {{ needsOrderCheck(p, store.nowMs.value, store.isStale.value) ? "去官网核验" : "去官网下单" }} ↗
                   </a>
                   <button
                     v-if="getCompareAff(p).hasPromo"

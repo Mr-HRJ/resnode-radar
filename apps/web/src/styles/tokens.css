@@ -7,7 +7,7 @@
   color-scheme: light;
 
   /* Luminous Ice-Sky Canvas & Crisp White Surfaces */
-  --bg-canvas: #edf4fb;
+  --bg-canvas: #f1f5fa;
   --bg-canvas-gradient:
     radial-gradient(1200px 420px at 50% -130px, rgba(37, 99, 235, 0.13), rgba(14, 165, 233, 0.07) 46%, transparent 72%),
     linear-gradient(180deg, #eaf3fc 0%, #eff5fb 380px, #f2f6fb 100%);
@@ -26,8 +26,8 @@
   /* Ink Hierarchy */
   --ink-primary: #0f172a;
   --ink-secondary: #334155;
-  --ink-muted: #5b6b82;
-  --ink-faint: #94a3b8;
+  --ink-muted: #53647b;
+  --ink-faint: #64748b;
   --ink-inverse: #ffffff;
 
   /* Vibrant Primary Royal-Indigo Accent */
@@ -72,7 +72,7 @@
 
   --price-main: #1d4ed8;
   --price-promo: #7c3aed;
-  --price-cny: #d97706;
+  --price-cny: #b45309;
 
   /* Telemetry Signals */
   --ok-fg: #047857;
@@ -99,7 +99,7 @@
   --shadow-sm: 0 4px 14px rgba(30, 64, 175, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 12px 30px rgba(30, 58, 138, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
   --shadow-lg: 0 24px 56px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.08);
-  --shadow-cta: 0 3px 10px rgba(79, 70, 229, 0.28);
+  --shadow-cta: 0 1px 2px rgba(29, 78, 216, 0.16);
 
   /* Focus Ring & Motion Curves */
   --ring-color: rgba(37, 99, 235, 0.32);
@@ -174,7 +174,7 @@
   --ink-primary: #f1f5f9;
   --ink-secondary: #cbd5e1;
   --ink-muted: #94a3b8;
-  --ink-faint: #64748b;
+  --ink-faint: #91a3bc;
   --ink-inverse: #ffffff;
 
   --accent: #3b82f6;

@@ -29,6 +29,8 @@ const props = defineProps({
 });
 
 const tagHudRef = ref(null);
+const shellRef = ref(null);
+let headerObserver = null;
 const enteringView = ref(props.store.state.view);
 const overlayStack = [];
 let pendingFocusCandidate = null;
@@ -895,6 +897,13 @@ function onViewportChange() {
 onMounted(() => {
   const doc = globalThis.document;
   const win = globalThis.window;
+  const header = shellRef.value?.querySelector("[data-app-header]");
+  if (header && typeof globalThis.ResizeObserver === "function") {
+    headerObserver = new ResizeObserver(() => {
+      shellRef.value?.style.setProperty("--header-height", `${header.getBoundingClientRect().height}px`);
+    });
+    headerObserver.observe(header);
+  }
   doc?.addEventListener?.("compositionstart", onDocCompositionStart, true);
   doc?.addEventListener?.("compositionend", onDocCompositionEnd, true);
   doc?.addEventListener?.("focusin", onDocFocusIn, true);
@@ -910,6 +919,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  headerObserver?.disconnect();
   const doc = globalThis.document;
   const win = globalThis.window;
   composingTarget = null;
@@ -931,7 +941,7 @@ onBeforeUnmount(() => {
 
 <template>
   <ElConfigProvider :locale="zhCn" :z-index="2000">
-    <div class="app-shell">
+    <div ref="shellRef" class="app-shell">
     <AppHeader
       :store="store"
       @open-palette="handleOpenPalette"

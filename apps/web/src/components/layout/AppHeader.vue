@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElButton, ElIcon } from "element-plus";
-import { Close, Moon, Search, Star, StarFilled, Sunny, Switch } from "@element-plus/icons-vue";
+import { Close, Moon, Search, Star, StarFilled, Sunny, Switch, VideoPause, VideoPlay } from "@element-plus/icons-vue";
 import {
   DEFAULT_FILTERS,
   MAX_COMPARE,
@@ -35,6 +35,7 @@ const emit = defineEmits([
 const clockNow = ref(Date.now());
 const capsuleStep = ref(0);
 const capsuleHovered = ref(false);
+const capsuleFocused = ref(false);
 const visitPopActive = ref(false);
 let tickerId = null;
 let lastVisitPv = null;
@@ -61,7 +62,7 @@ watch(
   }
 );
 
-const headlineStats = computed(() => {
+const inventoryStats = computed(() => {
   const s = props.store.state;
   const payload = props.store.rawPayload.value;
   if (s.loadState !== "ready" || !payload) {
@@ -69,9 +70,7 @@ const headlineStats = computed(() => {
       available: "-",
       exact: "-",
       home: "-",
-      blocked: "-",
-      events24h: 0,
-      hotEvents: []
+      blocked: "-"
     };
   }
   let available = 0;
@@ -88,8 +87,12 @@ const headlineStats = computed(() => {
     (d) => d.status === "blocked" || d.status === "error"
   ).length;
 
+  return { available, exact, home, blocked };
+});
+
+const headlineStats = computed(() => {
   const cutoff24h = props.store.nowMs.value - 24 * 3600 * 1000;
-  const allEvs = props.store.events.value;
+  const allEvs = props.store.recentEvents.value;
   const recent24 = allEvs.filter((e) => {
     const t = Date.parse(e.at);
     return Number.isFinite(t) && t >= cutoff24h;
@@ -107,10 +110,7 @@ const headlineStats = computed(() => {
   });
 
   return {
-    available,
-    exact,
-    home,
-    blocked,
+    ...inventoryStats.value,
     events24h: recent24.length,
     hotEvents: prioritized.slice(0, 6)
   };
@@ -175,7 +175,7 @@ const telemetryTitle = computed(() => {
 
 const navItems = computed(() => {
   const st = headlineStats.value;
-  const evLen = props.store.events.value.length;
+  const evLen = props.store.recentEvents.value.length;
   return [
     {
       id: "terminal",
@@ -197,14 +197,23 @@ const navItems = computed(() => {
     },
     {
       id: "guide",
-      label: "避坑口径",
+      label: "选机指南",
       count: "",
       countClass: ""
     }
   ];
 });
 
-const activeQuery = computed(() => plain(props.store.state.filters.q));
+const initialTitle = globalThis.document?.title;
+watch(() => props.store.state.view, (view) => {
+  if (initialTitle === undefined) return;
+  const name = navItems.value.find((item) => item.id === view)?.label;
+  document.title = name && view !== "terminal" ? `${name} · VPS雷达 (vpsld)` : initialTitle;
+}, { immediate: true });
+
+const activeQuery = computed(() =>
+  props.store.state.view === "terminal" ? plain(props.store.state.filters.q) : ""
+);
 const compareCount = computed(() => props.store.state.compareKeys.length);
 const compareReady = computed(() => props.store.comparedPlans.value.length > 0);
 const compareDisabledTitle = computed(() => {
@@ -217,7 +226,6 @@ const compareDisabledTitle = computed(() => {
   }
   return "正在加载快照以匹配对比方案…";
 });
-const themeLabel = computed(() => (props.store.state.theme === "dark" ? "☀ 亮色" : "☾ 暗色"));
 const isSyncBusy = computed(
   () => props.store.state.refreshing || props.store.state.loadState === "loading"
 );
@@ -279,7 +287,14 @@ onMounted(() => {
     if (globalThis.document?.visibilityState === "hidden") return;
     clockNow.value = Date.now();
     tick += 1;
-    if (tick % 3 === 0 && !capsuleHovered.value && headlineStats.value.hotEvents.length > 1) {
+    if (
+      tick % 3 === 0 &&
+      !props.store.state.eventMotionPaused &&
+      !capsuleHovered.value &&
+      !capsuleFocused.value &&
+      !isReducedMotion() &&
+      headlineStats.value.hotEvents.length > 1
+    ) {
       capsuleStep.value = (capsuleStep.value + 1) % headlineStats.value.hotEvents.length;
     }
     if (tick % 15 === 0) {
@@ -290,6 +305,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (tickerId) clearInterval(tickerId);
+  if (initialTitle !== undefined) document.title = initialTitle;
 });
 </script>
 
@@ -340,7 +356,7 @@ onBeforeUnmount(() => {
           @click="emit('open-palette')"
         >
           <ElIcon aria-hidden="true" :size="14"><Search /></ElIcon>
-          <span class="search-label">
+          <span class="search-label" :title="activeQuery || undefined">
             {{ activeQuery ? `搜索词：${activeQuery}` : "搜商家 / 地区 / 线路 / 型号…" }}
           </span>
           <kbd class="kbd-hint">⌘K</kbd>
@@ -353,11 +369,12 @@ onBeforeUnmount(() => {
           type="primary"
           plain
           data-action="clear-search"
-          title="清除当前关键词过滤"
+          aria-label="清除选机关键词"
+          title="清除选机关键词"
           @click="store.updateFilters({ q: '' })"
         >
           <ElIcon class="header-clear-icon"><Close /></ElIcon>
-          <span class="header-clear-label">清词</span>
+          <span class="header-clear-label">清除</span>
         </ElButton>
 
         <ElButton
@@ -481,6 +498,8 @@ onBeforeUnmount(() => {
             :data-capsule-count="headlineStats.hotEvents.length"
             @mouseenter="capsuleHovered = true"
             @mouseleave="capsuleHovered = false"
+            @focusin="capsuleFocused = true"
+            @focusout="capsuleFocused = false"
           >
             <button
               type="button"
@@ -500,10 +519,12 @@ onBeforeUnmount(() => {
                 :style="{ transform: `translateY(-${capsuleStep * 24}px)` }"
               >
                 <button
-                  v-for="ev in headlineStats.hotEvents"
+                  v-for="(ev, index) in headlineStats.hotEvents"
                   :key="ev.id || `${ev.productId}-${ev.at}`"
                   type="button"
                   class="live-capsule-item"
+                  :tabindex="index === capsuleStep ? 0 : -1"
+                  :aria-hidden="index === capsuleStep ? undefined : 'true'"
                   data-action="inspect-event"
                   :data-product-id="ev.productId || ''"
                   :title="`${ev.provider} ${ev.name} ${ev.price || ''}`"
@@ -535,9 +556,24 @@ onBeforeUnmount(() => {
               data-nav-view="radar"
               @click="store.setView('radar')"
             >
-              实时监控全网 {{ providers.length }} 家官方源库存与价格异动
+              {{ store.state.loadState === "ready" && !store.isStale.value ? "近 7 天暂无异动记录" : "查看库存与价格异动" }}
             </button>
 
+            <button
+              v-if="headlineStats.hotEvents.length"
+              class="event-motion-toggle"
+              type="button"
+              data-action="toggle-event-motion"
+              aria-label="暂停异动滚动"
+              :aria-pressed="store.state.eventMotionPaused"
+              :title="store.state.eventMotionPaused ? '继续滚动' : '暂停滚动，数据仍会更新'"
+              @click="store.state.eventMotionPaused = !store.state.eventMotionPaused"
+            >
+              <ElIcon :size="16" aria-hidden="true">
+                <VideoPlay v-if="store.state.eventMotionPaused" />
+                <VideoPause v-else />
+              </ElIcon>
+            </button>
             <button
               type="button"
               class="spotlight-cta"
@@ -545,7 +581,7 @@ onBeforeUnmount(() => {
               :aria-label="
                 headlineStats.events24h > 0
                   ? `异动榜 +${headlineStats.events24h}`
-                  : `异动榜 ${store.events.value.length}`
+                  : `异动榜 ${store.recentEvents.value.length}`
               "
               @click="store.setView('radar')"
             >
@@ -554,7 +590,7 @@ onBeforeUnmount(() => {
                 {{
                   headlineStats.events24h > 0
                     ? `+${headlineStats.events24h}`
-                    : store.events.value.length
+                    : store.recentEvents.value.length
                 }}
               </strong>
               <span aria-hidden="true">→</span>
@@ -568,10 +604,10 @@ onBeforeUnmount(() => {
             class="tele-stat is-ok"
             data-action="quick-stat"
             data-stat="available"
-            title="查看所有在售可购套餐"
+            title="查看快照中标记为在售的套餐"
             @click="handleQuickStat('available')"
           >
-            <span>现货</span><strong data-stat-available>{{ headlineStats.available }}</strong>
+            <span>{{ store.isStale.value ? "曾有货" : "现货" }}</span><strong data-stat-available>{{ headlineStats.available }}</strong>
           </button>
           <button
             type="button"
@@ -591,7 +627,7 @@ onBeforeUnmount(() => {
             title="仅看公布精确库存数量的套餐"
             @click="handleQuickStat('exact')"
           >
-            <span>精确库存</span><strong data-stat-exact>{{ headlineStats.exact }}</strong>
+            <span>{{ store.isStale.value ? "曾报余量" : "精确库存" }}</span><strong data-stat-exact>{{ headlineStats.exact }}</strong>
           </button>
           <button
             type="button"

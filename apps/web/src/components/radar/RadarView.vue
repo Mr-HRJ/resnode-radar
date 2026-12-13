@@ -14,13 +14,17 @@ import {
   formatPriceLabel,
   getAffiliateMeta,
   macroRegionsFor,
+  matchesSearchTerms,
   monitorFreshness,
   normalizeSearch,
   plain,
-  safeUrl
+  safeUrl,
+  searchTerms
 } from "@resnode-radar/contracts";
 import RadarSelect from "../ui/RadarSelect.vue";
+import ResultPager from "../ui/ResultPager.vue";
 import {
+  needsOrderCheck,
   renderSpecsParts,
   resolveGoHref,
   routeChipClass,
@@ -70,91 +74,59 @@ const marketCrossSection = computed(() => {
   return { availCount, homeAvail, cnOptAvail, exactAvail, topRegions };
 });
 
-const eventSummary = computed(() => {
-  const cutoff24 = props.store.nowMs.value - 24 * 3600 * 1000;
-  let totalAll = 0;
-  let restockAll = 0;
-  let restock24 = 0;
-  let soldoutAll = 0;
-  let soldout24 = 0;
-  let priceAll = 0;
-  let price24 = 0;
-
-  for (const ev of props.store.events.value) {
-    const ts = Date.parse(ev.at) || 0;
-    totalAll += 1;
-    if (ev.type === "restock") {
-      restockAll += 1;
-      if (ts >= cutoff24) restock24 += 1;
-    } else if (ev.type === "soldout") {
-      soldoutAll += 1;
-      if (ts >= cutoff24) soldout24 += 1;
-    } else if (ev.type === "price") {
-      priceAll += 1;
-      if (ts >= cutoff24) price24 += 1;
-    }
-  }
-  return {
-    totalAll,
-    restockAll,
-    restock24,
-    soldoutAll,
-    soldout24,
-    priceAll,
-    price24,
-    total24: restock24 + soldout24 + price24
-  };
-});
-
-const filteredEvents = computed(() => {
-  const rf = r.value;
-  const cutoffMs = props.store.nowMs.value - (WINDOW_HOURS[rf.window] || 168) * 3600 * 1000;
-  const query = normalizeSearch(rf.q);
-  const byId = planById.value;
-
-  return props.store.events.value.filter((ev) => {
-    const ts = Date.parse(ev.at) || 0;
-    if (ts < cutoffMs) return false;
-    if (rf.type !== "all" && ev.type !== rf.type) return false;
-    const livePlan = byId.get(ev.productId);
-    if (rf.savedOnly) {
-      if (!livePlan || !props.store.state.savedKeys.has(livePlan._key)) return false;
-    }
-    if (rf.region !== "all") {
-      const macros = macroRegionsFor({
-        region: ev.region,
-        name: ev.name,
-        provider: ev.provider
-      });
-      if (!macros.includes(rf.region)) return false;
-    }
-    if (query) {
-      const hay = normalizeSearch(
-        [
-          ev.provider,
-          ev.name,
-          ev.region,
-          ev.price,
-          ev.previousPrice,
-          livePlan?.route,
-          livePlan?._classify?.routeProfile?.headline,
-          livePlan?.bandwidth
-        ]
-          .map(plain)
-          .join(" ")
-      );
-      if (!hay.includes(query)) return false;
-    }
-    return true;
+// The category counts cover the same time, area, search and saved filters as the list.
+const matchingEvents = computed(() => {
+  const { window, q, savedOnly, region } = r.value;
+  const cutoff = props.store.nowMs.value - WINDOW_HOURS[window] * 3600_000;
+  const terms = searchTerms(q);
+  return props.store.recentEvents.value.filter((ev) => {
+    if (window !== "7d" && Date.parse(ev.at) < cutoff) return false;
+    const livePlan = planById.value.get(ev.productId);
+    if (savedOnly && (!livePlan || !props.store.state.savedKeys.has(livePlan._key))) return false;
+    if (region !== "all" && !macroRegionsFor(ev).includes(region)) return false;
+    if (!terms.length) return true;
+    const hay = normalizeSearch([
+      ev.provider, ev.name, ev.region, ev.price, ev.previousPrice,
+      livePlan?._search, livePlan?._classify?.routeProfile?.headline
+    ].map(plain).join(" "));
+    return matchesSearchTerms(hay, terms);
   });
 });
 
+const eventSummary = computed(() => {
+  const cutoff24 = props.store.nowMs.value - 24 * 3600_000;
+  let restockAll = 0;
+  let soldoutAll = 0;
+  let priceAll = 0;
+  let total24 = 0;
+  for (const ev of matchingEvents.value) {
+    if (ev.type === "restock") restockAll += 1;
+    else if (ev.type === "soldout") soldoutAll += 1;
+    else if (ev.type === "price") priceAll += 1;
+    if (Date.parse(ev.at) >= cutoff24) total24 += 1;
+  }
+  return { totalAll: matchingEvents.value.length, restockAll, soldoutAll, priceAll, total24 };
+});
+
+const filteredEvents = computed(() => {
+  const type = r.value.type;
+  return type === "all" ? matchingEvents.value : matchingEvents.value.filter((ev) => ev.type === type);
+});
+const { paging, visible, goToPage } = props.store.useResultPage(filteredEvents, r);
+
 const groupedDays = computed(() => {
   const groups = new Map();
-  for (const ev of filteredEvents.value) {
+  for (const ev of visible.value) {
     const day = formatDayKey(ev.at);
     if (!groups.has(day)) groups.set(day, []);
-    groups.get(day).push(ev);
+    const plan = planById.value.get(ev.productId);
+    groups.get(day).push({
+      ev, plan,
+      loc: getEventLoc(ev, plan),
+      route: getEventRoute(ev, plan),
+      bw: getEventBw(ev, plan),
+      meta: getRowMeta(ev, plan)
+    });
   }
   return [...groups.entries()];
 });
@@ -163,7 +135,7 @@ const trackingTitle = computed(() => {
   const tracking = props.store.rawPayload.value?.eventTracking;
   return tracking
     ? `保守观测口径 · 起始 ${formatDateTime(tracking.startedAt)} · 保留 ${tracking.retentionDays} 天（上限 ${tracking.limit} 条）`
-    : "仅基于连续快照唯一身份比对记录真实库存与同周期同币种价格异动";
+    : "根据连续快照记录库存变化，仅比较同币种、同周期的价格。";
 });
 
 function handleQuickJump(mode, region = null) {
@@ -287,7 +259,7 @@ function getRowMeta(ev, livePlan) {
     : "";
 
   return {
-    delta,
+    checkOrder: needsOrderCheck(livePlan, props.store.nowMs.value, props.store.isStale.value),
     rowTone,
     typeInfo,
     cnyEquiv,
@@ -341,7 +313,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
   </section>
 
   <template v-else>
-    <section class="radar-deck" aria-label="全网实时大盘指挥台">
+    <section class="radar-deck" aria-label="库存与价格异动">
       <div class="radar-deck-top">
         <div class="radar-deck-brand">
           <span class="radar-scanner-dial" aria-hidden="true">
@@ -383,20 +355,22 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <circle cx="14" cy="14" r="2" fill="var(--ok-dot)" />
             </svg>
           </span>
-          <h1 class="radar-deck-title" :title="trackingTitle">全网实时异动大盘</h1>
+          <h1 class="radar-deck-title" :title="trackingTitle">
+            {{ store.isStale.value ? "库存异动快照" : "全网实时异动大盘" }}
+          </h1>
         </div>
 
-        <div class="radar-deck-metrics" aria-label="实时现货横截面快跳">
+        <div class="radar-deck-metrics" aria-label="按快照库存筛选套餐">
           <div class="deck-stat-grid">
             <button
               type="button"
               class="deck-stat-chip"
               data-action="quick-stat"
               data-stat="available"
-              title="点击筛选全部在售现货"
+              title="查看快照中标记为在售的套餐"
               @click="handleQuickJump('available')"
             >
-              <span>在售现货</span>
+              <span>{{ store.isStale.value ? "快照在售" : "在售现货" }}</span>
               <strong class="market-mini-val num" style="color: var(--accent)">
                 {{ marketCrossSection.availCount }}
               </strong>
@@ -434,7 +408,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               title="点击仅看精确库存"
               @click="handleQuickJump('exact')"
             >
-              <span>精确库存</span>
+              <span>{{ store.isStale.value ? "曾报余量" : "精确库存" }}</span>
               <strong class="market-mini-val num" style="color: var(--ok-fg)">
                 {{ marketCrossSection.exactAvail }}
               </strong>
@@ -462,7 +436,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
           <div
             v-if="eventSummary.totalAll > 0"
             class="velocity-strip is-inline"
-            :title="`近 7 天真实观测构成：补货 ${eventSummary.restockAll} · 变价 ${eventSummary.priceAll} · 售罄 ${eventSummary.soldoutAll}`"
+            :title="`当前筛选范围内的补货 ${eventSummary.restockAll} · 变价 ${eventSummary.priceAll} · 售罄 ${eventSummary.soldoutAll}`"
           >
             <div class="velocity-bar" aria-hidden="true">
               <span
@@ -518,12 +492,13 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             :class="{ 'is-active': r.type === 'all' }"
             data-action="set-radar-type"
             data-radar-type="all"
+            :aria-pressed="r.type === 'all'"
             @click="store.patchRadar({ type: 'all' })"
           >
             <span>全部异动</span>
             <strong class="kpi-val num">{{ eventSummary.totalAll }}</strong>
             <span
-              v-if="eventSummary.total24 > 0"
+              v-if="r.window !== '24h' && eventSummary.total24 > 0"
               class="type-24h num"
               title="近 24h 新增"
             >
@@ -536,6 +511,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             :class="{ 'is-active': r.type === 'restock' }"
             data-action="set-radar-type"
             data-radar-type="restock"
+            :aria-pressed="r.type === 'restock'"
             @click="store.patchRadar({ type: 'restock' })"
           >
             <span>↑ 补货上架</span>
@@ -547,6 +523,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             :class="{ 'is-active': r.type === 'soldout' }"
             data-action="set-radar-type"
             data-radar-type="soldout"
+            :aria-pressed="r.type === 'soldout'"
             @click="store.patchRadar({ type: 'soldout' })"
           >
             <span>↓ 售罄下架</span>
@@ -558,6 +535,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             :class="{ 'is-active': r.type === 'price' }"
             data-action="set-radar-type"
             data-radar-type="price"
+            :aria-pressed="r.type === 'price'"
             @click="store.patchRadar({ type: 'price' })"
           >
             <span>⇄ 同周期变价</span>
@@ -645,25 +623,34 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
     </section>
 
     <section v-if="filteredEvents.length === 0" class="empty-state-card">
-      <ElEmpty
-        description="当前筛选条件下暂无异动事件，可以切回「7天」窗口或重置筛选查看全部已观测记录。"
-        :image-size="76"
-      >
+      <ElEmpty v-if="store.recentEvents.value.length" description="没有符合这些条件的异动记录。" :image-size="76">
+        <ElButton class="radar-el-btn" type="primary" data-action="reset-radar" @click="store.resetRadar()">
+          显示全部 7 天异动
+        </ElButton>
+      </ElEmpty>
+      <ElEmpty v-else-if="store.isStale.value" description="快照已过期，无法确认近 7 天的库存和价格变化。" :image-size="76">
         <ElButton
           class="radar-el-btn"
           type="primary"
-          data-action="reset-radar"
-          @click="store.resetRadar()"
+          data-action="refresh-snapshot"
+          :loading="store.state.refreshing"
+          @click="store.refreshSnapshot({ force: true })"
         >
-          显示全部 7 天异动
+          重新读取快照
+        </ElButton>
+      </ElEmpty>
+      <ElEmpty v-else description="近 7 天没有记录到补货、售罄或价格变化。" :image-size="76">
+        <ElButton class="radar-el-btn" type="primary" data-nav-view="terminal" @click="store.setView('terminal')">
+          查看选机列表
         </ElButton>
       </ElEmpty>
     </section>
 
+    <ResultPager :paging="paging" label="异动记录" @change="goToPage" />
     <section v-for="[day, items] in groupedDays" :key="day" class="tape-day-group">
       <div class="tape-day-heading">
         <span>{{ day }}</span>
-        <span class="pill num">{{ items.length }} 条记录</span>
+        <span class="pill num">{{ paging.pages > 1 ? "本页 " : "" }}{{ items.length }} 条记录</span>
       </div>
       <div class="tape-list">
         <table class="radar-tape-table" :aria-label="`${day} 异动记录表`">
@@ -673,7 +660,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <th scope="col" class="col-tape-event">异动类型</th>
               <th scope="col" class="col-tape-plan">商家与套餐型号</th>
               <th scope="col" class="col-tape-loc">机房位置</th>
-              <th scope="col" class="col-tape-net">回程线路 · 三网明细</th>
+              <th scope="col" class="col-tape-net">回程线路</th>
               <th scope="col" class="col-tape-bw">带宽 / 流量</th>
               <th scope="col" class="col-tape-price">异动价格</th>
               <th scope="col" class="col-tape-status">当前状态</th>
@@ -682,23 +669,19 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
           </thead>
           <tbody>
             <tr
-              v-for="(ev, idx) in items"
+              v-for="({ ev, plan, meta, loc, route, bw }, idx) in items"
               :key="ev.id || `${ev.productId}-${ev.at}-${idx}`"
               class="tape-row"
               :class="[
-                getRowMeta(ev, planById.get(ev.productId)).rowTone,
-                planById.get(ev.productId) ? 'is-clickable' : 'is-offline',
+                meta.rowTone,
+                plan ? 'is-clickable' : 'is-offline',
                 {
-                  'is-currently-unavailable': getRowMeta(ev, planById.get(ev.productId))
-                    .isCurrentlyUnavailable
+                  'is-currently-unavailable': meta.isCurrentlyUnavailable
                 }
               ]"
-              :style="{ '--stagger-i': Math.min(idx, 14) }"
-              :data-action="planById.get(ev.productId) ? 'inspect-plan' : undefined"
-              :data-product-id="
-                planById.get(ev.productId) ? planById.get(ev.productId).id : undefined
-              "
-              @click="handleTapeRowClick($event, planById.get(ev.productId))"
+              :data-action="plan ? 'inspect-plan' : undefined"
+              :data-product-id="plan?.id"
+              @click="handleTapeRowClick($event, plan)"
             >
               <!-- Time -->
               <td class="col-tape-time">
@@ -711,15 +694,15 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                     {{ formatClockTime(ev.at) }}
                   </time>
                   <span class="tape-age">
-                    {{ getRowMeta(ev, planById.get(ev.productId)).ageInfo.label }}
+                    {{ meta.ageInfo.label }}
                   </span>
                 </div>
               </td>
 
               <!-- Event type -->
               <td class="col-tape-event">
-                <span :class="getRowMeta(ev, planById.get(ev.productId)).typeInfo.cls">
-                  {{ getRowMeta(ev, planById.get(ev.productId)).typeInfo.text }}
+                <span :class="meta.typeInfo.cls">
+                  {{ meta.typeInfo.text }}
                 </span>
               </td>
 
@@ -730,38 +713,38 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                     <strong class="provider-brand" :title="plain(ev.provider)">
                       {{
                         shortProviderLabel(
-                          planById.get(ev.productId)?._providerName || ev.provider
+                          plan?._providerName || ev.provider
                         )
                       }}
                     </strong>
                     <span
-                      v-if="planById.get(ev.productId)?._classify?.isResidential"
+                      v-if="plan?._classify?.isResidential"
                       class="net-micro-tag is-home"
                     >
                       真家宽
                     </span>
                     <span
-                      v-else-if="planById.get(ev.productId)?._classify?.isNativeIp"
+                      v-else-if="plan?._classify?.isNativeIp"
                       class="net-micro-tag is-native"
                     >
                       原生IP
                     </span>
                     <button
-                      v-if="getRowMeta(ev, planById.get(ev.productId)).affMeta.hasPromo"
+                      v-if="meta.affMeta.hasPromo"
                       type="button"
                       class="promo-copy-chip"
                       data-stop-row
                       data-action="copy-promo"
-                      :data-promo-code="getRowMeta(ev, planById.get(ev.productId)).affMeta.promoCode"
-                      :title="`${getRowMeta(ev, planById.get(ev.productId)).affMeta.promoLabel} · 点击复制`"
+                      :data-promo-code="meta.affMeta.promoCode"
+                      :title="`${meta.affMeta.promoLabel} · 点击复制`"
                       @click.stop="
                         store.copyPromoCode(
-                          getRowMeta(ev, planById.get(ev.productId)).affMeta.promoCode,
-                          planById.get(ev.productId)?._providerName || plain(ev.provider)
+                          meta.affMeta.promoCode,
+                          plan?._providerName || plain(ev.provider)
                         )
                       "
                     >
-                      优惠码 {{ getRowMeta(ev, planById.get(ev.productId)).affMeta.promoCode }}
+                      优惠码 {{ meta.affMeta.promoCode }}
                     </button>
                   </div>
                   <div class="tape-plan-title" :title="plain(ev.name)">
@@ -773,9 +756,9 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <!-- Location -->
               <td class="col-tape-loc">
                 <div
-                  v-if="getEventLoc(ev, planById.get(ev.productId)).isPending"
+                  v-if="loc.isPending"
                   class="loc-cell is-pending"
-                  :title="getEventLoc(ev, planById.get(ev.productId)).fullTitle"
+                  :title="loc.fullTitle"
                 >
                   <div class="loc-primary-row">
                     <span class="iso-code">--</span>
@@ -785,21 +768,21 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                 <div
                   v-else
                   class="loc-cell"
-                  :title="getEventLoc(ev, planById.get(ev.productId)).fullTitle"
+                  :title="loc.fullTitle"
                 >
                   <div class="loc-primary-row">
                     <span class="iso-code">
-                      {{ getEventLoc(ev, planById.get(ev.productId)).code }}
+                      {{ loc.code }}
                     </span>
                     <strong class="loc-city">
-                      {{ getEventLoc(ev, planById.get(ev.productId)).primary }}
+                      {{ loc.primary }}
                     </strong>
                   </div>
                   <span
-                    v-if="getEventLoc(ev, planById.get(ev.productId)).sub"
+                    v-if="loc.sub"
                     class="loc-sub"
                   >
-                    {{ getEventLoc(ev, planById.get(ev.productId)).sub }}
+                    {{ loc.sub }}
                   </span>
                 </div>
               </td>
@@ -807,7 +790,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <!-- Route -->
               <td class="col-tape-net">
                 <div
-                  v-if="getEventRoute(ev, planById.get(ev.productId)).missing"
+                  v-if="route.missing"
                   class="route-cell-stack"
                 >
                   <span
@@ -820,19 +803,19 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                 <div
                   v-else
                   class="route-cell-stack"
-                  :title="getEventRoute(ev, planById.get(ev.productId)).title"
+                  :title="route.title"
                 >
                   <div class="route-headline-row">
                     <span
                       class="route-headline"
-                      :class="`is-${getEventRoute(ev, planById.get(ev.productId)).headlineTone}`"
+                      :class="`is-${route.headlineTone}`"
                     >
-                      {{ getEventRoute(ev, planById.get(ev.productId)).headline }}
+                      {{ route.headline }}
                     </span>
                   </div>
                   <div class="route-chips-row">
                     <span
-                      v-for="ch in getEventRoute(ev, planById.get(ev.productId)).chips"
+                      v-for="ch in route.chips"
                       :key="ch.label"
                       :class="routeChipClass(ch.tone)"
                     >
@@ -845,45 +828,45 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <!-- Bandwidth -->
               <td class="col-tape-bw">
                 <div
-                  v-if="getEventBw(ev, planById.get(ev.productId)).live"
+                  v-if="bw.live"
                   class="bw-stack"
                 >
                   <span
-                    v-if="getEventBw(ev, planById.get(ev.productId)).sp.bw"
+                    v-if="bw.sp.bw"
                     class="bw-highlight num"
-                    :title="getEventBw(ev, planById.get(ev.productId)).sp.compactNet"
+                    :title="bw.sp.compactNet"
                   >
-                    {{ getEventBw(ev, planById.get(ev.productId)).sp.bw }}
+                    {{ bw.sp.bw }}
                   </span>
                   <span
-                    v-else-if="getEventBw(ev, planById.get(ev.productId)).sp.fallbackNet"
+                    v-else-if="bw.sp.fallbackNet"
                     class="spec-line"
-                    :title="getEventBw(ev, planById.get(ev.productId)).sp.fallbackNet"
+                    :title="bw.sp.fallbackNet"
                   >
-                    {{ getEventBw(ev, planById.get(ev.productId)).sp.fallbackNet }}
+                    {{ bw.sp.fallbackNet }}
                   </span>
                   <span v-else class="spec-line is-missing">未标明</span>
 
                   <span
-                    v-if="getEventBw(ev, planById.get(ev.productId)).sp.isUnlimited"
+                    v-if="bw.sp.isUnlimited"
                     class="traffic-unlimited"
                   >
                     不限流量
                   </span>
                   <span
-                    v-else-if="getEventBw(ev, planById.get(ev.productId)).sp.traffic"
+                    v-else-if="bw.sp.traffic"
                     class="spec-line is-sub num"
-                    :title="getEventBw(ev, planById.get(ev.productId)).rawTraffic"
+                    :title="bw.rawTraffic"
                   >
-                    {{ getEventBw(ev, planById.get(ev.productId)).sp.traffic }}
+                    {{ bw.sp.traffic }}
                   </span>
                 </div>
                 <div
-                  v-else-if="getEventBw(ev, planById.get(ev.productId)).speed"
+                  v-else-if="bw.speed"
                   class="bw-stack"
                 >
                   <span class="bw-highlight num">
-                    {{ getEventBw(ev, planById.get(ev.productId)).speed }}
+                    {{ bw.speed }}
                   </span>
                 </div>
                 <div v-else class="bw-stack">
@@ -921,19 +904,25 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                     观测余 {{ ev.stockCount }}
                   </span>
                   <span
-                    v-else-if="getRowMeta(ev, planById.get(ev.productId)).cnyEquiv"
+                    v-else-if="meta.cnyEquiv"
                     class="price-sub num"
                   >
-                    {{ getRowMeta(ev, planById.get(ev.productId)).cnyEquiv }}
+                    {{ meta.cnyEquiv }}
                   </span>
                 </div>
               </td>
 
               <!-- Current Status -->
               <td class="col-tape-status">
-                <template v-if="planById.get(ev.productId)">
+                <template v-if="plan">
                   <span
-                    v-if="planById.get(ev.productId).status === 'available'"
+                    v-if="plan.status === 'available' && meta.checkOrder"
+                    class="pill pill-warn tape-status-pill"
+                  >
+                    待核验
+                  </span>
+                  <span
+                    v-else-if="plan.status === 'available'"
                     class="pill pill-ok tape-status-pill num"
                   >
                     <span
@@ -942,13 +931,13 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                       aria-hidden="true"
                     ></span>
                     仍可购{{
-                      planById.get(ev.productId)._isExactStock
-                        ? ` · 余${planById.get(ev.productId).stockCount}`
+                      plan._isExactStock
+                        ? ` · 余${plan.stockCount}`
                         : ""
                     }}
                   </span>
                   <span
-                    v-else-if="planById.get(ev.productId).status === 'unavailable'"
+                    v-else-if="plan.status === 'unavailable'"
                     class="pill pill-neutral tape-status-pill"
                   >
                     已售罄
@@ -968,27 +957,29 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
               <td class="col-tape-act">
                 <div class="row-actions" data-stop-row @click.stop>
                   <ElButton
-                    v-if="planById.get(ev.productId)"
+                    v-if="plan"
                     size="small"
                     type="primary"
                     plain
                     class="radar-el-btn"
                     data-action="inspect-plan"
-                    :data-product-id="planById.get(ev.productId).id"
-                    @click.stop="store.openInspector(planById.get(ev.productId).id)"
+                    :data-product-id="plan.id"
+                    @click.stop="store.openInspector(plan.id)"
                   >
                     证据
                   </ElButton>
                   <a
-                    v-if="getRowMeta(ev, planById.get(ev.productId)).orderHref"
+                    v-if="meta.orderHref"
                     class="btn-buy-cta"
+                    :class="{ 'is-verify': meta.checkOrder }"
+                    :aria-label="`${meta.checkOrder ? '去官网核验' : '前往官方订购页'}：${plain(ev.name)}`"
                     style="height: 26px; padding: 0 9px; font-size: 11px"
-                    :href="getRowMeta(ev, planById.get(ev.productId)).orderHref"
+                    :href="meta.orderHref"
                     target="_blank"
                     rel="sponsored nofollow noopener noreferrer"
                     @click.stop
                   >
-                    直达 ↗
+                    {{ meta.checkOrder ? "核验" : "直达" }} ↗
                   </a>
                   <span v-else class="spec-line is-missing">—</span>
                 </div>
@@ -998,5 +989,6 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
         </table>
       </div>
     </section>
+    <ResultPager :paging="paging" label="异动记录" bottom @change="goToPage" />
   </template>
 </template>

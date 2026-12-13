@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { nextTick } from "vue";
-import { formatSnapshotId, projectToCompact } from "@resnode-radar/contracts";
+import { PAGE_STEP, formatSnapshotId, projectToCompact, providers } from "@resnode-radar/contracts";
 import AnnouncementsCard from "../src/components/radar/AnnouncementsCard.vue";
 import { mountApp } from "../src/main.js";
 import { mountReviewDossier } from "../src/review-main.js";
@@ -291,6 +291,370 @@ afterEach(() => {
     activeApps.pop().dispose();
   }
   vi.restoreAllMocks();
+});
+
+describe("Workbench navigation and discovery", () => {
+  async function openWorkbench(url = "/", width = 1440, payload = makeBasePayload()) {
+    setupHostDom(url);
+    window.innerWidth = width;
+    const app = mountApp({
+      endpoint: "data/products.json",
+      fetchImpl: async () => Response.json(payload),
+      statsEndpoint: ""
+    });
+    activeApps.push(app);
+    await flushUi(app);
+    return app.store;
+  }
+
+  it("shows removable desktop constraints even when specs are closed and preserves other URL state", async () => {
+    const store = await openWorkbench("/?minP=9&maxP=60&mem=2&cycle=monthly&fixedPrice=1&sort=cny-asc");
+    const chip = (key) => document.querySelector(`[data-filter-dock] [data-remove-filter="${key}"]`);
+    expect(document.querySelector("[data-specs-panel]")).toBeNull();
+    expect(chip("priceRange")?.textContent).toContain("9–60");
+    expect(chip("memory")?.textContent).toContain("2GB");
+    expect(chip("fixedPriceOnly")?.textContent).toContain("明码固定周期");
+    chip("priceRange").focus();
+    chip("priceRange").click();
+    await nextTick();
+    expect(chip("priceRange")).toBeNull();
+    expect(document.activeElement).toBe(chip("cycle"));
+    expect(store.state.filters).toMatchObject({ minPrice: "", maxPrice: "", memory: "2", cycle: "monthly" });
+    expect(window.location.search).not.toMatch(/minP|maxP/);
+    expect(window.location.search).toContain("sort=cny-asc");
+    document.querySelector("[data-action='toggle-quick-fixed']").click();
+    await nextTick();
+    expect(chip("fixedPriceOnly")).toBeNull();
+    expect(window.location.search).not.toContain("fixedPrice");
+  });
+
+  it("offers full billing, inventory, watchlist and datacenter controls on a phone", async () => {
+    const store = await openWorkbench("/", 390);
+    const sheet = document.querySelector("[data-mobile-filter-sheet]");
+    document.querySelector("[data-action='open-mobile-rail']").click();
+    await nextTick();
+    for (const field of ["cycle", "status"]) {
+      expect(sheet.querySelector(`[data-filter-select="${field}"] [role='combobox']`)).toBeTruthy();
+    }
+    sheet.querySelector("[data-track='vps']").click();
+    for (const field of ["fixedPriceOnly", "savedOnly"]) {
+      sheet.querySelector(`[data-filter-toggle="${field}"] input`).click();
+      await nextTick();
+      expect(store.state.filters[field]).toBe(true);
+    }
+    expect(store.state.filters.track).toBe("vps");
+    expect(window.location.search).toContain("saved=1");
+    expect(window.location.search).toContain("fixedPrice=1");
+    expect(document.querySelector(".mobile-quick-bar [data-filter-select='sort']")).toBeTruthy();
+    expect(document.querySelector(".mobile-quick-bar [data-action='copy-share-url']")).toBeTruthy();
+    expect(document.querySelector("[data-zero-results]")?.textContent).toContain("还没有收藏");
+    sheet.querySelector("[data-action='reset-filters']").click();
+    await nextTick();
+    expect(store.filteredTerminalPlans.value.length).toBe(3);
+  });
+
+  it("matches multiple search terms consistently in suggestions and results with keyboard access", async () => {
+    const store = await openWorkbench();
+    store.setPaletteOpen(true, "9929   搬瓦工");
+    await flushUi();
+    const plan = document.querySelector("[data-action='palette-plan']");
+    expect(plan?.getAttribute("data-product-id")).toBe("bwh-ams-hit");
+    const input = document.querySelector("[data-palette-input]");
+    input.focus();
+    const arrow = (key, isComposing = false) =>
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing, bubbles: true, cancelable: true }));
+    arrow("ArrowDown", true);
+    expect(document.activeElement).toBe(input);
+    arrow("ArrowDown");
+    expect(document.activeElement).toBe(document.querySelector("[data-action='palette-filter-q']"));
+    arrow("ArrowUp");
+    expect(document.activeElement).toBe(input);
+    arrow("Enter");
+    await nextTick();
+    expect(store.filteredTerminalPlans.value.map((p) => p.id)).toEqual(["bwh-ams-hit"]);
+  });
+
+  it("keeps results stable when saving without a saved-only filter and exposes column sort state", async () => {
+    const store = await openWorkbench();
+    const initial = store.filteredTerminalPlans.value;
+    store.toggleSave(initial[0]._key);
+    expect(store.filteredTerminalPlans.value).toBe(initial);
+    const price = document.querySelector("[data-sort-col='price']");
+    price.click();
+    await nextTick();
+    expect(price.closest("th").getAttribute("aria-sort")).toBe("ascending");
+    price.click();
+    await nextTick();
+    expect(price.closest("th").getAttribute("aria-sort")).toBe("descending");
+    document.querySelector("[data-sort-col='stock']").click();
+    await nextTick();
+    expect(document.querySelector("th.col-stock").getAttribute("aria-sort")).toBe("descending");
+    expect(document.querySelector("th.col-price").hasAttribute("aria-sort")).toBe(false);
+    store.updateFilters({ savedOnly: true });
+    expect(store.filteredTerminalPlans.value).toEqual([initial[0]]);
+    store.toggleSave(initial[0]._key);
+    expect(store.filteredTerminalPlans.value).toHaveLength(0);
+  });
+
+  it("limits Tab stops to visible or distinct events, and distinguishes historical inventory from a purchase", async () => {
+    const payload = makeBasePayload();
+    payload.products[1].status = "unavailable";
+    payload.products[1].statusLabel = "缺货";
+    payload.events = payload.events.slice(0, 2);
+    const store = await openWorkbench("/?status=all", 1440, payload);
+    const tabbable = (selector) => [...document.querySelectorAll(selector)].filter((b) => b.tabIndex >= 0);
+    expect(tabbable(".live-capsule-item")).toHaveLength(1);
+    expect(tabbable(".live-ticker-item")).toHaveLength(2);
+    for (const layout of ["table", "grid"]) {
+      store.setLayout(layout);
+      await nextTick();
+      const row = document.querySelector("[data-action='inspect-plan'][data-product-id='dc-native']");
+      expect(row.querySelector("a.btn-buy-cta")?.textContent).toContain("核验");
+      expect(row.querySelector("a.btn-buy-cta")?.getAttribute("rel")).toContain("noopener");
+    }
+  });
+
+  it("distinguishes unknown inventory from available stock awaiting verification", async () => {
+    const payload = makeBasePayload();
+    Object.assign(payload.products[1], { status: "unknown", statusLabel: "库存未公开" });
+    payload.products[0].verification = { state: "unverified", verifiedAt: null };
+    const store = await openWorkbench("/?status=unknown", 1440, payload);
+    expect(store.filteredTerminalPlans.value.map((p) => p.id)).toEqual(["dc-native"]);
+    const selectors = document.querySelectorAll("[data-filter-select='status']");
+    expect(selectors.length).toBeGreaterThan(0);
+    for (const select of selectors) expect(select.textContent).toContain("状态未知");
+    expect(document.querySelector("[data-remove-filter='status']").textContent).toContain("状态未知");
+    expect(document.querySelector(".stock-stack .pill").textContent.trim()).toBe("状态未知");
+    store.updateFilters({ status: "available" });
+    await nextTick();
+    expect(document.querySelector("tr[data-product-id='dc-native']")).toBeNull();
+    expect(document.querySelector("tr[data-product-id='home-att'] .stock-stack .pill").textContent.trim()).toBe("待核验");
+  });
+
+  it("marks expired and individually unverified stock consistently while keeping last known counts", async () => {
+    const payload = makeBasePayload();
+    payload.products[1].verification = { state: "unverified", verifiedAt: null };
+    const store = await openWorkbench("/", 1440, payload);
+    const find = (id) => document.querySelector(`[data-action='inspect-plan'][data-product-id='${id}']`);
+    expect(find("home-att").querySelector(".stock-stack").textContent).toContain("紧俏现货");
+    expect(find("dc-native").querySelector(".stock-stack").textContent).toContain("待核验");
+    expect(find("dc-native").querySelector(".btn-buy-cta").textContent).toContain("核验");
+    store.tickClock(Date.parse(payload.generatedAt) + 31 * 60_000);
+    await nextTick();
+    for (const layout of ["table", "grid"]) {
+      store.setLayout(layout);
+      await nextTick();
+      const row = find("home-att");
+      expect(row.querySelector(".stock-stack").textContent).toContain("快照余 4");
+      expect(row.querySelector(".stock-stack").textContent).toContain("待核验");
+      expect(row.querySelector(".btn-buy-cta").textContent).toContain("核验");
+      expect(row.querySelector(".stock-stack .radar-ping-dot")).toBeNull();
+    }
+    store.toggleSave(store.plans.value.find((p) => p.id === "home-att")._key);
+    store.setSavedDrawerOpen(true);
+    await flushUi();
+    expect(document.querySelector("[data-saved-backdrop]").textContent).toContain("待核验");
+  });
+
+  it("keeps events outside the seven-day window out of live indicators and the event tape", async () => {
+    const payload = makeBasePayload();
+    payload.events[0].at = new Date(Date.now() - 8 * 86400_000).toISOString();
+    payload.events[1].at = new Date(Date.now() + 10 * 60_000).toISOString();
+    payload.events = payload.events.slice(0, 2);
+    const store = await openWorkbench("/", 1440, payload);
+    expect(document.querySelector(".live-capsule-item")).toBeNull();
+    expect(document.querySelector(".live-ticker-item")).toBeNull();
+    expect(document.querySelector(".ws-nav [data-nav-view='radar'] .ws-tab-count")).toBeNull();
+    expect(document.querySelector(".spotlight-cta strong").textContent).toBe("0");
+    store.setView("radar");
+    await flushUi();
+    expect(document.querySelectorAll(".tape-row")).toHaveLength(0);
+    expect(document.querySelector("[data-radar-type='all'] .kpi-val").textContent).toBe("0");
+  });
+
+  it("offers an actionable empty tape and only resets filters when other events exist", async () => {
+    const store = await openWorkbench("/?view=radar&radarQ=none-match");
+    const empty = () => document.querySelector(".empty-state-card");
+    empty().querySelector("[data-action='reset-radar']").click();
+    await nextTick();
+    expect(document.querySelectorAll(".tape-row")).toHaveLength(3);
+    store.tickClock(store.nowMs.value + 8 * 86400_000);
+    await nextTick();
+    expect(empty().querySelector("[data-action='reset-radar']")).toBeNull();
+    expect(empty().textContent).toContain("快照已过期");
+    expect(empty().querySelector("[data-action='refresh-snapshot']")).toBeTruthy();
+    expect(document.querySelector(".radar-deck-title").textContent).not.toContain("实时");
+    expect(document.querySelector(".deck-stat-grid").textContent).toContain("快照在售");
+  });
+
+  it("links the quiet seven-day tape to plan discovery without a redundant filter reset", async () => {
+    const payload = makeBasePayload();
+    payload.events = [];
+    const store = await openWorkbench("/?view=radar", 390, payload);
+    const empty = document.querySelector(".empty-state-card");
+    expect(empty.textContent).toContain("近 7 天没有记录");
+    expect(empty.querySelector("[data-action='reset-radar']")).toBeNull();
+    empty.querySelector("[data-nav-view='terminal']").click();
+    await nextTick();
+    expect(store.state.view).toBe("terminal");
+  });
+
+  it("does not imply current collection or inventory on other views after expiry", async () => {
+    const store = await openWorkbench("/?view=providers");
+    const card = () => document.querySelector(".provider-card[data-provider-id='bwh']");
+    expect(card().textContent).toContain("正常采集");
+    store.tickClock(store.nowMs.value + 36 * 60_000);
+    await nextTick();
+    expect(card().textContent).toContain("快照过期");
+    expect(card().textContent).not.toContain("正常采集");
+    expect(document.querySelector(".provider-card[data-provider-id='dmit']").textContent).toContain("受阻");
+    store.setView("guide");
+    await flushUi();
+    expect(document.querySelector("[data-preset='exact-stock'] .preset-live-cnt").textContent).toContain("快照");
+    store.setPaletteOpen(true);
+    await flushUi();
+    expect(document.querySelector(".palette-results").textContent).not.toContain("精确库存现货");
+  });
+
+  it("can pause live updates without stopping the data clock and gives each workspace a tab title", async () => {
+    const store = await openWorkbench();
+    const original = document.title;
+    const toggle = document.querySelector('[data-action="toggle-event-motion"]');
+    expect(toggle?.getAttribute("aria-pressed")).toBe("false");
+    toggle.click();
+    await nextTick();
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector(".live-ticker-ribbon").classList.contains("is-paused")).toBe(true);
+    store.setView("providers");
+    await flushUi();
+    expect(document.title).toContain("商家名录");
+    store.setView("terminal");
+    await nextTick();
+    expect(document.title).toBe(original);
+    expect(document.querySelector(".live-ticker-ribbon").classList.contains("is-paused")).toBe(true);
+    store.tickClock(store.nowMs.value + 8 * 86400_000);
+    await nextTick();
+    expect(document.querySelector(".live-ticker-ribbon")).toBeNull();
+  });
+
+  it("starts a new workspace at the top without scrolling on in-place filter changes", async () => {
+    const store = await openWorkbench();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    vi.spyOn(window, "scrollY", "get").mockReturnValue(6100);
+    store.setView("providers");
+    expect(scroll).toHaveBeenCalledWith({ top: 0, behavior: "instant" });
+    scroll.mockClear();
+    store.patchProviders({ q: "Lisa" });
+    expect(scroll).not.toHaveBeenCalled();
+    store.drillProvider("lisahost");
+    expect(scroll).toHaveBeenCalledTimes(1);
+  });
+
+  it("pages the full event tape, searches beyond page one and resets the page with each filter", async () => {
+    const payload = makeBasePayload();
+    payload.events = [
+      ...Array.from({ length: 2 * PAGE_STEP }, (_, i) => ({
+        ...payload.events[0],
+        at: new Date(Date.now() - (i + 1) * 30_000).toISOString(),
+        id: `recent-${i}`,
+        name: `加州套餐 ${i}`
+      })),
+      payload.events[1]
+    ];
+    const store = await openWorkbench("/?view=radar", 1440, payload);
+    const rows = () => document.querySelectorAll(".tape-row");
+    expect(rows()).toHaveLength(PAGE_STEP);
+    expect(document.querySelector(".radar-hit-count strong").textContent).toBe(String(payload.events.length));
+    document.querySelector('[data-page="2"]').click();
+    await nextTick();
+    expect(window.location.search).toContain("radarPage=2");
+    expect(rows()[0].textContent).toContain(`加州套餐 ${PAGE_STEP}`);
+    document.querySelector('[data-page="3"]').click();
+    await nextTick();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain("JP-CN2-Starter");
+    store.patchRadar({ q: "日本  ZoroCloud" });
+    await nextTick();
+    expect(window.location.search).not.toContain("radarPage");
+    expect(document.querySelector(".result-pager")).toBeNull();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].getAttribute("data-product-id")).toBe("dc-native");
+  });
+
+  it("keeps radar metrics within the time window and labels expired inventory for verification", async () => {
+    const payload = makeBasePayload(Date.now() - 36 * 60_000);
+    payload.events[0].at = new Date(Date.now() - 36 * 3600_000).toISOString();
+    const store = await openWorkbench("/?view=radar&radarWin=24h", 1440, payload);
+    const count = (type) => document.querySelector(`[data-radar-type='${type}'] .kpi-val`).textContent;
+    expect(count("all")).toBe("2");
+    expect(count("restock")).toBe("0");
+    const priceRow = document.querySelector(".tape-row[data-product-id='dc-native']");
+    expect(priceRow.querySelector(".col-tape-status").textContent).toContain("核验");
+    expect(priceRow.querySelector(".btn-buy-cta").textContent).toContain("核验");
+    store.patchRadar({ window: "7d", q: "美国" });
+    await nextTick();
+    expect(count("all")).toBe("1");
+    expect(count("restock")).toBe("1");
+    expect(count("price")).toBe("0");
+  });
+
+  it("restores provider pages from a link, clamps out-of-range pages, and searches all providers", async () => {
+    const store = await openWorkbench("/?view=providers&provPage=2");
+    const cards = () => [...document.querySelectorAll(".provider-card")];
+    const page = () => document.querySelector(".result-pager [aria-current='page']")?.textContent;
+    expect(page()).toBe("2");
+    expect(cards()).toHaveLength(PAGE_STEP);
+    const second = cards()[0].dataset.providerId;
+    store.setProvidersSort("name-asc");
+    await nextTick();
+    expect(page()).toBe("1");
+    expect(window.location.search).not.toContain("provPage");
+    window.history.replaceState(null, "", "/?view=providers&provPage=2");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await nextTick();
+    expect(cards()[0].dataset.providerId).toBe(second);
+    window.history.replaceState(null, "", "/?view=providers&provPage=999");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await nextTick();
+    const last = Math.ceil(providers.length / PAGE_STEP);
+    expect(page()).toBe(String(last));
+    expect(window.location.search).toContain(`provPage=${last}`);
+    store.patchProviders({ q: "搬瓦工  BWH" });
+    await nextTick();
+    expect(cards().map((el) => el.dataset.providerId)).toEqual(["bwh"]);
+    expect(window.location.search).not.toContain("provPage");
+  });
+
+  it("only advertises a comparable monthly minimum and preserves source prices without fresh FX", async () => {
+    const payload = makeBasePayload();
+    payload.exchangeRates.date = "2000-01-01";
+    await openWorkbench("/?view=providers", 1440, payload);
+    const usdCard = document.querySelector(".provider-card[data-provider-id='bwh']");
+    expect(usdCard.querySelector(".prov-sample-price").textContent).toContain("$39");
+    expect(usdCard.querySelector(".prov-price-floor")).toBeNull();
+    const cnyCard = document.querySelector(".provider-card[data-provider-id='zorocloud']");
+    expect(cnyCard.querySelector(".prov-price-floor").textContent).toMatch(/月均.*39/);
+  });
+
+  it("counts only official order evidence as L2 when a plan is unverified", async () => {
+    const payload = makeBasePayload();
+    payload.products[2].evidenceLevel = { value: "unverified", label: "未核验", rank: 6 };
+    payload.products[2].statusLabel = "需核验";
+    await openWorkbench("/?view=guide", 1440, payload);
+    const l2 = [...document.querySelectorAll(".anatomy-row")].find((el) => el.textContent.includes("L2"));
+    expect(l2.querySelector(".anatomy-quote").textContent).toMatch(/当前\s*1\s*款/);
+  });
+
+  it("uses real route availability in the guide and shares a single monthly budget limit", async () => {
+    const store = await openWorkbench("/?view=guide");
+    const cn2 = document.querySelector("[data-action='guide-jump-route'][data-route='cn2']").closest(".route-ladder-row");
+    expect(cn2.querySelector(".ladder-col-meter")?.textContent).toMatch(/在售.*2\s*\/\s*3/s);
+    document.querySelector("[data-preset='budget-monthly']").click();
+    await nextTick();
+    expect(store.state.filters).toMatchObject({ budget: "all", maxPrice: "60", fixedPriceOnly: true, cycle: "monthly" });
+    expect(window.location.search).not.toContain("budget=");
+    expect(store.filteredTerminalPlans.value.map((p) => p.id)).toEqual(["dc-native"]);
+  });
 });
 
 describe("AnnouncementsCard XSS & rendering guarantees", () => {

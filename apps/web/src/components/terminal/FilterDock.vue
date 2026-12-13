@@ -21,12 +21,15 @@ import {
   TRAFFIC_OPTIONS,
   fxFreshness,
   listActiveFilterBadges,
+  matchesSearchTerms,
   normalizeSearch,
-  rankProvidersByPopularity
+  rankProviderFacets,
+  searchTerms
 } from "@resnode-radar/contracts";
 import TagSvgIcon from "../icons/TagSvgIcon.vue";
 import ShopTagBadge from "../icons/ShopTagBadge.vue";
 import RadarSelect from "../ui/RadarSelect.vue";
+import FilterChips from "./FilterChips.vue";
 import { shortProviderLabel } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
@@ -52,6 +55,13 @@ const shopSearchRef = ref(null);
 const mobileSheetRef = ref(null);
 let mobileRailOpenerEl = null;
 const f = computed(() => props.store.state.filters);
+const tracks = [
+  ["all", "全部", "全部定位"],
+  ["home", "真家宽", "真家宽 / 双ISP"],
+  ["cn-opt", "CN优化", "CN优化直连"],
+  ["landing", "纯落地", "国际纯落地"],
+  ["vps", "机房VPS", "机房VPS"]
+];
 
 const regionSelectOptions = computed(() =>
   MACRO_REGIONS.map((r) => {
@@ -89,7 +99,7 @@ const statusSelectOptions = [
   { value: "available", label: "状态: 在售现货" },
   { value: "all", label: "状态: 含缺货全部" },
   { value: "unavailable", label: "状态: 仅看缺货" },
-  { value: "unknown", label: "状态: 库存未公开" }
+  { value: "unknown", label: "库存状态未知" }
 ];
 
 const sortSelectOptions = computed(() =>
@@ -127,12 +137,13 @@ function dealPillExtraClass(key) {
 const activeBadges = computed(() => listActiveFilterBadges(f.value));
 
 const rankedShops = computed(() =>
-  rankProvidersByPopularity(props.store.plans.value, props.facets.providerCounts)
+  rankProviderFacets(props.store.catalogShops.value, props.facets.providerCounts)
 );
 
 const collapsedShopLimit = computed(() => {
   const w = props.viewportWidth;
-  return w >= 1520 ? 8 : w >= 1340 ? 7 : w >= 1140 ? 6 : 5;
+  // Leave room for a readable brand name beside each tag and count.
+  return Math.max(3, Math.min(8, Math.floor((w - 300) / 155)));
 });
 
 const eligibleShops = computed(() =>
@@ -150,7 +161,7 @@ const displayedShops = computed(() => {
       list = [...list.slice(0, Math.max(1, limit - 1)), selectedItem];
     }
   }
-  return list;
+  return list.map((shop) => ({ ...shop, displayTag: resolveShopDisplayTag(shop) }));
 });
 
 const activeTagTabKey = computed(() => {
@@ -171,9 +182,7 @@ const tagTabCounts = computed(() => {
 const matchingShops = computed(() => {
   const shopTab = props.store.state.shopTab || "all";
   const tagKey = activeTagTabKey.value;
-  const shopTokens = normalizeSearch(props.store.state.shopQuery || "")
-    .split(/\s+/)
-    .filter(Boolean);
+  const shopTokens = searchTerms(props.store.state.shopQuery);
 
   return eligibleShops.value.filter((item) => {
     if (tagKey) {
@@ -202,7 +211,7 @@ const matchingShops = computed(() => {
         ...tagSearchTerms
       ].join(" ")
     );
-    return shopTokens.every((token) => text.includes(token));
+    return matchesSearchTerms(text, shopTokens);
   });
 });
 
@@ -296,7 +305,7 @@ function handleBudgetPill(val) {
 
 function clearBadgeFilter(badgeKey) {
   if (badgeKey === "priceRange") {
-    props.store.updateFilters({ minPrice: "", maxPrice: "" });
+    props.store.updateFilters({ minPrice: "", maxPrice: "", budget: "all" });
   } else if (Object.hasOwn(DEFAULT_FILTERS, badgeKey)) {
     props.store.updateFilters({ [badgeKey]: DEFAULT_FILTERS[badgeKey] });
   }
@@ -587,81 +596,65 @@ function handleMobileRailKeydownBubble(event) {
 <template>
   <!-- Mobile quick bar -->
   <div class="mobile-quick-bar" aria-label="移动端快捷筛选">
-    <div class="mobile-quick-row">
+    <div class="mobile-quick-row" role="group" aria-label="节点类型">
+      <button
+        v-for="[value, label] in tracks"
+        :key="value"
+        type="button"
+        class="mobile-track"
+        :aria-pressed="f.track === value"
+        data-action="set-track"
+        :data-track="value"
+        @click="store.updateFilters({ track: value })"
+      >
+        {{ label }}<span class="num">{{ facets.tracks[value] }}</span>
+      </button>
+    </div>
+    <div class="mobile-results-toolbar">
       <ElButton
-        size="small"
         class="radar-el-btn mobile-filter-trigger"
         :type="activeBadges.length ? 'primary' : 'default'"
         :plain="!activeBadges.length"
         data-action="open-mobile-rail"
+        aria-haspopup="dialog"
+        aria-controls="mobile-filter-sheet"
+        :aria-expanded="store.state.mobileRailOpen"
         @click="openMobileRail($event)"
       >
         <ElIcon class="mobile-filter-icon" aria-hidden="true"><Filter /></ElIcon>
-        <span>配置筛选</span>
-        <span v-if="activeBadges.length" class="num">({{ activeBadges.length }})</span>
+        <span>筛选{{ activeBadges.length ? ` (${activeBadges.length})` : "" }}</span>
       </ElButton>
-      <button
-        type="button"
-        class="btn btn-sm"
-        :class="{ 'is-active': f.track === 'all' }"
-        data-action="set-track"
-        data-track="all"
-        @click="store.updateFilters({ track: 'all' })"
-      >
-        全部 <span class="num">{{ facets.tracks.all }}</span>
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        :class="{ 'is-active': f.track === 'home' }"
-        data-action="set-track"
-        data-track="home"
-        @click="store.updateFilters({ track: 'home' })"
-      >
-        真家宽 <span class="num">{{ facets.tracks.home }}</span>
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        :class="{ 'is-active': f.track === 'cn-opt' }"
-        data-action="set-track"
-        data-track="cn-opt"
-        @click="store.updateFilters({ track: 'cn-opt' })"
-      >
-        CN优化 <span class="num">{{ facets.tracks["cn-opt"] }}</span>
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        :class="{ 'is-active': f.track === 'landing' }"
-        data-action="set-track"
-        data-track="landing"
-        @click="store.updateFilters({ track: 'landing' })"
-      >
-        纯落地 <span class="num">{{ facets.tracks.landing }}</span>
-      </button>
-    </div>
-
-    <div v-if="activeBadges.length > 0" class="mobile-active-chips" data-mobile-active-chips>
-      <span v-for="badge in activeBadges" :key="badge.key" class="filter-chip">
-        <span class="filter-chip-text">{{ badge.label }}</span>
-        <button
-          type="button"
-          :aria-label="`移除筛选：${badge.label}`"
-          @click="clearBadgeFilter(badge.key)"
-        >
-          ×
-        </button>
+      <span class="result-summary" aria-live="polite" aria-atomic="true">
+        <strong>{{ matchedCount }}</strong> 款
       </span>
-      <button
-        type="button"
-        class="mobile-reset-inline"
-        data-action="mobile-reset-filters"
-        @click="store.resetFilters()"
+      <RadarSelect
+        variant="sort"
+        data-filter-select="sort"
+        aria-label="排序方式"
+        :filtered="f.sort !== 'recommended'"
+        :model-value="f.sort"
+        :options="sortSelectOptions"
+        @change="store.updateFilters({ sort: $event })"
+      />
+      <ElButton
+        class="radar-el-btn mobile-share"
+        aria-label="复制当前筛选与对比链接"
+        data-action="copy-share-url"
+        @click="store.copyShareUrl()"
       >
+        <ElIcon aria-hidden="true"><Share /></ElIcon>
+      </ElButton>
+    </div>
+    <FilterChips
+      v-if="activeBadges.length && viewportWidth <= 860"
+      :badges="activeBadges"
+      data-mobile-active-chips
+      @remove="clearBadgeFilter"
+    >
+      <button type="button" class="mobile-reset-inline" data-action="mobile-reset-filters" @click="store.resetFilters()">
         清空筛选
       </button>
-    </div>
+    </FilterChips>
   </div>
 
   <!-- Desktop multi-dimensional Filter Dock -->
@@ -685,6 +678,7 @@ function handleMobileRailKeydownBubble(event) {
         <button
           type="button"
           :class="fPillClass(f.provider === 'all', true, 'shop-all-btn')"
+          :aria-pressed="f.provider === 'all'"
           data-action="set-provider"
           data-provider="all"
           @click="handleSelectProvider('all')"
@@ -701,8 +695,8 @@ function handleMobileRailKeydownBubble(event) {
               f.provider === shop.provider.id,
               false,
               `shop-shortcut${
-                resolveShopDisplayTag(shop)
-                  ? ` has-tag is-tag-${resolveShopDisplayTag(shop).tone}`
+                shop.displayTag
+                  ? ` has-tag is-tag-${shop.displayTag.tone}`
                   : ''
               }`
             )
@@ -710,11 +704,11 @@ function handleMobileRailKeydownBubble(event) {
           data-action="set-provider"
           :data-provider="shop.provider.id"
           :aria-pressed="String(f.provider === shop.provider.id)"
-          :title="resolveShopDisplayTag(shop) ? undefined : formatShopTooltip(shop)"
+          :title="shop.displayTag ? undefined : formatShopTooltip(shop)"
           @click="handleSelectProvider(shop.provider.id)"
         >
           <span class="shop-choice-lead">
-            <ShopTagBadge :tag="resolveShopDisplayTag(shop)" compact />
+            <ShopTagBadge :tag="shop.displayTag" compact />
             <span class="shop-choice-name">{{ shortProviderLabel(shop.provider.name) }}</span>
           </span>
           <span class="shop-choice-count" :class="shop.total === 0 ? 'is-pending' : 'num'">
@@ -920,49 +914,16 @@ function handleMobileRailKeydownBubble(event) {
 
         <div class="facet-pill-cluster" role="group" aria-label="节点本质与用途">
           <button
+            v-for="[value, , label] in tracks"
+            :key="value"
             type="button"
-            :class="fPillClass(f.track === 'all', true)"
+            :class="fPillClass(f.track === value, value === 'all', value === 'home' ? 'is-home' : '')"
+            :aria-pressed="f.track === value"
             data-action="set-track"
-            data-track="all"
-            @click="store.updateFilters({ track: 'all' })"
+            :data-track="value"
+            @click="store.updateFilters({ track: value })"
           >
-            <span>全部定位</span><span class="f-cnt num">{{ facets.tracks.all }}</span>
-          </button>
-          <button
-            type="button"
-            :class="fPillClass(f.track === 'home', false, 'is-home')"
-            data-action="set-track"
-            data-track="home"
-            @click="store.updateFilters({ track: 'home' })"
-          >
-            <span>真家宽 / 双ISP</span><span class="f-cnt num">{{ facets.tracks.home }}</span>
-          </button>
-          <button
-            type="button"
-            :class="fPillClass(f.track === 'cn-opt', false)"
-            data-action="set-track"
-            data-track="cn-opt"
-            @click="store.updateFilters({ track: 'cn-opt' })"
-          >
-            <span>CN优化直连</span><span class="f-cnt num">{{ facets.tracks["cn-opt"] }}</span>
-          </button>
-          <button
-            type="button"
-            :class="fPillClass(f.track === 'landing', false)"
-            data-action="set-track"
-            data-track="landing"
-            @click="store.updateFilters({ track: 'landing' })"
-          >
-            <span>国际纯落地</span><span class="f-cnt num">{{ facets.tracks.landing }}</span>
-          </button>
-          <button
-            type="button"
-            :class="fPillClass(f.track === 'vps', false)"
-            data-action="set-track"
-            data-track="vps"
-            @click="store.updateFilters({ track: 'vps' })"
-          >
-            <span>机房VPS</span><span class="f-cnt num">{{ facets.tracks.vps }}</span>
+            <span>{{ label }}</span><span class="f-cnt num">{{ facets.tracks[value] }}</span>
           </button>
         </div>
 
@@ -978,6 +939,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="val"
             type="button"
             :class="fPillClass(f.opt === val, false)"
+            :aria-pressed="f.opt === val"
             data-action="set-opt"
             :data-opt="val"
             @click="toggleValueFilter('opt', val)"
@@ -997,6 +959,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="r.value"
           type="button"
           :class="fPillClass(f.route === r.value, r.value === 'all')"
+          :aria-pressed="f.route === r.value"
           data-action="set-route"
           :data-route="r.value"
           @click="toggleValueFilter('route', r.value)"
@@ -1036,6 +999,7 @@ function handleMobileRailKeydownBubble(event) {
         <button
           type="button"
           :class="fPillClass((f.deal || 'all') === 'all', true)"
+          :aria-pressed="f.deal === 'all'"
           data-action="set-deal"
           data-deal="all"
           @click="store.toggleDealFilter('all')"
@@ -1047,6 +1011,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="key"
           type="button"
           :class="fPillClass(f.deal === key, false, dealPillExtraClass(key))"
+          :aria-pressed="f.deal === key"
           data-action="set-deal"
           :data-deal="key"
           :data-tag-tip="PLAN_TAG_DEFS[key].tone"
@@ -1109,7 +1074,8 @@ function handleMobileRailKeydownBubble(event) {
             <input
               type="number"
               min="0"
-              step="1"
+              inputmode="decimal"
+              step="any"
               class="price-range-input"
               data-price-min
               :value="f.minPrice"
@@ -1121,7 +1087,8 @@ function handleMobileRailKeydownBubble(event) {
             <input
               type="number"
               min="0"
-              step="1"
+              inputmode="decimal"
+              step="any"
               class="price-range-input"
               data-price-max
               :value="f.maxPrice"
@@ -1141,6 +1108,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="o.value"
             type="button"
             :class="fPillClass(f.traffic === o.value, o.value === 'all')"
+            :aria-pressed="f.traffic === o.value"
             data-action="set-spec"
             data-spec-key="traffic"
             :data-spec-val="o.value"
@@ -1159,6 +1127,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="o.value"
             type="button"
             :class="fPillClass(f.bandwidth === o.value, o.value === 'all')"
+            :aria-pressed="f.bandwidth === o.value"
             data-action="set-spec"
             data-spec-key="bandwidth"
             :data-spec-val="o.value"
@@ -1177,6 +1146,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="o.value"
             type="button"
             :class="fPillClass(f.cpu === o.value, o.value === 'all')"
+            :aria-pressed="f.cpu === o.value"
             data-action="set-spec"
             data-spec-key="cpu"
             :data-spec-val="o.value"
@@ -1195,6 +1165,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="o.value"
             type="button"
             :class="fPillClass(f.memory === o.value, o.value === 'all')"
+            :aria-pressed="f.memory === o.value"
             data-action="set-spec"
             data-spec-key="memory"
             :data-spec-val="o.value"
@@ -1213,6 +1184,7 @@ function handleMobileRailKeydownBubble(event) {
             :key="o.value"
             type="button"
             :class="fPillClass(f.disk === o.value, o.value === 'all')"
+            :aria-pressed="f.disk === o.value"
             data-action="set-spec"
             data-spec-key="disk"
             :data-spec-val="o.value"
@@ -1226,8 +1198,8 @@ function handleMobileRailKeydownBubble(event) {
 
     <div v-if="f.track === 'home'" class="dock-track-note">
       <span>
-        <strong>真家宽 / 双 ISP 严格隔离已开启：</strong>
-        自动剔除普通数据中心宣称“原生 IP”的机器，仅展示真实住宅宽带与双 ISP 宿主方案。
+        <strong>家宽 / 双 ISP</strong>
+        按商家公开声明筛选，已排除仅标注“原生 IP”的机房套餐。
       </span>
       <button
         type="button"
@@ -1240,6 +1212,25 @@ function handleMobileRailKeydownBubble(event) {
         切回全部定位
       </button>
     </div>
+
+    <FilterChips
+      v-if="activeBadges.length && viewportWidth > 860"
+      :badges="activeBadges"
+      data-desktop-active-chips
+      @remove="clearBadgeFilter"
+    >
+      <ElButton
+        class="radar-el-btn"
+        size="small"
+        type="primary"
+        plain
+        data-action="reset-filters"
+        @click="store.resetFilters()"
+      >
+        <ElIcon style="margin-right: 4px"><RefreshLeft /></ElIcon>
+        重置已选 ({{ activeBadges.length }})
+      </ElButton>
+    </FilterChips>
 
     <!-- Secondary toolbar -->
     <div class="dock-row-secondary">
@@ -1289,6 +1280,18 @@ function handleMobileRailKeydownBubble(event) {
           <span>排除快照</span>
         </button>
 
+        <button
+          type="button"
+          class="q-toggle"
+          :class="{ 'is-on-accent': f.fixedPriceOnly }"
+          data-action="toggle-quick-fixed"
+          :aria-pressed="f.fixedPriceOnly"
+          title="只看报价和计费周期明确的套餐，排除选配起步价"
+          @click="store.updateFilters({ fixedPriceOnly: !f.fixedPriceOnly })"
+        >
+          明码固定价
+        </button>
+
         <label class="radar-inline-switch" :class="{ 'is-active': f.savedOnly }">
           <ElSwitch
             size="small"
@@ -1320,22 +1323,10 @@ function handleMobileRailKeydownBubble(event) {
           @change="store.updateFilters({ status: $event })"
         />
 
-        <ElButton
-          v-if="activeBadges.length > 0"
-          class="radar-el-btn"
-          size="small"
-          type="primary"
-          plain
-          data-action="reset-filters"
-          @click="store.resetFilters()"
-        >
-          <ElIcon style="margin-right: 4px"><RefreshLeft /></ElIcon>
-          重置已选 ({{ activeBadges.length }})
-        </ElButton>
       </div>
 
       <div class="toolbar-right">
-        <div class="result-summary">
+        <div class="result-summary" aria-live="polite" aria-atomic="true">
           共匹配 <strong>{{ matchedCount }}</strong> 款
         </div>
         <RadarSelect
@@ -1378,6 +1369,7 @@ function handleMobileRailKeydownBubble(event) {
 
   <!-- Mobile full-dimension filter drawer -->
   <aside
+    id="mobile-filter-sheet"
     ref="mobileSheetRef"
     class="mobile-filter-sheet"
     :class="{ 'is-mobile-open': store.state.mobileRailOpen }"
@@ -1393,7 +1385,7 @@ function handleMobileRailKeydownBubble(event) {
     @keydown="handleMobileRailKeydownBubble"
   >
     <div class="mobile-rail-header">
-      <strong style="font-size: var(--text-base)">全维配置筛选（匹配 {{ matchedCount }} 款）</strong>
+      <strong style="font-size: var(--text-base)">筛选套餐（{{ matchedCount }} 款）</strong>
       <ElButton
         text
         size="small"
@@ -1436,6 +1428,54 @@ function handleMobileRailKeydownBubble(event) {
     </div>
 
     <div class="rail-section">
+      <div class="rail-heading"><span>计费与库存</span></div>
+      <div class="mobile-billing-row">
+        <RadarSelect
+          variant="full"
+          size="default"
+          data-filter-select="cycle"
+          aria-label="按计费周期筛选"
+          :filtered="f.cycle !== 'all'"
+          :model-value="f.cycle"
+          :options="cycleSelectOptions"
+          @change="store.updateFilters({ cycle: $event })"
+        />
+        <RadarSelect
+          variant="full"
+          size="default"
+          data-filter-select="status"
+          aria-label="库存状态细项"
+          :filtered="f.status !== 'available'"
+          :model-value="f.status"
+          :options="statusSelectOptions"
+          @change="store.updateFilters({ status: $event })"
+        />
+      </div>
+      <div class="mobile-billing-row">
+        <label class="radar-switch-row">
+          <span>明码固定价</span>
+          <ElSwitch
+            size="small"
+            data-filter-toggle="fixedPriceOnly"
+            aria-label="只看明码固定周期套餐"
+            :model-value="f.fixedPriceOnly"
+            @change="store.updateFilters({ fixedPriceOnly: Boolean($event) })"
+          />
+        </label>
+        <label class="radar-switch-row">
+          <span>仅看收藏</span>
+          <ElSwitch
+            size="small"
+            data-filter-toggle="savedOnly"
+            aria-label="仅看本地收藏"
+            :model-value="f.savedOnly"
+            @change="store.updateFilters({ savedOnly: Boolean($event) })"
+          />
+        </label>
+      </div>
+    </div>
+
+    <div class="rail-section">
       <div class="rail-heading">
         <span>精选亮点标签</span>
         <span v-if="!fx.valid" style="color: var(--warn-fg); font-size: 10px" data-deal-fx-gate>
@@ -1446,6 +1486,7 @@ function handleMobileRailKeydownBubble(event) {
         <button
           type="button"
           :class="fPillClass((f.deal || 'all') === 'all', true)"
+          :aria-pressed="f.deal === 'all'"
           data-action="set-deal"
           data-deal="all"
           @click="store.toggleDealFilter('all')"
@@ -1457,6 +1498,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="key"
           type="button"
           :class="fPillClass(f.deal === key, false, dealPillExtraClass(key))"
+          :aria-pressed="f.deal === key"
           data-action="set-deal"
           :data-deal="key"
           @click="store.toggleDealFilter(key)"
@@ -1469,42 +1511,18 @@ function handleMobileRailKeydownBubble(event) {
 
     <div class="rail-section">
       <div class="rail-heading"><span>用途定位与线路</span></div>
-      <div class="facet-wrap">
+      <div class="facet-wrap" role="group" aria-label="节点类型">
         <button
+          v-for="[value, label] in tracks"
+          :key="value"
           type="button"
-          :class="fPillClass(f.track === 'all', true)"
+          :class="fPillClass(f.track === value, value === 'all', value === 'home' ? 'is-home' : '')"
+          :aria-pressed="f.track === value"
           data-action="set-track"
-          data-track="all"
-          @click="store.updateFilters({ track: 'all' })"
+          :data-track="value"
+          @click="store.updateFilters({ track: value })"
         >
-          全部 ({{ facets.tracks.all }})
-        </button>
-        <button
-          type="button"
-          :class="fPillClass(f.track === 'home', false, 'is-home')"
-          data-action="set-track"
-          data-track="home"
-          @click="store.updateFilters({ track: 'home' })"
-        >
-          真家宽 ({{ facets.tracks.home }})
-        </button>
-        <button
-          type="button"
-          :class="fPillClass(f.track === 'cn-opt', false)"
-          data-action="set-track"
-          data-track="cn-opt"
-          @click="store.updateFilters({ track: 'cn-opt' })"
-        >
-          CN优化 ({{ facets.tracks["cn-opt"] }})
-        </button>
-        <button
-          type="button"
-          :class="fPillClass(f.track === 'landing', false)"
-          data-action="set-track"
-          data-track="landing"
-          @click="store.updateFilters({ track: 'landing' })"
-        >
-          纯落地 ({{ facets.tracks.landing }})
+          {{ label }} ({{ facets.tracks[value] }})
         </button>
       </div>
       <div class="facet-wrap">
@@ -1513,6 +1531,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.opt === o.value, o.value === 'all')"
+          :aria-pressed="f.opt === o.value"
           data-action="set-opt"
           :data-opt="o.value"
           @click="toggleValueFilter('opt', o.value)"
@@ -1526,6 +1545,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="r.value"
           type="button"
           :class="fPillClass(f.route === r.value, r.value === 'all')"
+          :aria-pressed="f.route === r.value"
           data-action="set-route"
           :data-route="r.value"
           @click="toggleValueFilter('route', r.value)"
@@ -1547,6 +1567,7 @@ function handleMobileRailKeydownBubble(event) {
           type="button"
           :class="fPillClass(f.budget === b.value && !f.minPrice && !f.maxPrice, b.value === 'all')"
           data-action="set-budget"
+          :aria-pressed="f.budget === b.value && !hasCustomBudget"
           :data-budget="b.value"
           @click="handleBudgetPill(b.value)"
         >
@@ -1558,7 +1579,8 @@ function handleMobileRailKeydownBubble(event) {
         <input
           type="number"
           min="0"
-          step="1"
+          inputmode="decimal"
+          step="any"
           class="price-range-input"
           data-price-min
           :value="f.minPrice"
@@ -1570,7 +1592,8 @@ function handleMobileRailKeydownBubble(event) {
         <input
           type="number"
           min="0"
-          step="1"
+          inputmode="decimal"
+          step="any"
           class="price-range-input"
           data-price-max
           :value="f.maxPrice"
@@ -1585,6 +1608,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.traffic === o.value, o.value === 'all')"
+          :aria-pressed="f.traffic === o.value"
           data-action="set-spec"
           data-spec-key="traffic"
           :data-spec-val="o.value"
@@ -1599,6 +1623,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.bandwidth === o.value, o.value === 'all')"
+          :aria-pressed="f.bandwidth === o.value"
           data-action="set-spec"
           data-spec-key="bandwidth"
           :data-spec-val="o.value"
@@ -1617,6 +1642,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.cpu === o.value, o.value === 'all')"
+          :aria-pressed="f.cpu === o.value"
           data-action="set-spec"
           data-spec-key="cpu"
           :data-spec-val="o.value"
@@ -1631,6 +1657,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.memory === o.value, o.value === 'all')"
+          :aria-pressed="f.memory === o.value"
           data-action="set-spec"
           data-spec-key="memory"
           :data-spec-val="o.value"
@@ -1645,6 +1672,7 @@ function handleMobileRailKeydownBubble(event) {
           :key="o.value"
           type="button"
           :class="fPillClass(f.disk === o.value, o.value === 'all')"
+          :aria-pressed="f.disk === o.value"
           data-action="set-spec"
           data-spec-key="disk"
           :data-spec-val="o.value"
@@ -1656,7 +1684,7 @@ function handleMobileRailKeydownBubble(event) {
     </div>
 
     <div class="rail-section">
-      <div class="rail-heading"><span>排序与现货红线</span></div>
+      <div class="rail-heading"><span>排序与其他条件</span></div>
       <RadarSelect
         variant="full"
         size="default"
@@ -1668,15 +1696,6 @@ function handleMobileRailKeydownBubble(event) {
         @change="store.updateFilters({ sort: $event })"
       />
       <div class="check-list">
-        <label class="radar-switch-row">
-          <span>仅看在售现货</span>
-          <ElSwitch
-            size="small"
-            data-filter-toggle="availableOnly"
-            :model-value="f.status === 'available'"
-            @change="store.updateFilters({ status: $event ? 'available' : 'all' })"
-          />
-        </label>
         <label class="radar-switch-row">
           <span>仅看精确库存数字</span>
           <ElSwitch

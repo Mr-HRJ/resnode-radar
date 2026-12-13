@@ -31,22 +31,7 @@ body {
   overflow-x: clip;
 }
 
-/* Ambient breathing aurora & top precision telemetry grid */
-body::before {
-  content: "";
-  position: fixed;
-  inset: -12% -8% auto -8%;
-  height: 540px;
-  z-index: -2;
-  pointer-events: none;
-  background:
-    radial-gradient(520px 260px at 22% 18%, rgba(37, 99, 235, 0.12), transparent 72%),
-    radial-gradient(480px 240px at 78% 12%, rgba(16, 185, 129, 0.10), transparent 72%),
-    radial-gradient(420px 220px at 52% 32%, rgba(99, 102, 241, 0.08), transparent 74%);
-  animation: ambient-aurora 16s ease-in-out infinite alternate;
-  will-change: transform, opacity;
-}
-
+/* Static grid behind the header */
 body::after {
   content: "";
   position: fixed;
@@ -217,12 +202,6 @@ time {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes ambient-aurora {
-  0% { transform: translate3d(-1.8%, -1%, 0) scale(1); opacity: 0.82; }
-  50% { transform: translate3d(1.6%, 2.2%, 0) scale(1.05); opacity: 1; }
-  100% { transform: translate3d(-0.8%, 1.2%, 0) scale(0.98); opacity: 0.88; }
-}
-
 @keyframes marquee-scroll {
   0% { transform: translate3d(0, 0, 0); }
   100% { transform: translate3d(-50%, 0, 0); }
@@ -337,5 +316,4 @@ time {
     animation-delay: 0ms !important;
     transition-duration: 0.01ms !important;
   }
-  body::before { animation: none !important; }
 }

@@ -7,7 +7,7 @@ import {
   plain,
   safeUrl
 } from "@resnode-radar/contracts";
-import { resolveGoHref } from "../../utils/plan-presenters.js";
+import { isPlanEvidenceStale, resolveGoHref } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -35,29 +35,6 @@ const isSnapshotStale = computed(() => {
   if (!generatedAt) return false;
   return Boolean(monitorFreshness(generatedAt, props.store.nowMs?.value ?? Date.now()).stale);
 });
-
-function isPlanEvidenceStale(plan, nowMs) {
-  if (!plan) return false;
-  if (
-    plan._isSnapshot ||
-    plan.evidenceLevel?.value === "snapshot" ||
-    plan.evidenceLevel?.value === "unverified"
-  ) {
-    return true;
-  }
-  const verification =
-    plan.verification && typeof plan.verification === "object" ? plan.verification : null;
-  if (verification) {
-    if (verification.state && verification.state !== "verified") return true;
-    if ("verifiedAt" in verification) {
-      if (!verification.verifiedAt) return true;
-      return Boolean(monitorFreshness(verification.verifiedAt, nowMs).stale);
-    }
-  }
-  const ts = plan.fetchedAt;
-  if (ts && monitorFreshness(ts, nowMs).stale) return true;
-  return false;
-}
 
 function isSponsorEvidenceStale(item) {
   if (isSnapshotStale.value) return true;

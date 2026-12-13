@@ -6,20 +6,22 @@ import {
   REVIEW_DOSSIERS,
   SHOP_TAG_DEFS,
   SHOP_TAG_ORDER,
-  evaluateProviderTags,
   formatCny,
   getAffiliateMeta,
   getProviderPartnerBadge,
+  matchesSearchTerms,
   normalizeSearch,
   plain,
   providerBaseWeight,
   providerHealth,
   providers,
-  safeUrl
+  safeUrl,
+  searchTerms
 } from "@resnode-radar/contracts";
 import ShopTagBadge from "../icons/ShopTagBadge.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import RadarSelect from "../ui/RadarSelect.vue";
+import ResultPager from "../ui/ResultPager.vue";
 import { resolveGoHref, smartBrandMonogram } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
@@ -68,57 +70,44 @@ function formatProvRegionCode(code) {
 }
 
 function computeProviderPriceFloor(health) {
-  const availPlans = (health.plans || []).filter((p) => p.status === "available");
-  if (availPlans.length === 0) return { minCny: Infinity, label: "" };
-
-  let bestCnyPlan = null;
-  for (const p of availPlans) {
-    const cny = p._pricing?.cnyMonthly;
-    if (Number.isFinite(cny) && (!bestCnyPlan || cny < bestCnyPlan._pricing.cnyMonthly)) {
-      bestCnyPlan = p;
+  let minCny = Infinity;
+  for (const plan of health.plans) {
+    const monthly = plan._pricing?.cnyMonthly;
+    if (plan.status === "available" && Number.isFinite(monthly)) {
+      minCny = Math.min(minCny, monthly);
     }
   }
-  if (bestCnyPlan) {
-    return {
-      minCny: bestCnyPlan._pricing.cnyMonthly,
-      label: `${formatCny(bestCnyPlan._pricing.cnyMonthly)}/月起`
-    };
-  }
-  const firstWithPrice = availPlans.find(
-    (p) => p._pricing?.displayLabel && p._pricing.displayLabel !== "未公开报价"
-  );
-  return {
-    minCny: Infinity,
-    label: firstWithPrice ? `${firstWithPrice._pricing.displayLabel}` : ""
-  };
+  return { minCny, label: Number.isFinite(minCny) ? `月均 ${formatCny(minCny)} 起` : "" };
 }
 
 const pf = computed(() => props.store.state.providersFilter);
 const sortMode = computed(() => props.store.state.providersSort || "recommended");
 
-const enriched = computed(() =>
-  providers.map((p) => {
-    const health = providerHealth(p, props.store.allRecords.value);
-    const priceFloor = computeProviderPriceFloor(health);
-    const tagInfo = evaluateProviderTags(p, health.plans);
-    const aff = getAffiliateMeta(p.id);
-    const partnerBadge = getProviderPartnerBadge(p.id, props.store.nowMs.value);
-    const rawWebsite = safeUrl(p.website);
-    const websiteHref = rawWebsite
-      ? resolveGoHref(p, { targetUrl: rawWebsite, src: "providers" })
-      : "";
+const enriched = computed(() => {
+  const records = new Map();
+  for (const record of props.store.allRecords.value) {
+    if (!records.has(record._providerId)) records.set(record._providerId, []);
+    records.get(record._providerId).push(record);
+  }
+  return props.store.catalogShops.value.map(({ provider, shopTags }) => {
+    const health = providerHealth(provider, records.get(provider.id) || []);
+    const rawWebsite = safeUrl(provider.website);
+    const tagTerms = shopTags.flatMap((t) => [t.shortLabel, t.label, ...(t.searchAliases || [])]);
+    const search = normalizeSearch([
+      provider.id, provider.name, ...(provider.aliases || []), ...(provider.features || []),
+      ...(provider.regions || []), ...tagTerms,
+      provider.directoryStatus === "collecting" ? "目录收集中 收集中 collecting" : ""
+    ].join(" "));
     return {
-      provider: p,
-      health,
-      priceFloor,
-      tagInfo,
-      aff,
-      partnerBadge,
-      websiteHref,
-      dossier: REVIEW_DOSSIERS[p.id] || null
+      provider, health, shopTags, search,
+      priceFloor: computeProviderPriceFloor(health),
+      samples: getSampleAvailPlans(health),
+      aff: getAffiliateMeta(provider.id),
+      websiteHref: rawWebsite ? resolveGoHref(provider, { targetUrl: rawWebsite, src: "providers" }) : "",
+      dossier: REVIEW_DOSSIERS[provider.id] || null
     };
-  })
-);
+  });
+});
 
 const summaryKpis = computed(() => {
   let availableCount = 0;
@@ -134,7 +123,7 @@ const summaryKpis = computed(() => {
     }
     if (item.dossier) dossierCount += 1;
     if (item.provider.directoryStatus === "collecting") collectingCount += 1;
-    for (const t of item.tagInfo.tags) {
+    for (const t of item.shopTags) {
       if (tagCounts.has(t.key)) tagCounts.set(t.key, tagCounts.get(t.key) + 1);
     }
   }
@@ -145,10 +134,10 @@ const summaryKpis = computed(() => {
 const filteredProviders = computed(() => {
   const f = pf.value;
   const sort = sortMode.value;
-  const query = normalizeSearch(f.q);
+  const terms = searchTerms(f.q);
 
   return enriched.value
-    .filter(({ provider, health, tagInfo, dossier }) => {
+    .filter(({ provider, health, shopTags, search, dossier }) => {
       if (f.health === "available" && health.available === 0) return false;
       if (
         f.health === "issue" &&
@@ -162,27 +151,8 @@ const filteredProviders = computed(() => {
       if (f.health === "collecting" && provider.directoryStatus !== "collecting") return false;
       if (f.region !== "all" && !(provider.regions || []).includes(f.region)) return false;
       if (f.feature !== "all" && !(provider.features || []).includes(f.feature)) return false;
-      if (f.tag && f.tag !== "all" && !tagInfo.tags.some((t) => t.key === f.tag)) return false;
-      if (query) {
-        const tagTerms = tagInfo.tags.flatMap((t) => [
-          t.shortLabel,
-          t.label,
-          ...(t.searchAliases || [])
-        ]);
-        const hay = normalizeSearch(
-          [
-            provider.id,
-            provider.name,
-            ...(provider.aliases || []),
-            ...(provider.features || []),
-            ...(provider.regions || []),
-            ...tagTerms,
-            provider.directoryStatus === "collecting" ? "目录收集中 收集中 collecting" : ""
-          ].join(" ")
-        );
-        if (!hay.includes(query)) return false;
-      }
-      return true;
+      if (f.tag && f.tag !== "all" && !shopTags.some((t) => t.key === f.tag)) return false;
+      return matchesSearchTerms(search, terms);
     })
     .sort((a, b) => {
       if (sort === "available-desc" || sort === "avail-desc") {
@@ -208,6 +178,12 @@ const filteredProviders = computed(() => {
       );
     });
 });
+
+const { paging, visible, goToPage } = props.store.useResultPage(filteredProviders, pf);
+const visibleProviders = computed(() => visible.value.map((item) => ({
+  ...item,
+  partnerBadge: getProviderPartnerBadge(item.provider.id, props.store.nowMs.value)
+})));
 
 function planTagRank(p) {
   const k = p._primaryPlanTag?.key;
@@ -290,9 +266,9 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
     <section class="prov-deck" aria-label="商家名录与健康度筛选工作台">
       <div class="prov-deck-top">
         <div class="prov-deck-heading">
-          <h1 class="radar-deck-title">商家目录与监控源健康（{{ providers.length }} 家）</h1>
+          <h1 class="radar-deck-title">商家名录（{{ providers.length }} 家）</h1>
           <span class="prov-deck-sub">
-            绑定官方源 · 诚实披露 WAF 受阻与 <code>pageLimitReached</code> 诊断
+            按地区、主营业务与采集状态筛选。采集受阻时库存未知。
           </span>
         </div>
 
@@ -303,6 +279,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             :class="{ 'is-active': pf.health === 'all' }"
             data-action="set-prov-health"
             data-health="all"
+            :aria-pressed="pf.health === 'all'"
             @click="store.patchProviders({ health: 'all' })"
           >
             <span>全部收录</span>
@@ -314,9 +291,10 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             :class="{ 'is-active': pf.health === 'available' }"
             data-action="set-prov-health"
             data-health="available"
+            :aria-pressed="pf.health === 'available'"
             @click="store.patchProviders({ health: 'available' })"
           >
-            <span>● 有现货商家</span>
+            <span>{{ store.isStale.value ? "快照有货" : "● 有现货商家" }}</span>
             <strong class="kpi-val num">{{ summaryKpis.availableCount }}</strong>
           </button>
           <button
@@ -325,6 +303,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             :class="{ 'is-active': pf.health === 'issue' }"
             data-action="set-prov-health"
             data-health="issue"
+            :aria-pressed="pf.health === 'issue'"
             @click="store.patchProviders({ health: 'issue' })"
           >
             <span>⚠ 受阻 / 异常</span>
@@ -336,6 +315,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             :class="{ 'is-active': pf.health === 'dossier' }"
             data-action="set-prov-health"
             data-health="dossier"
+            :aria-pressed="pf.health === 'dossier'"
             @click="store.patchProviders({ health: 'dossier' })"
           >
             <span>★ 实测档案</span>
@@ -476,9 +456,10 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
       </ElEmpty>
     </section>
 
-    <div v-else class="provider-grid">
+    <ResultPager :paging="paging" label="商家名录" @change="goToPage" />
+    <div v-if="visibleProviders.length" class="provider-grid">
       <article
-        v-for="({ provider, health, priceFloor, tagInfo, aff, partnerBadge, websiteHref, dossier }, idx) in filteredProviders"
+        v-for="{ provider, health, priceFloor, shopTags, aff, partnerBadge, websiteHref, dossier, samples } in visibleProviders"
         :key="provider.id"
         class="provider-card"
         :class="{
@@ -486,7 +467,6 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
           'has-issue': health.state === 'partial' || health.pageLimitReached
         }"
         :data-provider-id="provider.id"
-        :style="{ '--stagger-i': Math.min(idx, 14) }"
       >
         <div class="provider-head">
           <div class="provider-ident">
@@ -502,7 +482,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             <div class="provider-name-wrap">
               <div class="provider-title-row">
                 <ShopTagBadge
-                  v-for="t in tagInfo.tags"
+                  v-for="t in shopTags"
                   :key="t.key"
                   :tag="t"
                   interactive
@@ -527,7 +507,10 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             </div>
           </div>
 
-          <span v-if="health.state === 'healthy'" class="pill pill-ok">● 正常采集</span>
+          <span v-if="store.isStale.value && ['healthy', 'soldout'].includes(health.state)" class="pill pill-warn">
+            快照过期
+          </span>
+          <span v-else-if="health.state === 'healthy'" class="pill pill-ok">● 正常采集</span>
           <span v-else-if="health.state === 'partial'" class="pill pill-warn">◐ 部分受限</span>
           <span v-else-if="health.state === 'blocked'" class="pill pill-danger">✕ 直连受阻</span>
           <span v-else-if="health.state === 'soldout'" class="pill pill-neutral">○ 暂告售罄</span>
@@ -624,13 +607,13 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
 
           <div class="health-metrics">
             <span>
-              现货 <strong style="color: var(--ok-fg)">{{ health.available }}</strong>
+              {{ store.isStale.value ? "曾有货" : "现货" }} <strong style="color: var(--ok-fg)">{{ health.available }}</strong>
             </span>
             <span v-if="health.exactCount">
               精确 <strong style="color: var(--ok-fg)">{{ health.exactCount }}</strong>
             </span>
             <span>
-              售罄 <strong>{{ health.unavailable }}</strong>
+              {{ store.isStale.value ? "曾售罄" : "售罄" }} <strong>{{ health.unavailable }}</strong>
             </span>
             <span v-if="health.unknown">
               未明 <strong>{{ health.unknown }}</strong>
@@ -641,7 +624,7 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
             <span
               v-if="priceFloor.label"
               class="prov-price-floor num"
-              title="当前在售套餐最低参考价"
+              title="仅比较快照中可折算的在售套餐。实际付款周期以原价为准。"
             >
               {{ priceFloor.label }}
             </span>
@@ -649,12 +632,12 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
         </div>
 
         <div
-          v-if="getSampleAvailPlans(health).length > 0"
+          v-if="samples.length"
           class="prov-sample-list"
-          aria-label="该商家当前可购代表方案"
+          aria-label="该商家快照中的在售套餐示例"
         >
           <ElButton
-            v-for="sp in getSampleAvailPlans(health)"
+            v-for="sp in samples"
             :key="sp.id"
             class="prov-sample-item"
             data-action="inspect-plan"
@@ -764,5 +747,6 @@ const providerSortOptions = PROV_SORTS.map(([value, label]) => ({ value, label }
         </div>
       </article>
     </div>
+    <ResultPager :paging="paging" label="商家名录" bottom @change="goToPage" />
   </template>
 </template>

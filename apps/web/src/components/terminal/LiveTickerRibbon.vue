@@ -9,6 +9,8 @@ import {
 import { shortProviderLabel } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
+  stale: Boolean,
+  paused: Boolean,
   events: {
     type: Array,
     default: () => []
@@ -46,7 +48,7 @@ const tickerData = computed(() => {
   const cycleItems = Array.from({ length: repeatCount }, () => sorted).flat();
   const durSec = Math.max(22, Math.round(cycleItems.length * 4.2));
 
-  return { cycleItems, durSec };
+  return { items: [...cycleItems, ...cycleItems], durSec, uniqueCount: sorted.length };
 });
 
 function chipTag(ev) {
@@ -64,52 +66,25 @@ function chipTag(ev) {
   <div
     v-if="tickerData"
     class="live-ticker-ribbon"
-    :class="{ 'is-filtered': activeFilterCount > 0 }"
-    aria-label="实时库存与价格异动跑马灯"
+    :class="{ 'is-filtered': activeFilterCount > 0, 'is-paused': paused }"
+    aria-label="近期库存与价格异动"
     data-live-ribbon
   >
     <span class="live-ticker-head">
       <span class="radar-ping-dot" style="width: 6.5px; height: 6.5px" aria-hidden="true"></span>
-      <span>{{ activeFilterCount > 0 ? "当前筛选异动" : "实时异动流" }}</span>
+      <span>{{ activeFilterCount > 0 ? "当前筛选异动" : stale ? "快照异动" : "近期异动" }}</span>
     </span>
     <div class="live-ticker-viewport">
       <div class="live-ticker-track" :style="{ '--marquee-dur': `${tickerData.durSec}s` }">
         <button
-          v-for="(ev, i) in tickerData.cycleItems"
-          :key="`a-${i}-${ev.id || ev.productId}`"
+          v-for="(ev, i) in tickerData.items"
+          :key="`${i}-${ev.id || ev.productId}`"
           type="button"
           class="live-ticker-item"
           data-action="inspect-ticker-event"
           :data-ticker-product-id="ev.productId"
-          @click="emit('inspect', ev.productId)"
-        >
-          <span class="mono ticker-time">
-            {{ formatClockTime(ev.at) }}
-          </span>
-          <span :class="chipTag(ev).cls">{{ chipTag(ev).text }}</span>
-          <strong style="color: var(--ink-primary)">{{ shortProviderLabel(ev.provider) }}</strong>
-          <span>
-            {{ plain(ev.name)
-            }}{{
-              ev.type === "restock" && Number.isInteger(ev.stockCount)
-                ? ` · 余${ev.stockCount}`
-                : ""
-            }}
-          </span>
-          <span class="mono num" style="color: var(--price-main); font-weight: 700">
-            {{ formatPriceLabel(ev) }}
-          </span>
-        </button>
-
-        <button
-          v-for="(ev, i) in tickerData.cycleItems"
-          :key="`b-${i}-${ev.id || ev.productId}`"
-          type="button"
-          class="live-ticker-item"
-          data-action="inspect-ticker-event"
-          :data-ticker-product-id="ev.productId"
-          tabindex="-1"
-          aria-hidden="true"
+          :tabindex="i < tickerData.uniqueCount ? 0 : -1"
+          :aria-hidden="i < tickerData.uniqueCount ? undefined : 'true'"
           @click="emit('inspect', ev.productId)"
         >
           <span class="mono ticker-time">

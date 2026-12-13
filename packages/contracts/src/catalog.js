@@ -35,13 +35,15 @@ import {
   fxFreshness,
   macroRegionsFor,
   matchesRoute,
+  matchesSearchTerms,
   normalizeSearch,
   parseNumericSpecs,
   plain,
   productRegions,
   productSearchText,
   productSpecs,
-  regionFlag
+  regionFlag,
+  searchTerms
 } from "./format.js";
 
 export const REVIEW_DOSSIERS = {
@@ -1385,7 +1387,7 @@ export function matchesBudgetRange(product, filters) {
   return true;
 }
 
-export function matchesFilters(product, filters = DEFAULT_FILTERS, savedSet = new Set()) {
+export function matchesFilters(product, filters = DEFAULT_FILTERS, savedSet = new Set(), terms = null) {
   if (!product || product.diagnostic || product._excludedNonVps) return false;
   const c = product._classify;
 
@@ -1431,14 +1433,7 @@ export function matchesFilters(product, filters = DEFAULT_FILTERS, savedSet = ne
     if (product._providerId !== filters.provider) return false;
   }
 
-  if (filters.q && filters.q.trim()) {
-    const tokens = normalizeSearch(filters.q).split(/\s+/).filter(Boolean);
-    for (const token of tokens) {
-      if (!product._search.includes(token)) return false;
-    }
-  }
-
-  return true;
+  return !filters.q || matchesSearchTerms(product._search, terms ?? searchTerms(filters.q));
 }
 
 export function isCurrentCatalogPlan(record) {
@@ -1489,10 +1484,20 @@ export function rankProvidersByPopularity(allPlans = [], facetCounts = null) {
         score: base
       };
     })
-    .sort((a, b) => Number(b.hasCurrentPlans) - Number(a.hasCurrentPlans) || b.score - a.score || b.count - a.count || zhCollator.compare(a.provider.name, b.provider.name));
+    .sort(compareProviders);
 }
 
 const zhCollator = new Intl.Collator("zh-CN");
+
+function compareProviders(a, b) {
+  return Number(b.hasCurrentPlans) - Number(a.hasCurrentPlans) || b.score - a.score ||
+    b.count - a.count || zhCollator.compare(a.provider.name, b.provider.name);
+}
+
+// Shop tags describe the whole catalog. A filter changes only counts and tie breaks.
+export function rankProviderFacets(shops, counts) {
+  return shops.map((shop) => ({ ...shop, count: counts.get(shop.provider.id) || 0 })).sort(compareProviders);
+}
 
 export function sortProducts(list, sortKey = "recommended") {
   const arr = [...list];
@@ -1567,11 +1572,17 @@ export function sortProducts(list, sortKey = "recommended") {
   return arr;
 }
 
-export function computeFacetCounts(plans, filters, savedSet) {
+export function computeFacetCounts(plans, filters, savedSet = new Set()) {
+  // All inactive facets share the same candidates. Re-filter only for active dimensions.
+  const criteria = { ...filters };
+  const terms = searchTerms(criteria.q);
+  const select = (f) => plans.filter((p) => matchesFilters(p, f, savedSet, terms));
+  const selected = select(criteria);
+  const without = (key) =>
+    !criteria[key] || criteria[key] === "all" ? selected : select({ ...criteria, [key]: "all" });
+
   const tracks = { all: 0, home: 0, "cn-opt": 0, landing: 0, vps: 0 };
-  const withoutTrack = { ...filters, track: "all" };
-  for (const p of plans) {
-    if (!matchesFilters(p, withoutTrack, savedSet)) continue;
+  for (const p of without("track")) {
     tracks.all += 1;
     if (p._classify.isResidential) tracks.home += 1;
     else {
@@ -1582,10 +1593,8 @@ export function computeFacetCounts(plans, filters, savedSet) {
   }
 
   const regions = new Map();
-  const withoutRegion = { ...filters, region: "all" };
   for (const r of MACRO_REGIONS) regions.set(r.value, 0);
-  for (const p of plans) {
-    if (!matchesFilters(p, withoutRegion, savedSet)) continue;
+  for (const p of without("region")) {
     regions.set("all", (regions.get("all") || 0) + 1);
     for (const code of p._macroRegions) {
       regions.set(code, (regions.get(code) || 0) + 1);
@@ -1593,10 +1602,8 @@ export function computeFacetCounts(plans, filters, savedSet) {
   }
 
   const routes = new Map();
-  const withoutRoute = { ...filters, route: "all" };
   for (const r of ROUTE_OPTIONS) routes.set(r.value, 0);
-  for (const p of plans) {
-    if (!matchesFilters(p, withoutRoute, savedSet)) continue;
+  for (const p of without("route")) {
     routes.set("all", (routes.get("all") || 0) + 1);
     for (const opt of ROUTE_OPTIONS) {
       if (opt.value !== "all" && matchesRoute(p, opt.value)) {
@@ -1606,16 +1613,12 @@ export function computeFacetCounts(plans, filters, savedSet) {
   }
 
   const providerCounts = new Map();
-  const withoutProvider = { ...filters, provider: "all" };
-  for (const p of plans) {
-    if (!matchesFilters(p, withoutProvider, savedSet)) continue;
+  for (const p of without("provider")) {
     providerCounts.set(p._providerId, (providerCounts.get(p._providerId) || 0) + 1);
   }
 
   const deals = new Map([["all", 0], ["any", 0], ...PLAN_TAG_ORDER.map((k) => [k, 0])]);
-  const withoutDeal = { ...filters, deal: "all" };
-  for (const p of plans) {
-    if (!matchesFilters(p, withoutDeal, savedSet)) continue;
+  for (const p of without("deal")) {
     deals.set("all", (deals.get("all") || 0) + 1);
     const pTags = p._planTags || [];
     if (pTags.length > 0) {
@@ -1649,8 +1652,8 @@ export function listActiveFilterBadges(filters) {
     badges.push({ key: "deal", label: filters.deal === "any" ? "亮点: 全部精选" : `亮点: ${m ? m.label : filters.deal}` });
   }
   if (filters.status !== DEFAULT_FILTERS.status) {
-    const map = { all: "全部库存状态", unavailable: "仅看售罄", unknown: "仅看库存未公开", available: "仅看可购" };
-    badges.push({ key: "status", label: `状态: ${map[filters.status] || filters.status}` });
+    const map = { all: "状态: 全部库存状态", unavailable: "状态: 仅看售罄", unknown: "库存状态未知", available: "状态: 仅看可购" };
+    badges.push({ key: "status", label: map[filters.status] || `状态: ${filters.status}` });
   }
   if (filters.exactOnly) badges.push({ key: "exactOnly", label: "精确库存" });
   if (filters.noNat) badges.push({ key: "noNat", label: "排除 NAT" });
@@ -1712,9 +1715,10 @@ export function diagnoseZeroResults(plans, filters, savedSet = new Set()) {
   const candidates = [];
   const check = (keys, label, patch) => {
     const next = { ...filters, ...patch };
+    const terms = searchTerms(next.q);
     let count = 0;
     for (const p of plans) {
-      if (matchesFilters(p, next, savedSet)) count += 1;
+      if (matchesFilters(p, next, savedSet, terms)) count += 1;
     }
     if (count > 0) {
       candidates.push({ keys, label, patch, recoveredCount: count });
