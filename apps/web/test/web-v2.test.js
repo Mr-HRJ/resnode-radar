@@ -374,6 +374,18 @@ describe("Workbench navigation and discovery", () => {
     expect(store.filteredTerminalPlans.value.map((p) => p.id)).toEqual(["bwh-ams-hit"]);
   });
 
+  it("explains that palette search from the directory keeps existing plan filters", async () => {
+    const store = await openWorkbench("/?view=providers&cycle=annual");
+    store.setPaletteOpen(true, "9929");
+    await flushUi();
+    expect(document.querySelector(".palette-results .palette-group-label").textContent).toContain("选机列表");
+    expect(document.querySelector("[data-action='palette-filter-q']").textContent).toContain("保留选机筛选条件");
+    document.querySelector("[data-palette-input]").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await nextTick();
+    expect(store.state.view).toBe("terminal");
+    expect(store.state.filters).toMatchObject({ cycle: "annual", q: "9929" });
+  });
+
   it("keeps results stable when saving without a saved-only filter and exposes column sort state", async () => {
     const store = await openWorkbench();
     const initial = store.filteredTerminalPlans.value;
@@ -454,6 +466,23 @@ describe("Workbench navigation and discovery", () => {
     store.setSavedDrawerOpen(true);
     await flushUi();
     expect(document.querySelector("[data-saved-backdrop]").textContent).toContain("待核验");
+  });
+
+  it("keeps different verification ages visible when comparing otherwise equal stock", async () => {
+    const payload = makeBasePayload();
+    payload.products[1].fetchedAt = new Date(Date.now() - 40 * 60_000).toISOString();
+    const store = await openWorkbench("/", 1440, payload);
+    for (const id of ["dc-native", "bwh-ams-hit"]) store.toggleCompare(store.plans.value.find((p) => p.id === id)._key);
+    store.setCompareOpen(true);
+    store.toggleCompareDiffOnly();
+    await flushUi();
+    const stock = [...document.querySelectorAll(".compare-table tr")].find((row) => row.textContent.includes("库存与证据等级"));
+    expect(stock.textContent).toContain("库存待核验");
+    expect(stock.textContent).toContain("可订购");
+    expect(stock.classList.contains("is-diff")).toBe(true);
+    store.tickClock(Date.parse(payload.generatedAt) + 31 * 60_000);
+    await nextTick();
+    expect(stock.classList.contains("is-same-hidden")).toBe(true);
   });
 
   it("keeps events outside the seven-day window out of live indicators and the event tape", async () => {

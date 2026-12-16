@@ -67,7 +67,10 @@ const rowDiffMap = computed(() => {
     bw: isDiff(list.map((p) => `${p._specs.bandwidth}|${p._specs.traffic}`)),
     origPrice: isDiff(list.map((p) => p._pricing.originalLabel)),
     cnyPrice: isDiff(list.map((p) => p._pricing.cnyLabel)),
-    stock: isDiff(list.map((p) => `${p.status}|${p.stockCount}|${p.evidenceLevel?.value}`)),
+    stock: isDiff(list.map((p) => [
+      p.status, p.stockCount, p.evidenceLevel?.value,
+      needsOrderCheck(p, props.store.nowMs.value, props.store.isStale.value)
+    ].join("|"))),
     risk: isDiff(list.map((p) => (p.riskTags || []).map((r) => r.value).join(",")))
   };
 });

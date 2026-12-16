@@ -4676,13 +4676,14 @@
   animation-play-state: paused;
 }
 
-.live-ticker-viewport:focus-within {
+/* Keep the paused offset under the pointer. Only keyboard focus needs a scrollable track. */
+.live-ticker-viewport:has(.live-ticker-item:focus-visible) {
   mask-image: none;
   overflow-x: auto;
   scrollbar-width: none;
 }
 
-.live-ticker-viewport:focus-within .live-ticker-track { animation: none; }
+.live-ticker-viewport:has(.live-ticker-item:focus-visible) .live-ticker-track { animation: none; }
 .live-ticker-item:focus-visible { outline-offset: -2px; }
 
 @media (prefers-reduced-motion: reduce) {

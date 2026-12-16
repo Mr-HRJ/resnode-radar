@@ -267,6 +267,24 @@ async function runBrowserE2E() {
       .first()
       .getAttribute("data-product-id");
 
+    // A pointer press must not rewind the ticker and move the target before mouseup.
+    const tickerPage = await desktopCtx.newPage();
+    await tickerPage.emulateMedia({ reducedMotion: "no-preference" });
+    await tickerPage.goto(baseUrl, { waitUntil: "networkidle" });
+    const tickerTarget = await tickerPage.locator(".live-ticker-track").evaluate((track) => {
+      const item = track.children[1];
+      const motion = track.getAnimations()[0];
+      motion.pause();
+      const offset = item.offsetLeft - track.firstElementChild.offsetLeft;
+      motion.currentTime = motion.effect.getTiming().duration * offset / (track.offsetWidth / 2);
+      const rect = item.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, id: item.dataset.tickerProductId };
+    });
+    await tickerPage.mouse.click(tickerTarget.x, tickerTarget.y);
+    const inspected = await tickerPage.evaluate(() => new URL(location.href).searchParams.get("inspect"));
+    assert.equal(inspected, tickerTarget.id, "Clicking a scrolled event opens that plan");
+    await tickerPage.close();
+
     // Scroll deep down to verify @tanstack/vue-virtual recycles rows smoothly
     await page.evaluate(() => window.scrollTo(0, 24000));
     await page.waitForFunction(
@@ -355,6 +373,8 @@ async function runBrowserE2E() {
 
     for (const width of [861, 1024, 1152, 1280, 1440]) {
       await page.setViewportSize({ width, height: 900 });
+      // Vue updates the number of shop shortcuts in the window resize handler.
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
       await page.waitForFunction(() => window.scrollY < 2);
       const layout = await page.evaluate(() => {
         const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
@@ -365,6 +385,7 @@ async function runBrowserE2E() {
         return {
           overlap: nav.right > controls.left && nav.top < controls.bottom && nav.bottom > controls.top,
           remaining: table.right - last.right,
+          shopCount: document.querySelectorAll(".shop-shortcut .shop-choice-name").length,
           clippedBrands: [...document.querySelectorAll(".shop-choice-name")].filter(
             (name) => name.clientWidth < Math.min(name.scrollWidth - 1, 36)
           ).map((name) => name.textContent),
@@ -373,6 +394,7 @@ async function runBrowserE2E() {
         };
       });
       assert.ok(!layout.overlap && layout.overflow <= 0, `Clear navigation at ${width}px: ${JSON.stringify(layout)}`);
+      assert.ok(layout.shopCount >= 3, `Expected visible shop shortcuts at ${width}px`);
       assert.deepEqual(layout.clippedBrands, [], `Common shops must be legible at ${width}px`);
       assert.ok(Math.abs(layout.remaining) <= 1 && layout.titleWidth >= 80, `Usable table at ${width}px: ${JSON.stringify(layout)}`);
     }

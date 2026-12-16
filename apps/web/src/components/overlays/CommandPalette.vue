@@ -243,7 +243,7 @@ function handleQuickCmd(cmd) {
 
       <div class="palette-results">
         <div v-if="rawQ">
-          <div class="palette-group-label">回车筛选当前列表，方向键选择下方结果</div>
+          <div class="palette-group-label">回车搜索选机列表，方向键选择下方结果</div>
           <button
             type="button"
             class="palette-item is-focused"
@@ -252,7 +252,7 @@ function handleQuickCmd(cmd) {
             @click="handleFilterQuery(rawQ)"
           >
             <span>
-              <strong>在当前条件下搜索「{{ rawQ }}」</strong>
+              <strong>保留选机筛选条件，搜索「{{ rawQ }}」</strong>
             </span>
             <span class="palette-item-sub">按回车直达 ↵</span>
           </button>
