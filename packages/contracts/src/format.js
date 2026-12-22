@@ -8,9 +8,21 @@ import {
   hasProductUnoptimizedReturn,
   inferVerifiedSeriesRoute,
   resolveNormalizedRegions,
+  hasReviewedRouteSeries,
+  hasRouteStatement,
+  hasVagueOptimization,
   sanitizeDeclaredRoute,
   stripCpuCodenames
 } from "./route-profiles.js";
+
+/** A full ISO instant with a time zone. `Date.parse` alone also accepts bare dates and free text. */
+export function isIsoInstant(value) {
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
 
 export const ROUTE_OPTIONS = [
   { value: "all", label: "全部线路" },
@@ -21,7 +33,7 @@ export const ROUTE_OPTIONS = [
   { value: "iij_sb", label: "日本 软银/IIJ" },
   { value: "hinet", label: "台湾 HiNet" },
   { value: "bgp", label: "BGP 国际" },
-  { value: "other", label: "其他线路" }
+  { value: "other", label: "其他 / 未标明" }
 ];
 
 export const MACRO_REGIONS = [
@@ -44,7 +56,7 @@ export const OPT_OPTIONS = [
   { value: "3net", label: "三网优化" },
   { value: "2net", label: "双网+优化" },
   { value: "opt", label: "⚡ 有回国优化" },
-  { value: "intl", label: "🌐 纯国际/无优化" },
+  { value: "intl", label: "🌐 国际/无优化" },
   { value: "native", label: "🛡 原生/双ISP" }
 ];
 
@@ -659,7 +671,8 @@ export function describeRouteProfile(
   precomputedDeclared = null
 ) {
   const declared = precomputedDeclared ?? product?._declaredRouteText ?? declaredRouteText(product);
-  const cacheKey = `${declared}\0${isResidential ? 1 : 0}${isDualIsp ? 1 : 0}${isNativeIp ? 1 : 0}${isNat ? 1 : 0}`;
+  const reviewed = hasReviewedRouteSeries(product);
+  const cacheKey = `${declared}\0${plain(product?.route)}\0${reviewed ? 1 : 0}${isResidential ? 1 : 0}${isDualIsp ? 1 : 0}${isNativeIp ? 1 : 0}${isNat ? 1 : 0}`;
   const cached = routeProfileCache.get(cacheKey);
   if (cached) {
     return { ...cached, chips: cached.chips.map((c) => ({ ...c })) };
@@ -764,7 +777,7 @@ export function describeRouteProfile(
       cnOptClean
     );
   // Generic latency or transit claims do not identify an optimized destination.
-  const genericOptLabel = /wan\s*latency\s*optimized/i.test(declared)
+  const namedVagueLabel = /wan\s*latency\s*optimized/i.test(declared)
     ? "WAN 延迟优化（范围未注明）"
     : /gtt\s*直连/i.test(declared) ? "GTT 直连（范围未注明）" : "";
   const hasBgp = /\bbgp\b/i.test(declared);
@@ -784,6 +797,11 @@ export function describeRouteProfile(
   let headline = "";
   let headlineTone = "intl";
   let scopeBadge = "";
+  const hasCnOpt = netCount > 0 || hasSoftbank || hasIij || hasGenericCnOpt;
+  // What the plan itself says outranks the default for its merchant's reviewed series.
+  const vagueOptimization = !hasCnOpt && hasVagueOptimization(product, declared);
+  const routeUnknown =
+    vagueOptimization || (!hasCnOpt && !reviewed && !hasRouteStatement(product, declared));
 
   if (netCount === 3) {
     const allPremium = cnCarriers.length === 3 && cnCarriers.every((c) => c.premium);
@@ -818,12 +836,18 @@ export function describeRouteProfile(
     }
     if (isDualIsp) chips.push({ label: "双ISP", tone: "home" });
     else if (chips.length === 0) chips.push({ label: "住宅ISP", tone: "home" });
+    if (routeUnknown) chips.push({ label: "线路未标明", tone: "muted" });
   } else {
-    headline = genericOptLabel || (hasBgp ? "BGP 国际互联" : isNativeIp ? "原生IP 国际互联" : "国际标准互联");
+    const genericOptLabel = namedVagueLabel || (vagueOptimization ? "线路优化（范围未注明）" : "");
+    headline =
+      genericOptLabel ||
+      (routeUnknown
+        ? "线路未标明"
+        : hasBgp ? "BGP 国际互联" : isNativeIp ? "原生IP 国际互联" : "国际标准互联");
     headlineTone = "intl";
     if (genericOptLabel) chips.push({ label: "优化范围待核验", tone: "muted" });
     else if (hasBgp) chips.push({ label: "BGP国际", tone: "bgp" });
-    else chips.push({ label: "国际无优化", tone: "muted" });
+    else if (!routeUnknown) chips.push({ label: "国际无优化", tone: "muted" });
   }
 
   if (isDualIsp && !chips.some((c) => c.label === "双ISP")) {
@@ -837,7 +861,8 @@ export function describeRouteProfile(
 
   const profileOut = {
     netCount,
-    hasCnOpt: netCount > 0 || hasSoftbank || hasIij || hasGenericCnOpt,
+    hasCnOpt,
+    routeUnknown,
     headline,
     headlineTone,
     scopeBadge,

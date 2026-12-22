@@ -3,7 +3,7 @@ import { extname, resolve, sep } from "node:path";
 
 const ALLOWED_LOCAL_DATA_PATTERNS = [
   /^data\/products\.json$/,
-  /^data\/v2\/latest\.json$/,
+  /^data\/v2\/(?:latest|events)\.json$/,
   /^data\/snapshots\/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\/snapshot\.json$/,
   /^data\/snapshots\/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\/audit\/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.json$/,
   /^data\/community\/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:json|png)$/

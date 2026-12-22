@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElButton, ElIcon } from "element-plus";
 import { Close, Moon, Search, Star, StarFilled, Sunny, Switch, VideoPause, VideoPlay } from "@element-plus/icons-vue";
 import {
-  DEFAULT_FILTERS,
   MAX_COMPARE,
   formatClockTime,
   formatDateTime,
@@ -15,7 +14,8 @@ import {
   providers
 } from "@resnode-radar/contracts";
 import { REFRESH_INTERVAL_MS } from "../../services/snapshot-client.js";
-import { computeSyncProgressRatio, formatLiveClockText } from "../../utils/plan-presenters.js";
+import { computeSyncProgressRatio, eventBadgeInfo } from "../../utils/plan-presenters.js";
+import { spreadByProvider } from "../../utils/event-tape.js";
 
 const props = defineProps({
   store: {
@@ -68,26 +68,15 @@ const inventoryStats = computed(() => {
   if (s.loadState !== "ready" || !payload) {
     return {
       available: "-",
-      exact: "-",
-      home: "-",
       blocked: "-"
     };
   }
-  let available = 0;
-  let exact = 0;
-  let home = 0;
-  for (const p of props.store.plans.value) {
-    if (p.status === "available") {
-      available += 1;
-      if (p._isExactStock) exact += 1;
-      if (p._classify.isResidential) home += 1;
-    }
-  }
+  const available = props.store.plans.value.filter((p) => p.status === "available").length;
   const blocked = props.store.diagnostics.value.filter(
     (d) => d.status === "blocked" || d.status === "error"
   ).length;
 
-  return { available, exact, home, blocked };
+  return { available, blocked };
 });
 
 const headlineStats = computed(() => {
@@ -112,7 +101,7 @@ const headlineStats = computed(() => {
   return {
     ...inventoryStats.value,
     events24h: recent24.length,
-    hotEvents: prioritized.slice(0, 6)
+    hotEvents: spreadByProvider(prioritized, 6, 2)
   };
 });
 
@@ -214,6 +203,7 @@ watch(() => props.store.state.view, (view) => {
 const activeQuery = computed(() =>
   props.store.state.view === "terminal" ? plain(props.store.state.filters.q) : ""
 );
+const savedUpdateCount = computed(() => props.store.savedUpdates.value.size);
 const compareCount = computed(() => props.store.state.compareKeys.length);
 const compareReady = computed(() => props.store.comparedPlans.value.length > 0);
 const compareDisabledTitle = computed(() => {
@@ -238,8 +228,6 @@ const syncRatio = computed(() =>
   ).toFixed(3)
 );
 
-const liveClockStr = computed(() => formatLiveClockText(new Date(clockNow.value)));
-
 const showVisitBadge = computed(() => {
   const vs = props.store.state.visitStats;
   return Boolean(vs && vs.todayPv > 1000);
@@ -251,34 +239,15 @@ function handleGoHome(event) {
   props.store.resetFilters();
 }
 
-function handleQuickStat(stat) {
-  if (stat === "blocked") {
-    props.store.setView("providers");
-    props.store.patchProviders({ health: "issue" });
-  } else if (stat === "home") {
-    props.store.setView("terminal");
-    props.store.updateFilters({ ...DEFAULT_FILTERS, track: "home", status: "available" });
-  } else if (stat === "exact") {
-    props.store.setView("terminal");
-    props.store.updateFilters({ ...DEFAULT_FILTERS, exactOnly: true, status: "available" });
-  } else {
-    props.store.setView("terminal");
-    props.store.updateFilters({ ...DEFAULT_FILTERS, status: "available" });
-  }
+function handleOpenBlocked() {
+  props.store.setView("providers");
+  props.store.patchProviders({ health: "issue" });
 }
 
 function handleRefreshClick() {
   void props.store.refreshSnapshot({ force: true }).finally(() => {
     void props.store.refreshVisitStats(true);
   });
-}
-
-function eventBadgeInfo(ev) {
-  const delta = formatEventDelta(ev);
-  if (ev.type === "restock") return { cls: "tag-badge is-restock", text: "补货" };
-  if (ev.type === "soldout") return { cls: "tag-badge is-soldout", text: "售罄" };
-  if (delta?.direction === "down") return { cls: "tag-badge is-restock num", text: delta.label };
-  return { cls: "tag-badge is-hot num", text: delta?.label || "变价" };
 }
 
 onMounted(() => {
@@ -383,7 +352,7 @@ onBeforeUnmount(() => {
           :type="store.state.savedKeys.size > 0 ? 'warning' : 'default'"
           :plain="store.state.savedKeys.size > 0"
           data-action="open-saved"
-          aria-label="打开本地收藏夹"
+          :aria-label="savedUpdateCount ? `打开本地收藏夹，${savedUpdateCount} 款有新异动` : '打开本地收藏夹'"
           @click="emit('open-saved')"
         >
           <ElIcon style="margin-right: 4px">
@@ -391,6 +360,9 @@ onBeforeUnmount(() => {
             <Star v-else />
           </ElIcon>
           <span class="num" data-saved-count>{{ store.state.savedKeys.size }}</span>
+          <span v-if="savedUpdateCount" class="saved-update-badge num" data-saved-updates aria-hidden="true">
+            {{ savedUpdateCount }}
+          </span>
         </ElButton>
 
         <ElButton
@@ -468,10 +440,6 @@ onBeforeUnmount(() => {
               {{ store.state.refreshing ? "同步快照中…" : telemetryUi.label }}
             </span>
           </ElButton>
-
-          <span class="live-clock-pill" title="本地实时时间与日期">
-            <span class="num" data-live-clock>{{ liveClockStr }}</span>
-          </span>
 
           <span
             v-if="showVisitBadge"
@@ -556,7 +524,7 @@ onBeforeUnmount(() => {
               data-nav-view="radar"
               @click="store.setView('radar')"
             >
-              {{ store.state.loadState === "ready" && !store.isStale.value ? "近 7 天暂无异动记录" : "查看库存与价格异动" }}
+              {{ store.state.loadState === "ready" && !store.isStale.value ? "暂无异动记录" : "查看库存与价格异动" }}
             </button>
 
             <button
@@ -601,41 +569,11 @@ onBeforeUnmount(() => {
         <div class="telemetry-right">
           <button
             type="button"
-            class="tele-stat is-ok"
-            data-action="quick-stat"
-            data-stat="available"
-            title="查看快照中标记为在售的套餐"
-            @click="handleQuickStat('available')"
-          >
-            <span>{{ store.isStale.value ? "曾有货" : "现货" }}</span><strong data-stat-available>{{ headlineStats.available }}</strong>
-          </button>
-          <button
-            type="button"
-            class="tele-stat is-home"
-            data-action="quick-stat"
-            data-stat="home"
-            title="仅看真家宽 / 双 ISP 住宅节点"
-            @click="handleQuickStat('home')"
-          >
-            <span>真家宽</span><strong data-stat-home>{{ headlineStats.home }}</strong>
-          </button>
-          <button
-            type="button"
-            class="tele-stat"
-            data-action="quick-stat"
-            data-stat="exact"
-            title="仅看公布精确库存数量的套餐"
-            @click="handleQuickStat('exact')"
-          >
-            <span>{{ store.isStale.value ? "曾报余量" : "精确库存" }}</span><strong data-stat-exact>{{ headlineStats.exact }}</strong>
-          </button>
-          <button
-            type="button"
             class="tele-stat is-danger"
             data-action="quick-stat"
             data-stat="blocked"
             title="前往商家名录查看直连受阻源"
-            @click="handleQuickStat('blocked')"
+            @click="handleOpenBlocked"
           >
             <span>受阻源</span><strong data-stat-blocked>{{ headlineStats.blocked }}</strong>
           </button>

@@ -34,6 +34,21 @@ import {
   serializeUrlState
 } from "../src/index.js";
 
+test("the sponsors subpath preserves the submission API of the contracts entry point", async () => {
+  const contracts = await import("@resnode-radar/contracts");
+  const sponsors = await import("@resnode-radar/contracts/sponsors");
+  for (const name of [
+    "SUBMISSION_TYPES",
+    "CONTACT_CHANNELS",
+    "normalizeMerchantWebsiteUrl",
+    "SubmissionInputSchema",
+    "validateSubmissionPayload"
+  ]) {
+    assert.ok(Object.hasOwn(sponsors, name), `missing sponsors export: ${name}`);
+    assert.strictEqual(sponsors[name], contracts[name], name);
+  }
+});
+
 test("v2 CompactSnapshot achieves 100% lossless business parity on real full snapshot", () => {
   const rawBytes = readFileSync(new URL("../../../data/products.json", import.meta.url));
   const fullPayload = JSON.parse(rawBytes.toString("utf8"));
@@ -447,6 +462,8 @@ test("slim v2 projection omits redundant fields while preserving 100% decoded bu
     (s) => { s.products[0].regions = "US"; },
     (s) => { s.products[0].quote = {}; },
     (s) => { s.products[0].httpStatus = 1e20; },
+    (s) => { s.eventTracking.completeSince = "unknown"; },
+    (s) => { s.eventTracking.completeSince = "2026-12-01"; },
     (s) => {
       s.events = [{
         id: "ev-1",
@@ -472,6 +489,11 @@ test("slim v2 projection omits redundant fields while preserving 100% decoded bu
     assert.equal(CompactSnapshotSchema.safeParse(mutated).success, false);
     assert.throws(() => decodeCompactSnapshot(mutated));
   }
+
+  const withGap = structuredClone(snapshot);
+  withGap.eventTracking.completeSince = generatedAt;
+  assert.equal(CompactSnapshotSchema.safeParse(withGap).success, true);
+  assert.equal(decodeCompactSnapshot(withGap).eventTracking.completeSince, generatedAt);
 
   // Strict client validators fail closed on path traversal, unsafe integer bounds, & schema mismatches
   assert.equal(parseLatestPointerStrict({ schemaVersion: 2, mode: "v2", dictVersion: 1, snapshotId: "../bad" }).success, false);

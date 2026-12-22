@@ -223,14 +223,6 @@ export function roleSolidBadgeClass(tone) {
   return "badge-solid badge-solid-landing";
 }
 
-export function formatLiveClockText(now = new Date()) {
-  const d = now instanceof Date ? now : new Date(now);
-  const pad = (n) => String(n).padStart(2, "0");
-  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  return `${time} ${date}`;
-}
-
 export function computeSyncProgressRatio(lastFetchAt, loadState, intervalMs = 5 * 60_000, now = Date.now()) {
   if (!lastFetchAt || loadState !== "ready") return 0.08;
   const elapsed = Math.max(0, now - lastFetchAt);
@@ -289,6 +281,14 @@ export function resolveDealBadge(plan, activeDeal) {
     ? chosen.reason
     : tags.map((tag) => `【${tag.shortLabel}】${tag.reason}`).join("；");
   return { tag: { ...chosen, reason }, isActiveFilter: Boolean(filtered && chosen.key === activeDeal) };
+}
+
+export function eventBadgeInfo(ev) {
+  const delta = formatEventDelta(ev);
+  if (ev.type === "restock") return { cls: "tag-badge is-restock", text: "补货" };
+  if (ev.type === "soldout") return { cls: "tag-badge is-soldout", text: "售罄" };
+  if (delta?.direction === "down") return { cls: "tag-badge is-restock num", text: delta.label };
+  return { cls: "tag-badge is-hot num", text: delta?.label || "变价" };
 }
 
 export function recentPlanEvent(plan, nowMs) {

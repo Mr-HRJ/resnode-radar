@@ -2,9 +2,9 @@
 import { computed, nextTick } from "vue";
 import { ElAlert, ElButton, ElDrawer, ElEmpty, ElIcon, ElSkeleton } from "element-plus";
 import { Close } from "@element-plus/icons-vue";
-import { plain } from "@resnode-radar/contracts";
+import { formatDateTime, plain } from "@resnode-radar/contracts";
 import PlanStock from "../terminal/PlanStock.vue";
-import { needsOrderCheck } from "../../utils/plan-presenters.js";
+import { eventBadgeInfo, needsOrderCheck } from "../../utils/plan-presenters.js";
 
 const props = defineProps({
   store: {
@@ -38,10 +38,14 @@ const initialErrorText = computed(() => {
 
 const items = computed(() => {
   const planByKey = new Map(props.store.plans.value.map((p) => [p._key, p]));
-  return [...props.store.state.savedKeys].map((key) => ({
-    key,
-    plan: planByKey.get(key) || null
-  }));
+  const updates = props.store.savedUpdates.value;
+  return [...props.store.state.savedKeys]
+    .map((key) => ({
+      key,
+      plan: planByKey.get(key) || null,
+      update: updates.get(key) || null
+    }))
+    .sort((a, b) => Number(Boolean(b.update)) - Number(Boolean(a.update)));
 });
 
 function handleBeforeClose(done) {
@@ -129,7 +133,7 @@ function handleTrapTabKeydown(event) {
             本地收藏夹（{{ items.length }}）
           </h2>
           <p style="margin: 4px 0 0; font-size: var(--text-xs); color: var(--ink-muted)">
-            仅存于当前浏览器 <code>localStorage</code>，不会自动推送补货或变价通知。
+            仅存于当前浏览器，上次查看后有变化的套餐会排在最前。想收到推送，可在套餐详情里用 Telegram 订阅。
           </p>
         </div>
         <ElButton
@@ -184,7 +188,7 @@ function handleTrapTabKeydown(event) {
         </div>
 
           <div style="display: flex; flex-direction: column; gap: 10px">
-            <template v-for="({ key, plan }, idx) in items" :key="key">
+            <template v-for="({ key, plan, update }, idx) in items" :key="key">
               <div v-if="!plan" class="insp-card">
                 <div
                   style="
@@ -290,6 +294,11 @@ function handleTrapTabKeydown(event) {
                   "
                 >
                   {{ plain(plan.name) }}
+                </div>
+
+                <div v-if="update" class="saved-update-line" data-saved-update>
+                  <span :class="eventBadgeInfo(update).cls">{{ eventBadgeInfo(update).text }}</span>
+                  <span>上次查看后 · {{ formatDateTime(update.at) }}</span>
                 </div>
 
                 <div

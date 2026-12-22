@@ -51,6 +51,8 @@ Cloudflare 规则 `VPS Radar public cache — origin TTL`（`4998758453244597875
 
 国内测速表明，缓存命中不等于跨境线路一定更快：本次北京云服务器节点能访问 CF，但武汉、福州联通测点出现 CF 超时/连接重置；相同测点的源站直连请求成功。最初为此提供独立的直连备用域名；用户随后要求各项目主站统一改为直连。测试没有覆盖北京联通家庭宽带，不能将其他城市/运营商结果当成其速度保证。原始结果保留在本地 `logs/globalping-*-results.json`。
 
+全网大盘的 7 天历史由采集器写到 `/var/lib/resnode-radar/data/v2/events.json`，需要 `nginx-https.conf` 中对应的 `location = /data/v2/events.json`。未更新 Nginx 时前端会收到 404，自动退回快照自带的最新 300 条，并标出实际起点。
+
 ## HTTPS 与发布
 
 证书覆盖 `vpsld.com`、`www.vpsld.com`、`vps.bnoai.com`、`vps-direct.bnoai.com`，沿用 `/etc/letsencrypt/live/vps.bnoai.com/` 证书路径。Certbot 定时器已启用，`deploy/vps/renew-certificate.sh` 在续期后检查并重新加载 Nginx。HTTP 分别跳转到本域名的 HTTPS，现有链接与数据接口继续有效。HTTP 与 HTTPS 均提供 ACME Webroot 验证路径。

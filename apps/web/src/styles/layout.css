@@ -664,7 +664,6 @@
     gap: 8px;
     padding: 5px var(--sp-3);
   }
-  .telemetry-left .live-clock-pill,
   .telemetry-left .tele-stat-visits {
     display: none;
   }

@@ -260,8 +260,6 @@
   color: var(--ink-primary);
 }
 
-.tele-stat.is-home strong { color: var(--home-fg); }
-.tele-stat.is-ok strong { color: var(--ok-fg); }
 .tele-stat.is-danger strong { color: var(--danger-fg); }
 
 .tele-stat-visits {
@@ -984,21 +982,6 @@
   color: var(--accent);
 }
 
-.live-clock-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--r-xs);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-}
-
 /* ---------- Plan categories ---------- */
 .badge-solid {
   display: inline-flex;
@@ -1221,12 +1204,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-}
-
-.facet-pill-cluster.is-subtle-sep {
-  padding-left: 8px;
-  margin-left: 4px;
-  border-left: 1px solid var(--border-default);
 }
 
 .facet-row-extra {
@@ -2282,18 +2259,7 @@
   gap: 3px;
 }
 
-.budget-controls {
-  gap: 8px;
-}
-
-.budget-controls .budget-select {
-  width: 116px;
-  flex-shrink: 0;
-}
-
-.budget-controls .price-range-box {
-  margin-left: 0;
-}
+.share-label { margin-left: 4px; }
 
 /* Custom Price Range Inputs */
 .price-range-box {
@@ -2394,6 +2360,33 @@
   background: var(--ok-dot);
 }
 
+/* Saved plans that changed since the drawer was last closed */
+.header-saved-btn.el-button { position: relative; }
+
+.saved-update-badge {
+  position: absolute;
+  top: -6px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: var(--danger-fg);
+  color: var(--bg-surface);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.saved-update-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
+  font-size: var(--text-2xs);
+}
+
 .dock-row-secondary {
   display: flex;
   align-items: center;
@@ -2405,16 +2398,9 @@
   flex-wrap: wrap;
 }
 
-.dock-track-note {
-  padding: 6px 12px;
-  border-top: 1px solid var(--home-border);
-  background: var(--home-bg);
-  color: var(--home-fg);
+.chips-note {
+  color: var(--ink-muted);
   font-size: 11.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .track-seg-inline {
@@ -6923,8 +6909,13 @@
   }
 }
 
+/* The header capsule already carries the site-wide feed; the ribbon only adds the filtered one. */
+.live-ticker-ribbon:not(.is-filtered) { display: none; }
+
 @media (max-width: 1080px) {
-  .live-ticker-ribbon:not(.is-filtered) { display: none; }
+  /* Keep the result toolbar on one line on compact desktops. */
+  .quick-toggles .radar-select.is-mini { width: 104px; }
+  .dock-row-secondary .share-label { display: none; }
   .filter-dock .facet-matrix-row { padding-block: 6px; }
   .filter-dock .f-pill { padding-inline: 6px; }
 }
@@ -7156,3 +7147,77 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Event tape: coverage, unstable products and folded batches */
+.radar-coverage-note {
+  color: var(--warn-fg);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+
+.tape-flip-note {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.tape-batch-row td {
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: center;
+}
+
+.insp-watch-link {
+  flex: 1 0 100%;
+  justify-content: center;
+  gap: 6px;
+}
+
+/* Links into the pre-rendered topic pages */
+.topic-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  flex: 1 0 100%;
+  font-size: var(--text-xs);
+}
+
+.topic-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  color: var(--accent);
+}
+
+.topic-links.is-card {
+  margin-bottom: var(--sp-4);
+  padding: 8px 16px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+@media (max-width: 640px) {
+  /* One compact row, so the first event stays on screen. Regions are in the select below. */
+  .radar-deck-metrics .deck-stat-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .radar-deck-metrics .deck-stat-chip {
+    flex-direction: column;
+    justify-content: center;
+    gap: 0;
+    height: auto;
+    min-height: 40px;
+    padding: 3px 4px;
+  }
+  .radar-deck-metrics .deck-region-pills { display: none; }
+}
+
+/* Comfortable targets for the small text links people tap most */
+.provider-foot a,
+.footer-links a,
+.footer-links .footer-link-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.promo-copy-chip { min-height: 24px; }

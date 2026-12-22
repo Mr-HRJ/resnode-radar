@@ -270,7 +270,15 @@ async function runBrowserE2E() {
     // A pointer press must not rewind the ticker and move the target before mouseup.
     const tickerPage = await desktopCtx.newPage();
     await tickerPage.emulateMedia({ reducedMotion: "no-preference" });
+    // The header capsule carries the unfiltered feed; the ribbon shows once a filter narrows it.
     await tickerPage.goto(baseUrl, { waitUntil: "networkidle" });
+    await tickerPage.waitForSelector(".terminal-table tr[data-product-id]");
+    assert.equal(await tickerPage.locator("[data-live-ribbon]").isVisible(), false, "Unfiltered ribbon must not repeat the header feed");
+    const dockTop = () => tickerPage.locator("[data-filter-dock]").evaluate((dock) => dock.getBoundingClientRect().top);
+    const dockTopBefore = await dockTop();
+    await tickerPage.locator("[data-filter-dock] [data-action='toggle-quick-available']").click();
+    await tickerPage.waitForSelector("[data-live-ribbon].is-filtered");
+    assert.equal(await dockTop(), dockTopBefore, "Showing the filtered ribbon must not move the filter dock");
     const tickerTarget = await tickerPage.locator(".live-ticker-track").evaluate((track) => {
       const item = track.children[1];
       const motion = track.getAnimations()[0];

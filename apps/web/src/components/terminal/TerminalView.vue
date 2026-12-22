@@ -199,6 +199,16 @@ watch(
   <!-- Ready Terminal Workbench -->
   <div v-else class="terminal-shell">
     <a class="skip-link" href="#terminal-results" @click.prevent="skipToResults">跳到匹配套餐</a>
+    <SponsorStrip :store="store" />
+
+    <FilterDock
+      :store="store"
+      :facets="facets"
+      :matched-count="matchedPlans.length"
+      :viewport-width="viewportWidth"
+    />
+
+    <!-- Below the dock, so showing it after a filter click never moves the filters themselves. -->
     <LiveTickerRibbon
       :events="store.recentEvents.value"
       :stale="store.isStale.value"
@@ -207,15 +217,6 @@ watch(
       :active-filter-count="activeFilterCount"
       @inspect="store.openInspector($event)"
       @go-radar="store.setView('radar')"
-    />
-
-    <SponsorStrip :store="store" />
-
-    <FilterDock
-      :store="store"
-      :facets="facets"
-      :matched-count="matchedPlans.length"
-      :viewport-width="viewportWidth"
     />
 
     <div

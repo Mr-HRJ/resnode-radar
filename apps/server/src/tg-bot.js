@@ -16,6 +16,8 @@ import {
   formatPriceLabel,
   getAffiliateMeta,
   hasSharedIpEvidence,
+  hasStableWatchId,
+  isExcludedNonVpsRecord,
   isTrustedProviderUrl,
   macroRegionsFor,
   matchesRegion,
@@ -29,6 +31,7 @@ import {
   providers,
   resolveProvider
 } from "@resnode-radar/contracts";
+import { inChatOrder, parseWatchCommand, replyToWatchCommand } from "./tg-watch-commands.js";
 
 const VALID_PRODUCT_STATUSES = new Set(["available", "unavailable", "unknown", "blocked", "error"]);
 
@@ -127,6 +130,11 @@ async function resolveContainedSnapshotPath(latestJsonPath, pointer, dataRoot = 
   return null;
 }
 
+function stockEvidenceTime(record) {
+  if (!record.verification) return record.fetchedAt;
+  return record.verification.state === "verified" ? record.verification.verifiedAt : null;
+}
+
 function normalizeBotProductLightweight(raw, index, exchangeRates, nowMs) {
   if (Array.isArray(raw?.riskTags) && !hasSharedIpEvidence(raw)) {
     raw = { ...raw, riskTags: raw.riskTags.filter((tag) => tag?.value !== "nat-shared") };
@@ -189,6 +197,8 @@ function normalizeBotProductLightweight(raw, index, exchangeRates, nowMs) {
   return {
     id: raw.id,
     status: raw.status,
+    _stockAt: stockEvidenceTime(raw),
+    _watchable: hasStableWatchId(raw),
     diagnostic: Boolean(raw.diagnostic),
     stockCount: raw.stockCount ?? null,
     category: raw.category || "",
@@ -257,6 +267,7 @@ function decodeCompactRecordLightweight(c, sources, generatedAt, dictVersion) {
     adapter: c.adapter ?? src.adapter,
     sourceUrl,
     fetchedAt: c.fetchedAt ?? generatedAt,
+    verification: c.verification,
     ...(c.observedAt !== undefined ? { observedAt: c.observedAt } : {}),
     status: c.status,
     statusLabel: c.statusLabel,
@@ -282,6 +293,28 @@ function decodeCompactRecordLightweight(c, sources, generatedAt, dictVersion) {
     evidenceLevel,
     riskTags,
     ...(rawReconstructed !== undefined ? { raw: rawReconstructed } : {})
+  };
+}
+
+// Full details only for plans on sale. Everything else keeps the few fields that event lists and
+// `/watch` need, because this service runs in a small heap.
+function inventoryEntry(record, index, { exchangeRates, nowMs, eventProductIds }) {
+  if (isExcludedNonVpsRecord(record)) return null;
+  if (!record.diagnostic && record.status === "available") {
+    return normalizeBotProductLightweight(record, index, exchangeRates, nowMs);
+  }
+  if (record.diagnostic && !eventProductIds.has(record.id)) return null;
+  return {
+    id: record.id,
+    status: record.status,
+    _stockAt: stockEvidenceTime(record),
+    _watchable: hasStableWatchId(record),
+    diagnostic: Boolean(record.diagnostic),
+    name: record.name || "",
+    region: record.region || "",
+    _providerId: resolveProvider(record)?.id || record.providerId || "",
+    _providerName: record.provider || "",
+    _search: normalizeSearch(`${plain(record.name)} ${plain(record.region)} ${plain(record.route)}`)
   };
 }
 
@@ -337,36 +370,16 @@ function normalizeInventoryDocument(doc, nowMs, { expectedMode = "any" } = {}) {
         doc.generatedAt,
         doc.dictVersion
       );
-      if (!decoded.diagnostic && decoded.status === "available") {
-        products.push(normalizeBotProductLightweight(decoded, index, exchangeRates, nowMs));
-      } else if (eventProductIds.has(decoded.id)) {
-        products.push({
-          id: decoded.id,
-          status: decoded.status,
-          diagnostic: Boolean(decoded.diagnostic),
-          name: decoded.name || "",
-          region: decoded.region || "",
-          _providerName: decoded.provider || ""
-        });
-      }
+      const entry = inventoryEntry(decoded, index, { exchangeRates, nowMs, eventProductIds });
+      if (entry) products.push(entry);
     } else {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       if (typeof item.id !== "string" || !item.id || !VALID_PRODUCT_STATUSES.has(item.status)) {
         continue;
       }
       validV1RecordCount += 1;
-      if (!item.diagnostic && item.status === "available") {
-        products.push(normalizeBotProductLightweight(item, index, exchangeRates, nowMs));
-      } else if (eventProductIds.has(item.id)) {
-        products.push({
-          id: item.id,
-          status: item.status,
-          diagnostic: Boolean(item.diagnostic),
-          name: item.name || "",
-          region: item.region || "",
-          _providerName: item.provider || ""
-        });
-      }
+      const entry = inventoryEntry(item, index, { exchangeRates, nowMs, eventProductIds });
+      if (entry) products.push(entry);
     }
   }
   if (!isCompactV2 && validV1RecordCount === 0) {
@@ -749,33 +762,13 @@ async function parseAndNormalizeInventoryFile(
             headerFields.generatedAt,
             headerFields.dictVersion
           );
-          if (!decoded.diagnostic && decoded.status === "available") {
-            products.push(normalizeBotProductLightweight(decoded, index, exchangeRates, nowMs));
-          } else if (eventProductIds.has(decoded.id)) {
-            products.push({
-              id: decoded.id,
-              status: decoded.status,
-              diagnostic: Boolean(decoded.diagnostic),
-              name: decoded.name || "",
-              region: decoded.region || "",
-              _providerName: decoded.provider || ""
-            });
-          }
+          const entry = inventoryEntry(decoded, index, { exchangeRates, nowMs, eventProductIds });
+          if (entry) products.push(entry);
         } else if (item && typeof item === "object" && !Array.isArray(item)) {
           if (typeof item.id === "string" && item.id && VALID_PRODUCT_STATUSES.has(item.status)) {
             validV1RecordCount += 1;
-            if (!item.diagnostic && item.status === "available") {
-              products.push(normalizeBotProductLightweight(item, index, exchangeRates, nowMs));
-            } else if (eventProductIds.has(item.id)) {
-              products.push({
-                id: item.id,
-                status: item.status,
-                diagnostic: Boolean(item.diagnostic),
-                name: item.name || "",
-                region: item.region || "",
-                _providerName: item.provider || ""
-              });
-            }
+            const entry = inventoryEntry(item, index, { exchangeRates, nowMs, eventProductIds });
+            if (entry) products.push(entry);
           }
         }
 
@@ -919,7 +912,7 @@ async function refreshInventoryUncached(options, cacheKey, nowMs, ttlMs) {
   return normalized;
 }
 
-async function loadInventory(options = {}) {
+async function loadInventory(options = {}, { revalidate = false } = {}) {
   const nowMs = typeof options.now === "function" ? options.now() : Date.now();
   const ttlMs = Number.isFinite(options.cacheTtlMs) ? options.cacheTtlMs : DEFAULT_CACHE_TTL_MS;
   const explicitProductsPath = options.productsJsonPath || "";
@@ -927,7 +920,7 @@ async function loadInventory(options = {}) {
 
   const cacheKey = `${explicitLatestPath}|${explicitProductsPath}`;
   const cached = inventoryCache.get(cacheKey);
-  if (cached && nowMs < cached.expiresAt && cached.fxDay === beijingDayBucket(nowMs)) {
+  if (!revalidate && cached && nowMs < cached.expiresAt && cached.fxDay === beijingDayBucket(nowMs)) {
     return cached.data;
   }
 
@@ -1041,7 +1034,7 @@ function formatPlanListReply({
   };
 }
 
-function matchStockQuery(products, rawQuery) {
+function matchStockQuery(products, rawQuery, { anyStatus = false } = {}) {
   const qNorm = normalizeSearch(rawQuery);
   const tokens = qNorm.split(/\s+/).filter(Boolean);
   if (!tokens.length) return [];
@@ -1057,7 +1050,7 @@ function matchStockQuery(products, rawQuery) {
   }
 
   return products.filter((p) => {
-    if (p.diagnostic || p.status !== "available") return false;
+    if (p.diagnostic || (!anyStatus && p.status !== "available")) return false;
     if (matchedProviderIds.has(p._providerId)) return true;
     const haystack = `${p._providerId} ${normalizeSearch(p._providerName)} ${p._search || ""}`;
     return tokens.every((t) => haystack.includes(t));
@@ -1076,6 +1069,7 @@ function buildHelpReply(siteOrigin) {
     "<b>可用指令：</b>",
     "• <code>/stock &lt;商家或关键词&gt;</code> — 查在售现货（例：<code>/stock bwh</code>、<code>/stock dmit</code>、<code>/stock 9929</code>）",
     "• <code>/home [地区]</code> — 查真家宽/双ISP现货（例：<code>/home</code>、<code>/home US</code>、<code>/home HK</code>、<code>/home UK</code>）",
+    "• <code>/watch &lt;商家或型号&gt;</code> — 订阅单款套餐，补货或降价时私信提醒（<code>/watching</code> 查看，<code>/unwatch all</code> 清空）",
     "• <code>/hot</code> — 查看最新补货与降价异动精选",
     "• <code>/promo</code> — 查看搬瓦工/丽萨等官方常驻循环优惠码",
     "• <code>/help</code> — 查看指令与社群导航",
@@ -1435,7 +1429,13 @@ export async function handleTelegramUpdate(update, options = {}) {
     return { ok: true, ignored: true };
   }
 
-  if (!["start", "help", "stock", "home", "hot", "deals", "promo", "code"].includes(command)) {
+  // Editing an old message must not run its command again.
+  const watchRequest = parseWatchCommand(command, (cmdMatch[3] || "").trim());
+  if (watchRequest && !update.message) return { ok: true, ignored: true };
+  if (
+    !watchRequest &&
+    !["start", "help", "stock", "home", "hot", "deals", "promo", "code"].includes(command)
+  ) {
     return { ok: true, ignored: true };
   }
 
@@ -1449,7 +1449,24 @@ export async function handleTelegramUpdate(update, options = {}) {
 
   let formatted;
 
-  if (command === "start" || command === "help") {
+  if (watchRequest) {
+    const text = await inChatOrder(chatId, () =>
+      replyToWatchCommand(watchRequest.query ? { ...watchRequest, query: argText } : watchRequest, {
+        chat: msg.chat,
+        updateId: update.update_id,
+        store: msg.chat.type === "private" ? options.getWatchStore?.() || null : null,
+        // Recheck the pointer or file signature even inside the ordinary search cache window.
+        loadCatalogue: () => loadInventory(options, { revalidate: true }),
+        matchPlans: (plans, query) => matchStockQuery(plans, query, { anyStatus: true }),
+        botUsername: options.botUsername || process.env.TG_BOT_USERNAME,
+        now: typeof options.now === "function" ? options.now : Date.now
+      })
+    );
+    formatted = {
+      text,
+      reply_markup: { inline_keyboard: [[{ text: "📡 打开网站", url: `${siteOrigin}/` }]] }
+    };
+  } else if (command === "start" || command === "help") {
     formatted = buildHelpReply(siteOrigin);
   } else if (command === "stock") {
     if (!argText) {

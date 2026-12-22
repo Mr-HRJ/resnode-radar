@@ -860,7 +860,7 @@ function normalizeSiteOrigin(siteOrigin = "https://vpsld.com") {
   return cleaned.replace(/\/+$/, "");
 }
 
-function buildOutboundTelegramBuyUrl(ev, product, siteOrigin) {
+export function buildOutboundTelegramBuyUrl(ev, product, siteOrigin) {
   const origin = normalizeSiteOrigin(siteOrigin);
   const rawOrderUrl = safeUrl(ev?.orderUrl || product?.orderUrl || product?.productUrl || "");
   const providerId = typeof ev?.providerId === "string" ? ev.providerId.trim() : "";
@@ -1394,7 +1394,7 @@ export function formatTelegramPublicDailyDigest(
   };
 }
 
-async function sendTelegramApiMessage({
+export async function sendTelegramApiMessage({
   botToken,
   chatId,
   text,
@@ -1436,6 +1436,8 @@ async function sendTelegramApiMessage({
       `Telegram sendMessage failed: ${desc}${retryAfter ? ` (retry_after=${retryAfter}s)` : ""}`
     );
     err.status = response.status;
+    // Only Telegram's own answer proves the message was not delivered; a gateway error does not.
+    err.refused = parsed?.ok === false;
     if (Number.isFinite(retryAfter)) err.retryAfter = retryAfter;
     throw err;
   }

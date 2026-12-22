@@ -35,9 +35,11 @@ import {
   assertLosslessParity,
   decodeCompactSnapshot,
   formatSnapshotId,
+  isExcludedNonVpsRecord,
   projectToCompact
 } from "@resnode-radar/contracts";
 import { withPublishLock } from "../lock.js";
+import { EVENT_HISTORY_PATH, buildEventHistory } from "../events/event-history.js";
 import { timestampMs, trackEvents } from "../events/radar-events.js";
 import { validateMonitorPayload } from "../validate.js";
 
@@ -2766,6 +2768,7 @@ export async function publishBatch({
       retainHours,
       maxSnapshots
     });
+    updateEventHistory(activeDataDir, effectivePayload, logger, committedV1Payload);
 
     return {
       snapshotId: snapId,
@@ -2776,6 +2779,33 @@ export async function publishBatch({
       payload: effectivePayload
     };
   });
+}
+
+/**
+ * Rolls the published events into `v2/events.json`. The file is derived: a lost or corrupt copy
+ * only shortens `coverageFrom`, so a failure here is logged and never fails a committed publish.
+ */
+function updateEventHistory(dataDir, payload, logger, previousPayload = null) {
+  const historyPath = join(dataDir, EVENT_HISTORY_PATH);
+  try {
+    assertNotSymlinkFile(historyPath, "event history");
+    let previous = null;
+    const text = readOptionalFileSync(historyPath, "utf8", "event history");
+    if (text !== null) {
+      try {
+        previous = JSON.parse(text);
+      } catch (err) {
+        logger.warn?.(`[publisher] Rebuilding unreadable ${EVENT_HISTORY_PATH}: ${err.message}`);
+      }
+    }
+    const excludedProductIds = new Set(
+      payload.products.filter((p) => isExcludedNonVpsRecord(p)).map((p) => p.id)
+    );
+    const history = buildEventHistory(previous, payload, { excludedProductIds, previousPayload });
+    atomicWriteAndSync(historyPath, `${JSON.stringify(history)}\n`);
+  } catch (err) {
+    logger.warn?.(`[publisher] Could not update ${EVENT_HISTORY_PATH}: ${err?.message || err}`);
+  }
 }
 
 /**
@@ -2850,6 +2880,7 @@ export async function seedV2FromV1({
       snapshotSha256: staged.snapshotSha256,
       state: "completed"
     });
+    updateEventHistory(activeDataDir, v1Payload, logger);
     logger.log?.(`[seed-v2] Seeded ${snapId} from ${canonicalV1Path} (generatedAt=${v1Payload.generatedAt})`);
     return { snapshotId: snapId, v1Sha256, pointer };
   });

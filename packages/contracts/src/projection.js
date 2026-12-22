@@ -7,7 +7,7 @@ import {
 } from "./dictionaries.js";
 import { savedKey } from "./identity.js";
 import { monthlyCny, priceQuote } from "./pricing.js";
-import { ROUTE_OPTIONS, matchesRoute } from "./format.js";
+import { ROUTE_OPTIONS, isIsoInstant, matchesRoute } from "./format.js";
 import {
   SORT_OPTIONS,
   buildEventIndex,
@@ -335,7 +335,13 @@ function validateCompactSnapshotFast(raw) {
     throw new Error("CompactSnapshot summary is invalid");
   }
   const et = raw.eventTracking;
-  if (!isPlainRecord(et) || !isNonEmptyString(et.startedAt) || et.retentionDays !== 7 || et.limit !== 300) {
+  if (
+    !isPlainRecord(et) ||
+    !isNonEmptyString(et.startedAt) ||
+    et.retentionDays !== 7 ||
+    et.limit !== 300 ||
+    (et.completeSince !== undefined && !isIsoInstant(et.completeSince))
+  ) {
     throw new Error("CompactSnapshot eventTracking is invalid");
   }
   if (!Array.isArray(raw.events)) throw new Error("CompactSnapshot events must be an array");

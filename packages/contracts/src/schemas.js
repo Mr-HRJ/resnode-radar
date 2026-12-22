@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DICT_VERSION } from "./dictionaries.js";
+import { isIsoInstant } from "./format.js";
 
 export const PRODUCT_STATUSES = ["available", "unavailable", "unknown", "blocked", "error"];
 export const EVIDENCE_VALUES = [
@@ -230,7 +231,8 @@ export const CompactSnapshotSchema = z
     eventTracking: z.object({
       startedAt: z.string().min(1),
       retentionDays: z.literal(7),
-      limit: z.literal(300)
+      limit: z.literal(300),
+      completeSince: z.string().refine(isIsoInstant).optional()
     }),
     events: z.array(RadarEventSchema),
     exchangeRates: FxSnapshotSchema.optional(),

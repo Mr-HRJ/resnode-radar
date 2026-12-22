@@ -10,6 +10,7 @@ import {
   applyTheme,
   fxExpiresAtMs,
   fxFreshness,
+  isExcludedNonVpsRecord,
   loadSaved,
   loadTheme,
   matchesFilters,
@@ -18,6 +19,7 @@ import {
   parseUrlState,
   rankProvidersByPopularity,
   saveSaved,
+  savedKey,
   searchTerms,
   serializeUrlState,
   sortProducts
@@ -38,10 +40,14 @@ import {
   saveSessionVisitStats,
   visitStatsDay
 } from "../services/visits-client.js";
+import { fetchEventHistory } from "../services/event-history-client.js";
+import { followEventRenames, resolveRenames } from "../utils/event-tape.js";
 import { safeGetStorage } from "../utils/safe-storage.js";
+import { SAVED_SEEN_STORAGE_KEY, loadSavedSeen, saveSavedSeen } from "../utils/saved-seen.js";
 
 const criteriaKeys = Object.keys(DEFAULT_FILTERS).filter((key) => key !== "sort");
 const emptySavedKeys = new Set();
+const EVENT_WINDOW_MS = 7 * 86_400_000;
 
 export function createRadarStore(options = {}) {
   const win = options.window ?? globalThis.window;
@@ -80,6 +86,7 @@ export function createRadarStore(options = {}) {
     pageLimit: PAGE_STEP,
 
     savedKeys: loadSaved(initialLocalStorage),
+    savedSeen: loadSavedSeen(initialLocalStorage),
     compareKeys: [...fromUrl.compareKeys],
     compareOpen: fromUrl.compareOpen,
     compareDiffOnly: false,
@@ -117,6 +124,14 @@ export function createRadarStore(options = {}) {
   const diagnostics = shallowRef([]);
   const events = shallowRef([]);
   const eventIndex = shallowRef({ byProduct: new Map(), byProvider: new Map() });
+
+  // Seven-day events beyond the snapshot's newest 300, loaded only when a view needs them.
+  const eventHistory = shallowRef(null);
+  // Snapshot whose load attempt has finished, successfully or not.
+  const eventHistorySettledFor = ref(null);
+  const eventHistoryLoadedFor = ref(null);
+  let eventHistoryInFlightFor = null;
+  let eventHistoryAbort = null;
 
   // Per-source lazy-loaded audit cache (`${snapshotId}:${sourceId}` -> SourceAudit)
   const auditCache = new Map();
@@ -342,6 +357,7 @@ export function createRadarStore(options = {}) {
           eventIndex.value = committed.eventIndex;
           lastFxExpiredState = fxAtCommit.expired;
           scheduleFxBoundaryTimer();
+          markSavedSeen({ onlyMissing: true });
 
           // Close CompareModal & sync URL if 0 selected compareKeys match the loaded snapshot, while keeping keys for dock/recovery
           reconcileCompareOpen(committed.plans, { sync: true });
@@ -350,6 +366,7 @@ export function createRadarStore(options = {}) {
         }
         state.loadState = "ready";
         state.refreshing = false;
+        void loadEventHistory();
 
         if (state.inspectId) {
           void loadInspectorAuditForCurrentPlan();
@@ -522,11 +539,121 @@ export function createRadarStore(options = {}) {
   // Share one seven-day window across the header, ticker and event tape.
   const recentEvents = computed(() => {
     const now = nowMs.value;
-    const cutoff = now - 7 * 86400_000;
-    return events.value.filter((event) => {
+    const cutoff = now - EVENT_WINDOW_MS;
+    return mergedEvents.value.filter((event) => {
       const at = Date.parse(event.at);
       return at >= cutoff && at <= now;
     });
+  });
+
+  // The instant from which the snapshot's own list misses nothing; null when that is unknown.
+  const snapshotCoverageFrom = computed(() => {
+    const tracking = rawPayload.value?.eventTracking;
+    const startedAt = Date.parse(tracking?.startedAt);
+    const list = rawPayload.value?.events || [];
+    // Snapshots from before `completeSince`: a full list was cut somewhere inside its oldest instant.
+    const cutAt = list.length >= tracking?.limit ? Date.parse(list.at(-1).at) + 1 : startedAt;
+    const from = tracking?.completeSince === undefined ? Math.max(cutAt, startedAt) : Date.parse(tracking.completeSince);
+    return Number.isFinite(startedAt) && Number.isFinite(from) ? from : null;
+  });
+  // The stored week counts only while it belongs to this snapshot's timeline and joins up with it.
+  const historyIsUsable = computed(
+    () =>
+      state.protocolMode === "v2" &&
+      eventHistory.value !== null &&
+      snapshotCoverageFrom.value !== null &&
+      eventHistory.value.startedAt === rawPayload.value.eventTracking.startedAt &&
+      Date.parse(eventHistory.value.generatedAt) + 1 >= snapshotCoverageFrom.value
+  );
+  const currentRenames = computed(() =>
+    historyIsUsable.value
+      ? resolveRenames(eventHistory.value.renames, Date.parse(rawPayload.value.generatedAt))
+      : []
+  );
+  const mergedEvents = computed(() => {
+    if (!historyIsUsable.value) return events.value;
+    // Where the snapshot is complete it is authoritative: it may have dropped events on purpose.
+    const listed = new Map(rawPayload.value.products.map((product) => [product.id, product]));
+    const older = eventHistory.value.events.filter((event) => {
+      if (Date.parse(event.at) >= snapshotCoverageFrom.value) return false;
+      const product = listed.get(event.productId);
+      return !isExcludedNonVpsRecord(product ?? event);
+    });
+    const known = new Set(events.value.map((event) => event.id));
+    const merged = [...events.value, ...older.filter((event) => !known.has(event.id))].sort(
+      (a, b) => Date.parse(b.at) - Date.parse(a.at)
+    );
+    return followEventRenames(merged, currentRenames.value);
+  });
+  const eventCoverageFrom = computed(() => {
+    if (snapshotCoverageFrom.value === null) return null;
+    const from = historyIsUsable.value
+      ? Math.min(Date.parse(eventHistory.value.coverageFrom), snapshotCoverageFrom.value)
+      : snapshotCoverageFrom.value;
+    return Math.max(from, nowMs.value - EVENT_WINDOW_MS);
+  });
+
+  // Even a listed favourite may have changed under another id and then switched back.
+  // The newest snapshot event bounds what could still be hidden by an unresolved rename.
+  const needsRenameCheck = (seen) =>
+    state.protocolMode === "v2" &&
+    eventHistoryLoadedFor.value !== state.snapshotId &&
+    Date.parse(events.value[0]?.at) > Math.max(seen, nowMs.value - EVENT_WINDOW_MS);
+
+  // Which snapshot still needs the stored week, if any.
+  const historyNeededFor = computed(() => {
+    if (state.loadState !== "ready" || state.protocolMode !== "v2") return null;
+    const needed =
+      (state.view === "radar" && (!historyIsUsable.value || eventHistoryLoadedFor.value !== state.snapshotId)) ||
+      // Once this snapshot's week is here, asking again cannot fill what it does not contain.
+      (eventHistoryLoadedFor.value !== state.snapshotId && [...state.savedKeys].some(
+        (key) => !plansByKey.value.has(key) || needsRenameCheck(state.savedSeen.get(key)) ||
+          Math.max(state.savedSeen.get(key), nowMs.value - EVENT_WINDOW_MS) < eventCoverageFrom.value
+      ));
+    return needed ? state.snapshotId : null;
+  });
+  const eventHistoryPending = computed(
+    () => historyNeededFor.value !== null && eventHistorySettledFor.value !== historyNeededFor.value
+  );
+
+  async function loadEventHistory() {
+    const snapshotId = historyNeededFor.value;
+    if (disposed || !snapshotId || eventHistoryInFlightFor === snapshotId) return;
+    eventHistoryAbort?.abort();
+    const ctrl = new AbortController();
+    eventHistoryAbort = ctrl;
+    eventHistoryInFlightFor = snapshotId;
+    eventHistorySettledFor.value = null;
+    let loaded = null;
+    try {
+      loaded = await fetchEventHistory({
+        doc,
+        locationHref: win?.location?.href || initialHref,
+        fetchImpl,
+        signal: ctrl.signal
+      });
+    } catch {
+      // The coverage label tells visitors the list is shorter. Re-entering the view or the next
+      // refresh tries again.
+    }
+    if (eventHistoryAbort !== ctrl) return;
+    eventHistoryInFlightFor = null;
+    // A rollback or newer snapshot may have replaced the one this was requested for.
+    if (disposed || state.snapshotId !== snapshotId || state.protocolMode !== "v2") return;
+    if (loaded) {
+      eventHistory.value = loaded;
+      // A previous edition may fill the event window but cannot know this run's renames.
+      if (historyIsUsable.value && Date.parse(loaded.generatedAt) >= Date.parse(rawPayload.value.generatedAt)) {
+        eventHistoryLoadedFor.value = snapshotId;
+        followSavedRenames();
+      }
+    }
+    eventHistorySettledFor.value = snapshotId;
+  }
+
+  // Entering the view tries again even if a saved plan was already waiting for the same week.
+  const stopHistoryWatch = watch([historyNeededFor, () => state.view === "radar"], ([needed, inRadar], [before, wasInRadar]) => {
+    if (needed !== before || (inRadar && !wasInRadar)) void loadEventHistory();
   });
 
   // Read each reactive criterion once. Sorting and unrelated bookmarks do not invalidate matches.
@@ -543,6 +670,23 @@ export function createRadarStore(options = {}) {
   const catalogShops = computed(() => rankProvidersByPopularity(plans.value));
 
   const plansByKey = computed(() => new Map(plans.value.map((p) => [p._key, p])));
+  // Saved plans whose newest event is later than the snapshot the visitor last saw them in.
+  const savedUpdates = computed(() => {
+    const updates = new Map();
+    if (state.savedKeys.size === 0) return updates;
+    const latestByProduct = new Map();
+    for (const event of recentEvents.value) {
+      const at = Date.parse(event.at);
+      if (event.productId && !(at <= latestByProduct.get(event.productId)?.at)) {
+        latestByProduct.set(event.productId, { at, event });
+      }
+    }
+    for (const key of state.savedKeys) {
+      const latest = latestByProduct.get(plansByKey.value.get(key)?.id);
+      if (latest && latest.at > state.savedSeen.get(key)) updates.set(key, latest.event);
+    }
+    return updates;
+  });
   const comparedPlans = computed(() => state.compareKeys.map((k) => plansByKey.value.get(k)).filter(Boolean));
 
   function navigate() {
@@ -551,7 +695,7 @@ export function createRadarStore(options = {}) {
   }
 
   // Called during view setup so the watcher is disposed with the view.
-  function useResultPage(matches, filters) {
+  function useResultPage(matches, filters, pending = null) {
     const paging = computed(() => {
       const total = matches.value.length;
       const pages = Math.max(1, Math.ceil(total / PAGE_STEP));
@@ -562,8 +706,9 @@ export function createRadarStore(options = {}) {
     const visible = computed(() => matches.value.slice(paging.value.offset, paging.value.end));
 
     // A refresh or shared link can point beyond the last remaining page.
-    watch([paging, () => state.loadState], ([{ page }, status]) => {
-      if (status === "ready" && filters.value.page !== page) {
+    // While more rows are still on their way, the requested page may yet turn out to exist.
+    watch([paging, () => state.loadState, () => Boolean(pending?.value)], ([{ page }, status, waiting]) => {
+      if (status === "ready" && !waiting && filters.value.page !== page) {
         filters.value.page = page;
         syncUrl();
       }
@@ -664,6 +809,91 @@ export function createRadarStore(options = {}) {
     navigate();
   }
 
+  function followSavedRenames() {
+    if (!state.savedKeys.size || !currentRenames.value.length) return;
+    const byId = new Map(plans.value.map((plan) => [plan.id, plan]));
+    const moves = [];
+    for (const { from, to, ms } of currentRenames.value) {
+      const plan = byId.get(to);
+      if (!plan || from === to) continue;
+      const old = savedKey({ sourceId: plan.sourceId, id: from });
+      if (state.savedKeys.has(old) && !plansByKey.value.has(old)) moves.push({ old, key: plan._key, ms });
+    }
+    if (!moves.length) return;
+    // An id can change several times. Pick its first transition after the read mark.
+    moves.reverse();
+
+    // Migrate the tab and the current stored list separately. Another tab may have removed a
+    // favourite, saved a new one, or already read the new id while the history was loading.
+    const migrate = (keys, seen) => {
+      let changed = false;
+      for (const { old, key, ms } of moves) {
+        if (!keys.has(old) || seen.get(old) >= ms) continue;
+        keys.delete(old);
+        keys.add(key);
+        if (seen.has(old)) seen.set(key, Math.max(seen.get(old), seen.get(key) ?? -Infinity));
+        seen.delete(old);
+        changed = true;
+      }
+      return changed;
+    };
+    const storage = safeLocalStorage();
+    const keys = loadSaved(storage);
+    const seen = loadSavedSeen(storage);
+    if (migrate(keys, seen) && saveSaved(keys, storage)) saveSavedSeen(seen, storage);
+    if (migrate(state.savedKeys, state.savedSeen)) markSavedSeen({ onlyMissing: true });
+  }
+
+  // Records what the visitor has seen. A plan moves forward only if its changes since last time were
+  // on screen or are known not to exist, and never backwards: another tab may be further ahead.
+  function markSavedSeen({ onlyMissing = false } = {}) {
+    const generatedAt = Date.parse(rawPayload.value?.generatedAt);
+    if (!Number.isFinite(generatedAt)) return;
+    const storage = safeLocalStorage();
+    const stored = loadSavedSeen(storage);
+    const coverageFrom = eventCoverageFrom.value;
+    const horizon = nowMs.value - EVENT_WINDOW_MS;
+    const next = new Map();
+    for (const key of state.savedKeys) {
+      const seen = Math.max(state.savedSeen.get(key) ?? -Infinity, stored.get(key) ?? -Infinity);
+      if (seen === -Infinity && !plansByKey.value.has(key)) continue;
+      const nothingHidden =
+        savedUpdates.value.has(key) ||
+        // A plan missing from this snapshot shows no changes, so there may be some to tell later.
+        (plansByKey.value.has(key) && coverageFrom !== null && coverageFrom <= Math.max(seen, horizon));
+      const read = seen === -Infinity || (!onlyMissing && nothingHidden && !needsRenameCheck(seen));
+      next.set(key, read ? Math.max(seen, generatedAt) : seen);
+    }
+    if (next.size !== state.savedSeen.size || [...next].some(([key, ms]) => state.savedSeen.get(key) !== ms)) {
+      state.savedSeen = next;
+    }
+    // On disk, marks belong to the shared list: keep those of plans saved in another tab, and do not
+    // bring back the mark of a plan unsaved there.
+    const shared = new Map();
+    for (const key of loadSaved(storage)) {
+      const ms = next.get(key) ?? stored.get(key);
+      if (ms !== undefined) shared.set(key, ms);
+    }
+    if (shared.size !== stored.size || [...shared].some(([key, ms]) => stored.get(key) !== ms)) {
+      saveSavedSeen(shared, storage);
+    }
+  }
+
+  // Another tab moved its read marks. The later mark wins, and is written back if the other tab had
+  // just overwritten it. The saved list on screen stays this tab's own.
+  function onReadInOtherTab(event) {
+    if (event?.key !== SAVED_SEEN_STORAGE_KEY) return;
+    const storage = safeLocalStorage();
+    const stored = loadSavedSeen(storage);
+    const merged = new Map(state.savedSeen);
+    for (const key of state.savedKeys) {
+      if (stored.has(key)) merged.set(key, Math.max(stored.get(key), merged.get(key) ?? -Infinity));
+    }
+    state.savedSeen = merged;
+    const repaired = new Map([...stored].map(([key, ms]) => [key, Math.max(ms, merged.get(key) ?? ms)]));
+    if ([...repaired].some(([key, ms]) => ms > stored.get(key))) saveSavedSeen(repaired, storage);
+  }
+
   function toggleSave(key) {
     if (!key) return false;
     const next = new Set(state.savedKeys);
@@ -672,6 +902,7 @@ export function createRadarStore(options = {}) {
     else next.delete(key);
     state.savedKeys = next;
     saveSaved(next, safeLocalStorage());
+    markSavedSeen({ onlyMissing: true });
     showToast(added ? "已加入本地收藏夹" : "已从本地收藏夹移除");
     return added;
   }
@@ -679,6 +910,7 @@ export function createRadarStore(options = {}) {
   function clearSaved() {
     state.savedKeys = new Set();
     saveSaved(state.savedKeys, safeLocalStorage());
+    markSavedSeen();
     if (state.filters.savedOnly) state.filters.savedOnly = false;
     showToast("已清空本地收藏夹");
     syncUrl(true);
@@ -744,6 +976,8 @@ export function createRadarStore(options = {}) {
   }
 
   function setSavedDrawerOpen(open) {
+    // Closing the drawer counts as having read it, so badges stay visible while it is open.
+    if (state.savedDrawerOpen && !open) markSavedSeen();
     state.savedDrawerOpen = Boolean(open);
   }
 
@@ -1013,6 +1247,7 @@ export function createRadarStore(options = {}) {
     win?.addEventListener?.("online", onOnline);
     win?.addEventListener?.("focus", onFocus);
     win?.addEventListener?.("pageshow", onPageShow);
+    win?.addEventListener?.("storage", onReadInOtherTab);
     doc?.addEventListener?.("visibilitychange", onVisibilityChange);
 
     clockTimer = setInterval(() => {
@@ -1054,6 +1289,8 @@ export function createRadarStore(options = {}) {
   function dispose() {
     disposed = true;
     lifecycleStarted = false;
+    stopHistoryWatch();
+    eventHistoryAbort?.abort();
     refreshAbort?.abort();
     auditAbort?.abort();
     statsAbort?.abort();
@@ -1067,6 +1304,7 @@ export function createRadarStore(options = {}) {
     win?.removeEventListener?.("online", onOnline);
     win?.removeEventListener?.("focus", onFocus);
     win?.removeEventListener?.("pageshow", onPageShow);
+    win?.removeEventListener?.("storage", onReadInOtherTab);
     doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
   }
 
@@ -1101,6 +1339,9 @@ export function createRadarStore(options = {}) {
     terminalCriteria,
     filteredTerminalPlans,
     comparedPlans,
+    savedUpdates,
+    eventCoverageFrom,
+    eventHistoryPending,
     tickClock,
     refreshSnapshot,
     refreshVisitStats,

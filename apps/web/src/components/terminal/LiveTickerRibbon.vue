@@ -7,6 +7,7 @@ import {
   plain
 } from "@resnode-radar/contracts";
 import { shortProviderLabel } from "../../utils/plan-presenters.js";
+import { spreadByProvider } from "../../utils/event-tape.js";
 
 const props = defineProps({
   stale: Boolean,
@@ -37,12 +38,11 @@ const tickerData = computed(() => {
   });
   if (candidates.length === 0) return null;
 
-  const sorted = [...candidates]
-    .sort((a, b) => {
-      const rank = (e) => (e.type === "restock" ? 0 : e.type === "price" ? 1 : 2);
-      return rank(a) - rank(b) || (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0);
-    })
-    .slice(0, 12);
+  const rank = (e) => (e.type === "restock" ? 0 : e.type === "price" ? 1 : 2);
+  const ranked = [...candidates].sort(
+    (a, b) => rank(a) - rank(b) || (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0)
+  );
+  const sorted = spreadByProvider(ranked, 12, 3);
 
   const repeatCount = sorted.length < 4 ? Math.ceil(4 / sorted.length) : 1;
   const cycleItems = Array.from({ length: repeatCount }, () => sorted).flat();

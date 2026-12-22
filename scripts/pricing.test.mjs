@@ -116,3 +116,14 @@ test("currency and billing conflicts stay uncertain instead of creating a false 
   assert.equal(priceQuote({ price: "USD 12美元/月", priceValue: 12 }).currency, "USD");
   assert.equal(priceQuote({ price: "JPY 800日元/月", priceValue: 800 }).currency, "JPY");
 });
+
+test("an amount next to 年付 is a price, not a number of years", () => {
+  for (const [price, amount, period, months] of [
+    ["$36 年付", 36, "年", 12], ["36元 年缴", 36, "年", 12], ["USD 3 年付", 3, "年", 12], ["USD 36 年付", 36, "年", 12],
+    ["$99 / 3年", 99, "三年", 36], ["$99 3年付", 99, "三年", 36], ["USD 99 3年付", 99, "三年", 36], ["99 USD 3 年付", 99, "三年", 36], ["99 USD 年付", 99, "年", 12]
+  ]) {
+    const quote = priceQuote({ price, priceValue: amount });
+    assert.deepEqual([quote.period, quote.months, quote.monthly], [period, months, amount / months], price);
+  }
+  assert.equal(monthlyCny({ price: "USD 3 年付", priceValue: 3 }, rates, now), (3 / 12) * 6.7);
+});

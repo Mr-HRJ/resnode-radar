@@ -328,6 +328,141 @@ describe("Workbench navigation and discovery", () => {
     expect(window.location.search).not.toContain("fixedPrice");
   });
 
+  it("keeps one stock control and a visible budget on the desktop dock, with niche filters counted in the panel", async () => {
+    const store = await openWorkbench("/?noNat=1&opt=3net");
+    const dock = document.querySelector("[data-filter-dock]");
+    const header = document.querySelector("[data-app-header]");
+    expect(dock.querySelector("[data-filter-select='budget']")).toBeTruthy();
+    for (const demoted of ["[data-filter-select='status']", "[data-action='set-opt']", "[data-action='toggle-quick-nonat']"]) {
+      expect(dock.querySelector(demoted)).toBeNull();
+    }
+    expect(dock.querySelector("[data-panel-filter-count]").textContent).toBe("2");
+    dock.querySelector("[data-action='toggle-specs-expand']").click();
+    await nextTick();
+    const panel = dock.querySelector("[data-specs-panel]");
+    expect(panel.querySelector("[data-filter-select='status']")).toBeTruthy();
+    expect(panel.querySelector("[data-opt='3net']").getAttribute("aria-pressed")).toBe("true");
+    panel.querySelector("[data-action='toggle-quick-nonat']").click();
+    panel.querySelector("[data-opt='3net']").click();
+    await nextTick();
+    expect(store.state.filters).toMatchObject({ noNat: false, opt: "all" });
+    expect(dock.querySelector("[data-panel-filter-count]")).toBeNull();
+    // Header counters used to wipe every chosen filter on click.
+    expect([...header.querySelectorAll("[data-stat]")].map((b) => b.dataset.stat)).toEqual(["blocked"]);
+    expect(header.querySelector("[data-live-clock]")).toBeNull();
+  });
+
+  it("places the filtered event ribbon after the dock so filters never move under the pointer", async () => {
+    await openWorkbench("/?status=all");
+    const ribbon = document.querySelector("[data-live-ribbon].is-filtered");
+    const dock = document.querySelector("[data-filter-dock]");
+    const canvas = document.querySelector("[data-terminal-canvas]");
+    expect(dock.compareDocumentPosition(ribbon) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(ribbon.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("only offers a Telegram watch link for the official plan, not its temporary Reader snapshot", async () => {
+    const payload = makeBasePayload();
+    payload.products.find((p) => p.id === "home-att").raw = { strategy: "reader_snapshot" };
+    payload.products.push({ ...payload.products.find((p) => p.id === "dc-native"), id: "test-idx-2", sourceId: "test" });
+    const store = await openWorkbench("/", 1440, payload);
+    store.openInspector("dc-native");
+    await flushUi();
+    expect(document.querySelector("[data-watch-link]")?.href).toContain("?start=w_");
+    store.openInspector("home-att");
+    await flushUi();
+    expect(store.state.inspectId).toBe("home-att");
+    expect(document.querySelector("[data-watch-link]")).toBeNull();
+    store.openInspector("test-idx-2");
+    await flushUi();
+    expect(document.querySelector("[data-watch-link]")).toBeNull();
+  });
+
+  it("flags saved plans that changed since the drawer was last closed, and only those", async () => {
+    const payload = makeBasePayload();
+    const store = await openWorkbench("/", 1440, payload);
+    const badge = () => document.querySelector("[data-saved-updates]");
+    const keyOf = (id) => store.plans.value.find((p) => p.id === id)._key;
+    store.toggleSave(keyOf("dc-native"));
+    store.toggleSave(keyOf("home-att"));
+    await nextTick();
+    // Events already visible when the plan was saved are not news.
+    expect(badge()).toBeNull();
+
+    const at = new Date(Date.parse(payload.generatedAt) + 60_000).toISOString();
+    payload.generatedAt = at;
+    payload.events = [{ ...payload.events[0], id: "ev-new", at }, ...payload.events];
+    await store.refreshSnapshot({ force: true });
+    await flushUi();
+    expect(badge().textContent.trim()).toBe("1");
+    const opener = document.querySelector("[data-action='open-saved']");
+    expect(opener.getAttribute("aria-label")).toContain("1 款有新异动");
+    opener.click();
+    await flushUi();
+    const cards = [...document.querySelectorAll("[data-saved-backdrop] .insp-card")];
+    expect(cards.map((c) => Boolean(c.querySelector("[data-saved-update]")))).toEqual([true, false]);
+    expect(cards[0].textContent).toContain("加州 AT&T");
+    expect(cards[0].querySelector("[data-saved-update]").textContent).toContain("补货");
+
+    store.setSavedDrawerOpen(false);
+    await nextTick();
+    expect(badge()).toBeNull();
+    const seen = JSON.parse(window.localStorage.getItem("resnode-radar:saved-seen:v1"));
+    expect(Object.values(seen)).toEqual([Date.parse(at), Date.parse(at)]);
+  });
+
+  it("says how far back the event records really go, and fills the week from the history file", async () => {
+    const now = Date.now();
+    const payload = makeBasePayload(now);
+    payload.eventTracking.startedAt = new Date(now - 30 * 86_400_000).toISOString();
+    payload.events = Array.from({ length: 300 }, (_, i) => {
+      const at = new Date(now - (i + 1) * 4 * 60_000).toISOString();
+      return { ...payload.events[0], id: `${at}|restock|gone-${i}`, at, productId: `gone-${i}` };
+    });
+    payload.generatedAt = new Date(now - 60_000).toISOString();
+    const { snapshotId, pointer, snapshot } = makeCompactBundle(payload);
+    const at = new Date(now - 5 * 86_400_000).toISOString();
+    let history = null;
+    const requested = [];
+    const fetchImpl = async (input) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.includes("data/v2/events.json")) {
+        return history ? Response.json(history) : new Response("", { status: 404 });
+      }
+      if (url.includes(`${snapshotId}/snapshot.json`)) return Response.json(snapshot);
+      if (url.includes("latest.json")) return Response.json(pointer);
+      return new Response("", { status: 404 });
+    };
+    const open = async (url) => {
+      setupHostDom(url);
+      const app = mountApp({ fetchImpl, statsEndpoint: "" });
+      activeApps.push(app);
+      await flushUi(app);
+      return app.store;
+    };
+    const wantsHistory = () => requested.some((url) => url.includes("data/v2/events.json"));
+
+    await open("/");
+    expect(wantsHistory()).toBe(false);
+    await open("/?view=radar");
+    expect(wantsHistory()).toBe(true);
+    // 300 rows reach back 20 hours, not a week.
+    expect(document.querySelector("[data-radar-coverage]").textContent).toContain("前的记录不完整");
+    expect(document.querySelector(".radar-hit-count strong").textContent).toBe("300");
+
+    history = {
+      schemaVersion: 1,
+      startedAt: payload.eventTracking.startedAt,
+      generatedAt: payload.generatedAt,
+      coverageFrom: new Date(now - 7 * 86_400_000).toISOString(),
+      events: [...payload.events, { ...payload.events[0], id: `${at}|restock|old`, at, productId: "old" }]
+    };
+    await open("/?view=radar");
+    expect(document.querySelector("[data-radar-coverage]")).toBeNull();
+    expect(document.querySelector(".radar-hit-count strong").textContent).toBe("301");
+  });
+
   it("offers full billing, inventory, watchlist and datacenter controls on a phone", async () => {
     const store = await openWorkbench("/", 390);
     const sheet = document.querySelector("[data-mobile-filter-sheet]");
@@ -2511,6 +2646,7 @@ describe("Vue 3 Workbench + Dual-Protocol v2 Snapshot Architecture", () => {
     const storeStub = {
       state: { savedDrawerOpen: true, savedKeys: new Set(), compareKeys: [] },
       plans: { value: [] },
+      savedUpdates: { value: new Map() },
       setSavedDrawerOpen: vi.fn()
     };
     const w1 = mount(flaky.component, {

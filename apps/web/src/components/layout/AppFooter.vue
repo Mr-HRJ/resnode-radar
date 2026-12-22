@@ -1,4 +1,6 @@
 <script setup>
+import { TOPIC_LINKS } from "../../utils/topic-links.js";
+
 const props = defineProps({
   store: {
     type: Object,
@@ -26,6 +28,10 @@ function handleOpenPartner() {
 <template>
   <footer class="site-footer" data-site-footer>
     <div class="site-footer-inner">
+      <nav class="topic-links" aria-label="选购专题">
+        <strong>选购专题</strong>
+        <a v-for="topic in TOPIC_LINKS" :key="topic.slug" :href="`topic/${topic.slug}/`">{{ topic.label }}</a>
+      </nav>
       <div>
         <strong>VPS雷达 (vpsld)</strong> · 全站库存、折算与线路标签 100% 基于公开官方源客观抓取，不受商业合作干预；部分购买直达含官方合作返利（不影响您的成交价），用于补贴每 20 分钟高频探测节点成本。
       </div>

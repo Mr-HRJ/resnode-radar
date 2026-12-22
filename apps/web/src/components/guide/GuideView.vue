@@ -13,6 +13,7 @@ import {
 } from "@resnode-radar/contracts";
 import ShopTagBadge from "../icons/ShopTagBadge.vue";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
+import { TOPIC_LINKS } from "../../utils/topic-links.js";
 
 const props = defineProps({
   store: {
@@ -282,6 +283,11 @@ function jumpTerminal(patch) {
       <span>只展示采集时有明确余量的套餐。库存可能变动，下单前请到官网确认。</span>
     </button>
   </div>
+
+  <nav class="topic-links is-card" aria-label="选购专题">
+    <strong>选购专题</strong>
+    <a v-for="topic in TOPIC_LINKS" :key="topic.slug" :href="`topic/${topic.slug}/`">{{ topic.label }}</a>
+  </nav>
 
   <div class="guide-bento-grid">
     <section class="guide-panel" style="--stagger-i: 4" aria-label="真家宽与机房原生IP本质对比">

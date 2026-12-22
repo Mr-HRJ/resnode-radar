@@ -1,7 +1,7 @@
 <script setup>
 import { computed } from "vue";
 import { ElAlert, ElButton, ElDrawer, ElIcon, ElSkeleton } from "element-plus";
-import { Close, Link, Star, StarFilled, Switch } from "@element-plus/icons-vue";
+import { Bell, Close, Link, Star, StarFilled, Switch } from "@element-plus/icons-vue";
 import {
   RISK_EXPLANATIONS,
   featureEntries,
@@ -9,9 +9,12 @@ import {
   formatEventDelta,
   formatShortTime,
   getAffiliateMeta,
+  hasStableWatchId,
   monitorFreshness,
   plain,
-  safeUrl
+  safeUrl,
+  resolveProvider,
+  telegramWatchUrl
 } from "@resnode-radar/contracts";
 import PlanTagBadge from "../icons/PlanTagBadge.vue";
 import { needsOrderCheck, resolveGoHref } from "../../utils/plan-presenters.js";
@@ -117,13 +120,22 @@ const planTags = computed(() =>
   Array.isArray(plan.value?._planTags) ? plan.value._planTags : []
 );
 
+const skuEvents = computed(() =>
+  plan.value
+    ? props.store.recentEvents.value.filter((ev) => ev.productId === plan.value.id)
+    : []
+);
+const watchUrl = computed(() =>
+  hasStableWatchId(plan.value)
+    ? telegramWatchUrl(props.store.state.communityConfig.telegramBotHandle, plan.value.id)
+    : ""
+);
 const relatedEvents = computed(() => {
   if (!plan.value) return [];
-  const skuEvents = plan.value._events || [];
-  if (skuEvents.length) return skuEvents.slice(0, 5);
-  return (
-    props.store.eventIndex.value?.byProvider?.get(plan.value._providerId) || []
-  ).slice(0, 5);
+  if (skuEvents.value.length) return skuEvents.value.slice(0, 5);
+  return props.store.recentEvents.value
+    .filter((ev) => (ev.providerId || resolveProvider(ev)?.id) === plan.value._providerId)
+    .slice(0, 5);
 });
 
 const caveats = computed(() => {
@@ -470,6 +482,18 @@ function eventPill(ev) {
           >
             <ElIcon><Link /></ElIcon>
           </ElButton>
+
+          <a
+            v-if="watchUrl"
+            class="btn btn-soft insp-watch-link"
+            data-watch-link
+            :href="watchUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ElIcon aria-hidden="true"><Bell /></ElIcon>
+            补货或降价时，用 Telegram 提醒我
+          </a>
         </div>
 
         <div v-if="affMeta.hasPromo" class="insp-promo-bar" data-inspector-promo>
@@ -791,8 +815,8 @@ function eventPill(ev) {
           <h3 class="insp-card-title">
             <span>
               {{
-                (plan._events || []).length
-                  ? "本套餐近 7 天观测异动"
+                skuEvents.length
+                  ? "本套餐近期异动"
                   : `${plan._providerName} 近期异动`
               }}
             </span>
@@ -839,7 +863,7 @@ function eventPill(ev) {
             </div>
           </div>
           <span v-else style="font-size: var(--text-xs); color: var(--ink-muted)">
-            近 7 天未观测到保守口径下的状态或价格变更。
+            现有记录中没有观测到状态或价格变更。
           </span>
         </section>
       </template>

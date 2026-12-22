@@ -13,6 +13,7 @@ import {
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRadarApiHandler, StatsWorkerClient } from "@resnode-radar/server";
+import { resolveWatchDbPath } from "@resnode-radar/server/tg-watch-store";
 import { validateMonitorPayload } from "./validate.js";
 import { FX_MAX_AGE_MS, isFxDateFresh } from "./fx/fx-rates.js";
 import {
@@ -30,6 +31,7 @@ import {
   migrateLegacyStateFilesIfNeeded,
   resolveDaemonStateDir
 } from "./notify/telegram-broadcaster.js";
+import { deliverWatchAlerts, readRoundEvents } from "./notify/watch-alerts.js";
 export { mergeLegacyTelegramStateIfNeeded, migrateLegacyStateFilesIfNeeded, resolveDaemonStateDir };
 import { publishSnapshot } from "../../../scripts/publish-snapshot.mjs";
 import {
@@ -100,6 +102,7 @@ const STATIC_ALLOW_PREFIXES = [
   "data/fx.json",
   "data/daemon-status.json",
   "data/v2/latest.json",
+  "data/v2/events.json",
   "data/snapshots",
   "data/community",
   "sitemap.xml",
@@ -758,6 +761,7 @@ export async function startMonitorDaemon(
     reconcilePublished = reconcilePublishedState,
     publishSnapshot: publishSnapshotImpl = publishSnapshot,
     broadcastEvents = broadcastSnapshotEvents,
+    sendWatchAlerts = deliverWatchAlerts,
     refreshGeo = refreshLiveGeoFiles,
     pushIndexNow: pushIndexNowImpl = pushIndexNow,
     shutdownSignal = null,
@@ -1263,6 +1267,24 @@ export async function startMonitorDaemon(
         }
       }
 
+      let botPausedUntil = 0;
+      if (!stopped && isProductionRun && env?.TG_BOT_TOKEN) {
+        try {
+          const alerts = await sendWatchAlerts(payload, {
+            ...readRoundEvents(resolvedDataDir, payload),
+            dbPath: resolveWatchDbPath(resolvedDataDir, env, cwd),
+            botToken: env.TG_BOT_TOKEN,
+            siteOrigin: env?.SITE_ORIGIN || "https://vpsld.com",
+            signal: shutdownController.signal,
+            logger
+          });
+          botPausedUntil = alerts?.pausedUntil ?? 0;
+        } catch (alertErr) {
+          const msg = alertErr instanceof Error ? alertErr.message : String(alertErr);
+          logger.error?.(`[daemon] Watch alerts failed (non-fatal): ${msg}`);
+        }
+      }
+
       if (
         !stopped &&
         isProductionRun &&
@@ -1295,23 +1317,28 @@ export async function startMonitorDaemon(
             projectRootDir: cwd,
             env
           });
-          await broadcastEvents(broadcastPayload, {
-            stateDir,
-            botToken: env.TG_BOT_TOKEN,
-            channelId: env.TG_CHANNEL_ID,
-            groupId: env.TG_GROUP_ID,
-            adminChatId: env.TG_ADMIN_CHAT_ID,
-            publicDailyDigest: allowPublicDailyDigest,
-            siteOrigin,
-            affiliateOverrides: runtimeAffiliateOverrides,
-            logger
-          });
+          // Telegram asked this bot to wait. Unsent channel events stay pending for the next round.
+          if (botPausedUntil > Date.now()) {
+            logger.warn?.("[daemon] Telegram rate limit active; skipping channel broadcast this round.");
+          } else {
+            await broadcastEvents(broadcastPayload, {
+              stateDir,
+              botToken: env.TG_BOT_TOKEN,
+              channelId: env.TG_CHANNEL_ID,
+              groupId: env.TG_GROUP_ID,
+              adminChatId: env.TG_ADMIN_CHAT_ID,
+              publicDailyDigest: allowPublicDailyDigest,
+              siteOrigin,
+              affiliateOverrides: runtimeAffiliateOverrides,
+              logger
+            });
+          }
         } catch (notifyErr) {
           const msg = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
           logger.error?.(`[daemon] Telegram broadcast failed (non-fatal): ${msg}`);
         }
 
-        if (!stopped && isProductionRun && env?.TG_ADMIN_CHAT_ID) {
+        if (!stopped && isProductionRun && env?.TG_ADMIN_CHAT_ID && botPausedUntil <= Date.now()) {
           let cardLock = null;
           try {
             cardLock = await acquireStateLock(stateDir, { lockName: ".social-card.lock" });

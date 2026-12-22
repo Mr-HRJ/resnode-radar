@@ -1137,7 +1137,9 @@ export function classifyProduct(product, precomputed = null) {
   const routes = detectedRoutes(product, declared);
   const routeProfile = describeRouteProfile(product, { isResidential, isDualIsp, isNativeIp, isNat }, declared);
   const hasCnOpt = routeProfile.hasCnOpt;
-  const isLanding = !isResidential && !hasCnOpt && !isMainlandDomestic;
+  // "Pure landing" is a claim about the route, so plans that state none stay out of it.
+  const isRouteUnknown = routeProfile.routeUnknown;
+  const isLanding = !isResidential && !hasCnOpt && !isMainlandDomestic && !isRouteUnknown;
 
   let ipTier;
   if (isResidential) {
@@ -1166,7 +1168,9 @@ export function classifyProduct(product, precomputed = null) {
   } else if (isNativeIp) {
     ipTier = { value: "datacenter-native", label: isNat ? "原生·NAT" : "机房原生IP", tone: "native" };
   } else {
-    ipTier = { value: "datacenter", label: isNat ? "国际·NAT" : "国际纯落地", tone: "landing" };
+    ipTier = isRouteUnknown
+      ? { value: "datacenter", label: isNat ? "机房·NAT" : "机房VPS", tone: "landing" }
+      : { value: "datacenter", label: isNat ? "国际·NAT" : "国际纯落地", tone: "landing" };
   }
 
   const delivery = isNat ? "nat" : "unknown";
@@ -1178,6 +1182,7 @@ export function classifyProduct(product, precomputed = null) {
     isNativeIp,
     isNat,
     isLanding,
+    isRouteUnknown,
     isMainlandDomestic,
     delivery,
     ipTier,
@@ -1399,7 +1404,7 @@ export function matchesFilters(product, filters = DEFAULT_FILTERS, savedSet = ne
   if (filters.opt === "3net" && (c.routeProfile?.netCount || 0) < 3) return false;
   if (filters.opt === "2net" && (c.routeProfile?.netCount || 0) < 2) return false;
   if (filters.opt === "opt" && !c.hasCnOpt) return false;
-  if (filters.opt === "intl" && c.hasCnOpt) return false;
+  if (filters.opt === "intl" && (c.hasCnOpt || c.isRouteUnknown)) return false;
   if (filters.opt === "native" && !c.isResidential && !c.isDualIsp && !c.isNativeIp) return false;
 
   if (filters.deal && filters.deal !== "all") {

@@ -440,7 +440,7 @@ function cardsForVirtualRow(rowIndex) {
                 :title="
                   plain(plan.route) ||
                   plan._classify.routeProfile?.headline ||
-                  '国际标准互联'
+                  '线路未标明'
                 "
               >
                 <div class="route-headline-row">
@@ -448,7 +448,7 @@ function cardsForVirtualRow(rowIndex) {
                     class="route-headline"
                     :class="`is-${plan._classify.routeProfile?.headlineTone || 'intl'}`"
                   >
-                    {{ plan._classify.routeProfile?.headline || "国际标准互联" }}
+                    {{ plan._classify.routeProfile?.headline || "线路未标明" }}
                   </span>
                 </div>
                 <div class="route-chips-row">

@@ -868,7 +868,8 @@ test("Round 3 P1 regressions: ordinary return overrides series defaults, bare ca
     route: "非原生 IP"
   });
   assert.equal(nonNative._classify.isNativeIp, false);
-  assert.equal(nonNative._classify.ipTier.label, "国际纯落地");
+  // Denying a native IP says nothing about the route.
+  assert.equal(nonNative._classify.ipTier.label, "机房VPS");
 });
 
 test("Round 4 P1 regressions: VMRack Low Stock bms.* exclusion and Tier-1 return (三网回程 NTT) blocking series IIJ", () => {
@@ -1017,4 +1018,76 @@ test("Pure China Mainland domestic VPS and events are excluded across contracts 
     }),
     false
   );
+});
+
+test("a merchant that states no route is shown as unstated, never as unoptimised", () => {
+  const plain = { providerId: "greencloud", provider: "GreenCloud(绿云)", category: "vps", name: "KVMTX-1", region: "美国", route: null, status: "available" };
+  const silent = norm(plain)._classify;
+  assert.equal(silent.isRouteUnknown, true);
+  assert.equal(silent.isLanding, false);
+  assert.equal(silent.ipTier.label, "机房VPS");
+  assert.equal(silent.routeProfile.headline, "线路未标明");
+  assert.deepEqual(silent.routeProfile.chips, []);
+  // A product-line name is not a statement about the network either.
+  assert.equal(norm({ ...plain, providerId: "misaka", route: "Premium · Standard NVMe (Gen2)" })._classify.isRouteUnknown, true);
+
+  for (const route of ["BGP", "Tier 1 Transit", "国际线路", "洛杉矶 Pro 机房 · 常规线路", "AS60068", "无大陆优化"]) {
+    const stated = norm({ ...plain, route })._classify;
+    assert.equal(stated.isRouteUnknown, false, route);
+    assert.equal(stated.isLanding, true, route);
+  }
+  // Reviewed product series keep their verdict without a route field.
+  const reviewed = norm({ ...plain, providerId: "bwh", name: "40G KVM - PROMO VPS" })._classify;
+  assert.equal(reviewed.isLanding, true);
+
+  assert.equal(matchesFilters(norm(plain), { ...DEFAULT_FILTERS, track: "landing" }), false);
+  assert.equal(matchesFilters(norm(plain), { ...DEFAULT_FILTERS, opt: "intl" }), false);
+  assert.equal(matchesFilters(norm(plain), { ...DEFAULT_FILTERS, track: "vps" }), true);
+});
+
+test("fees, add-ons and services sold through a billing portal are not plans", () => {
+  const item = (name, extra = {}) => ({ id: name, providerId: "vmiss", provider: "VMISS", category: "vps", name, status: "available", price: null, ...extra });
+  for (const name of ["Customized Service", "IP Replacement", "Colocation Service", "Abusive fines", "Payment Dispute", "Tips", "IPv4 Address Leasing", "打赏"]) {
+    assert.equal(isExcludedNonVpsRecord(item(name)), true, name);
+  }
+  for (const name of ["IPv4 Replacement", "IPv6 Address Leasing", "Extra IP Change"]) {
+    assert.equal(isExcludedNonVpsRecord(item(name)), true, name);
+  }
+  // A traffic allowance is not a server.
+  for (const hardware of ["10 TB traffic", "Traffic: 10 TB", "10 TB"]) {
+    assert.equal(isExcludedNonVpsRecord(item("Colocation Service", { hardware })), true, hardware);
+  }
+  for (const [name, hardware] of [
+    ["US.LA.CMIN2.Basic", null], ["TipTop Cloud 1G", null], ["Domain VPS 2C4G", "2 vCPU / 4 GB RAM"], ["Tips VPS", "1 vCPU / 1 GB RAM"],
+    ["Windows VPS + License", "1vCPU / 512MB"], ["Windows VPS + License", null], ["License Pack", "2C / 4G / 40G SSD"]
+  ]) {
+    assert.equal(isExcludedNonVpsRecord(item(name, { hardware })), false, name);
+  }
+});
+
+test("an optimisation without a named destination is neither a mainland route nor proof of none", () => {
+  const base = { providerId: "panstar", provider: "PanStar", category: "vps", name: "HK Pro 1", region: "香港", status: "available" };
+  for (const route of ["International Optimized", "International Optimized + Anycast IP", "网络优化"]) {
+    const c = norm({ ...base, route })._classify;
+    assert.equal(c.hasCnOpt, false, route);
+    assert.equal(c.isLanding, false, route);
+    assert.match(c.routeProfile.headline, /优化（范围未注明）/, route);
+    assert.doesNotMatch(c.routeProfile.chips.map((chip) => chip.label).join(" "), /无优化/, route);
+    assert.equal(matchesFilters(norm({ ...base, route }), { ...DEFAULT_FILTERS, opt: "intl" }), false, route);
+  }
+  // A merchant's reviewed series is only a default; the plan's own words come first.
+  const reviewed = norm({ ...base, providerId: "halocloud", provider: "HaloCloud", name: "JP Standard - Lite", route: "International Optimized" })._classify;
+  assert.equal(reviewed.isLanding, false);
+  // Marketing words in a name say nothing about the route; the same word in the route field does.
+  assert.equal(norm({ ...base, name: "Global Business 1", route: null })._classify.isRouteUnknown, true);
+  assert.equal(norm({ ...base, name: "Compute Optimized 1", route: null })._classify.isRouteUnknown, true);
+  assert.equal(norm({ ...base, route: "International" })._classify.isLanding, true);
+});
+
+test("a residential plan without a stated route says so next to its access type", () => {
+  const labels = (extra) =>
+    norm({ providerId: "zlidc", provider: "ZLIDC", category: "home", name: "US Dual ISP 1", region: "美国", ...extra })
+      ._classify.routeProfile.chips.map((chip) => chip.label);
+  assert.deepEqual(labels({ route: null }), ["双ISP", "线路未标明"]);
+  assert.ok(!labels({ route: "双ISP 9929" }).includes("线路未标明"));
 });

@@ -7,6 +7,8 @@ export const eventTypes = ["restock", "soldout", "price"];
 export const retentionDays = 7;
 export const eventLimit = 300;
 const eventWindowMs = retentionDays * 24 * 60 * 60 * 1000;
+// Runs are 20 minutes apart. After a longer silence, changes in between were never observed.
+export const maxObservationGapMs = 2 * 60 * 60 * 1000;
 const text = (value) => (typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "");
 const amount = (value) => Number.isFinite(value) && value >= 0;
 
@@ -38,7 +40,7 @@ function publicUrl(value) {
   }
 }
 
-function isPlan(record) {
+export function isTrackablePlan(record) {
   return (
     record &&
     !record.diagnostic &&
@@ -136,7 +138,8 @@ function samePlan(before, after) {
   return true;
 }
 
-function comparableQuote(record) {
+/** The price a record can currently be held to; null for reference, historical or ambiguous quotes. */
+export function comparableQuote(record) {
   if (
     record.raw?.referencePrice ||
     record.raw?.historical ||
@@ -198,23 +201,15 @@ function eventFor(type, record, at, extra = {}) {
   };
 }
 
-export function diffRuns(previousProducts, currentProducts, observedAt, previousAt) {
-  const now = timestampMs(observedAt);
-  if (
-    !Number.isFinite(now) ||
-    !Array.isArray(previousProducts) ||
-    !Array.isArray(currentProducts)
-  ) {
-    return [];
-  }
+/** Pairs each identifiable current plan with the same plan in the previous run. */
+function* pairRuns(previousProducts, currentProducts) {
   const byId = uniqueIndex(previousProducts, (record) => text(record?.id) || null);
   const currentById = uniqueIndex(currentProducts, (record) => text(record?.id) || null);
   const byFallback = uniqueIndex(previousProducts, fallbackKey);
   const currentByFallback = uniqueIndex(currentProducts, fallbackKey);
-  const events = [];
 
   for (const record of currentProducts) {
-    if (!isPlan(record) || currentById.get(record.id) !== record) continue;
+    if (!isTrackablePlan(record) || currentById.get(record.id) !== record) continue;
     let before = byId.get(record.id);
     if (!byId.has(record.id)) {
       const key = fallbackKey(record);
@@ -228,7 +223,32 @@ export function diffRuns(previousProducts, currentProducts, observedAt, previous
         before = candidate;
       }
     }
-    if (!isPlan(before) || !samePlan(before, record)) continue;
+    if (!isTrackablePlan(before) || !samePlan(before, record)) continue;
+    yield [before, record];
+  }
+}
+
+/** Plans that kept their identity but received a new id, e.g. after a catalogue was renumbered. */
+export function renamedPlans(previousProducts, currentProducts) {
+  if (!Array.isArray(previousProducts) || !Array.isArray(currentProducts)) return [];
+  const renames = [];
+  for (const [before, record] of pairRuns(previousProducts, currentProducts)) {
+    if (before.id !== record.id) renames.push({ from: before.id, to: record.id });
+  }
+  return renames;
+}
+
+export function diffRuns(previousProducts, currentProducts, observedAt, previousAt) {
+  const now = timestampMs(observedAt);
+  if (
+    !Number.isFinite(now) ||
+    !Array.isArray(previousProducts) ||
+    !Array.isArray(currentProducts)
+  ) {
+    return [];
+  }
+  const events = [];
+  for (const [before, record] of pairRuns(previousProducts, currentProducts)) {
     const previousTime = timestampMs(before.fetchedAt);
     const currentTime = timestampMs(record.fetchedAt);
     if (
@@ -309,11 +329,34 @@ export function isEventTracking(value, at) {
     Number.isFinite(started) &&
     started <= timestampMs(at) &&
     value.retentionDays === retentionDays &&
-    value.limit === eventLimit
+    value.limit === eventLimit &&
+    (value.completeSince === undefined ||
+      (timestampMs(value.completeSince) >= started &&
+        timestampMs(value.completeSince) <= timestampMs(at) + 1))
   );
 }
 
-export function mergeEvents(existing, fresh, at, startedAt, { excludedProductIds = null } = {}) {
+/** When a list was cut, changes sharing its oldest instant may be among the lost ones. */
+export const justAfter = (event) => timestampMs(event.at) + 1;
+
+/** The instant from which a payload's own event list misses no recorded change. */
+export function eventsCompleteSince(payload) {
+  const tracking = payload.eventTracking;
+  if (tracking?.completeSince) return timestampMs(tracking.completeSince);
+  // Payloads written before `completeSince` existed: a full list was probably cut.
+  const started = timestampMs(tracking?.startedAt);
+  return payload.events?.length >= eventLimit
+    ? Math.max(started, justAfter(payload.events.at(-1)))
+    : started;
+}
+
+export function mergeEvents(
+  existing,
+  fresh,
+  at,
+  startedAt,
+  { excludedProductIds = null, limit = eventLimit } = {}
+) {
   const now = timestampMs(at);
   if (!Number.isFinite(now)) return [];
   const cutoff = Math.max(
@@ -337,7 +380,7 @@ export function mergeEvents(existing, fresh, at, startedAt, { excludedProductIds
       seen.add(key);
       return true;
     })
-    .slice(0, eventLimit);
+    .slice(0, limit);
 }
 
 export function trackEvents(previous, current) {
@@ -371,14 +414,22 @@ export function trackEvents(previous, current) {
       }
     }
   }
-  return {
-    events: mergeEvents(
-      tracked ? previous.events : [],
-      fresh,
-      current.generatedAt,
-      eventTracking.startedAt,
-      { excludedProductIds }
-    ),
-    eventTracking
-  };
+  const merged = mergeEvents(
+    tracked ? previous.events : [],
+    fresh,
+    current.generatedAt,
+    eventTracking.startedAt,
+    { excludedProductIds, limit: Infinity }
+  );
+  const events = merged.slice(0, eventLimit);
+  const completeSince = Math.max(
+    tracked ? eventsCompleteSince(previous) : now,
+    tracked && now - previousTime > maxObservationGapMs ? now : -Infinity,
+    merged.length > events.length ? justAfter(events.at(-1)) : -Infinity
+  );
+  // Omitted while nothing has ever been lost, which is what readers of older payloads assume.
+  if (completeSince > timestampMs(eventTracking.startedAt)) {
+    eventTracking.completeSince = new Date(completeSince).toISOString();
+  }
+  return { events, eventTracking };
 }

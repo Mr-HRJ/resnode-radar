@@ -272,10 +272,18 @@ test("generateSeoAndGeoAssets builds all 4 pSEO page families, thin-content guar
       assert.equal(existsSync(pagePath), true, `Missing comparison page: ${cmp.slug}`);
       const html = readFileSync(pagePath, "utf8");
       const canonical = `${customOrigin}vs/${cmp.slug}/`;
-      assert.equal(sitemapUrls.has(canonical), true);
+      const verified = [cmp.leftId, cmp.rightId].some((id) =>
+        sitemapUrls.has(`${customOrigin}vps/${encodeURIComponent(id)}/`)
+      );
+      assert.equal(sitemapUrls.has(canonical), verified, `${cmp.slug} is indexable only with verified plans`);
+      assert.match(html, verified ? /content="index, follow"/ : /content="noindex, follow"/);
       assert.match(html, /<table>/);
       assert.match(html, /rel="sponsored nofollow noopener"/);
+      // Advice comes from the snapshot, not from unsourced claims, and paid links are disclosed.
+      assert.doesNotMatch(html, /原生高防|零跑路|顶级信誉|秒回|更换政策清晰|零妥协/);
+      assert.match(html, /data-affiliate-disclosure/);
     }
+    assert.ok(summary.indexableComparisons >= 1 && summary.indexableComparisons <= 12);
 
     // Verify English global hub pages + hreflang bidirectionality
     for (const rel of [
@@ -1369,6 +1377,8 @@ test("Domain 2 Re-Audit 2/4 regressions: exact origin & per-field fill, live-PID
     assert.equal(parseUrlState(`https://vpsld.com/${restockTopic.workbenchQuery}`).radar.type, "restock");
     const restockHtml = readFileSync(join(seoDir, "topic/recent-restock-vps/index.html"), "utf8");
     assert.match(restockHtml, /\?view=radar&amp;radarWin=7d&amp;radarType=restock/);
+    assert.match(restockHtml, /可能不足 7 天/);
+    assert.doesNotMatch(restockHtml, /秒级/);
 
     // L9: US residential topic headline/copy honestly reflects non-NAT US residential/ISP matches
     const usTopic = SEO_TOPICS.find((t) => t.slug === "us-isp-vps");
@@ -5244,4 +5254,106 @@ test("Domain 2 v19 & Domain 4 v16 re-audit: preflight prevents intermediate HTTP
     }
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("comparison pages compute advice from plans on sale and stay out of search with nothing to compare", () => {
+  const work = mkdtempSync(join(tmpdir(), "resnode-vs-"));
+  const at = "2026-12-01T00:00:00.000Z";
+  const plan = (n, extra) => ({
+    id: `p:${n}`, sourceId: "s", providerId: "bwh", provider: "搬瓦工(BWH)", category: "vps", adapter: "whmcs_pid",
+    sourceUrl: "https://bwh81.net/", fetchedAt: at, region: "美国", route: "CN2 GIA", name: `Plan ${n}`,
+    hardware: "1 vCPU / 1 GB RAM / 20 GB SSD", bandwidth: "1 Gbps / 1000 GB", price: "¥60/月", priceValue: 60, currency: "CNY",
+    status: "available", statusLabel: "在售", stockCount: null, orderUrl: "https://bwh81.net/cart.php?a=add&pid=1", evidence: "t",
+    evidenceLevel: { value: "official-order", label: "官方订购入口", className: "is-order", rank: 2 }, riskTags: [], ...extra
+  });
+  const products = [
+    plan(1), plan(2, { route: "BGP" }),
+    ...Array.from({ length: 12 }, (_, i) => plan(`r${i}`, { providerId: "racknerd", provider: "RackNerd", route: "BGP", price: "¥20/月", priceValue: 20 }))
+  ];
+  const events = products.filter((p) => p.providerId === "racknerd").map((p) => ({
+    id: `${at}|restock|${p.id}`, type: "restock", at, productId: p.id, provider: p.provider, providerId: p.providerId,
+    name: p.name, region: p.region, price: p.price, priceValue: p.priceValue, currency: "CNY", stockCount: null, orderUrl: p.orderUrl
+  }));
+  try {
+    generateSeoAndGeoAssets(work, {
+      siteUrl: "https://vpsld.com/",
+      inventory: { schemaVersion: 1, generatedAt: at, publishedAt: at, products, events, exchangeRates: { base: "CNY", date: "2026-12-01", rates: { CNY: 1 } } }
+    });
+    const page = (path) => readFileSync(join(work, path, "index.html"), "utf8");
+    const both = page("vs/racknerd-vs-bwh");
+    assert.match(both, /在售 12 款；全店最低月均更低（￥20[^，]*，对方 ￥60/);
+    assert.match(both, /标注回国优化的占比更高（50%，对方 0%）/);
+    const oneSided = page("vs/dmit-vs-bwh");
+    assert.match(oneSided, /content="index, follow"/);
+    assert.match(oneSided, /data-missing-side/);
+    assert.match(oneSided, /无法核验 DMIT/);
+    // Unknown is never published as zero: not in the description, the FAQ, its JSON-LD or the buttons.
+    assert.match(oneSided, /<meta name="description" content="[^"]*在售套餐数（暂无法核验 vs 2 款）/);
+    assert.match(oneSided, /DMIT 的库存暂时无法核验[^。]*不代表售罄/);
+    assert.match(oneSided, /查看 DMIT 全部库存 \(暂无法核验\)/);
+    assert.doesNotMatch(oneSided, /DMIT 当前在售 0 款|<strong>0 款<\/strong>/);
+    const empty = page("vs/vps-vs-dmit");
+    assert.match(empty, /content="noindex, follow"/);
+    // A rival that says nothing about its routes has no share to rank against.
+    const quiet = products.map((p) => (p.providerId === "racknerd" ? { ...p, route: "线路以所选机房为准" } : p));
+    generateSeoAndGeoAssets(join(work, "quiet"), {
+      siteUrl: "https://vpsld.com/",
+      inventory: { schemaVersion: 1, generatedAt: at, publishedAt: at, products: quiet, events: [], exchangeRates: { base: "CNY", date: "2026-12-01", rates: { CNY: 1 } } }
+    });
+    const unranked = readFileSync(join(work, "quiet/vs/racknerd-vs-bwh/index.html"), "utf8");
+    assert.match(unranked, /标注回国优化的占比 50%/);
+    assert.match(unranked, /12 款均未标明线路/);
+    assert.doesNotMatch(unranked, /回国优化的占比更高/);
+    const incomplete = [
+      plan(20, { providerId: "vps", provider: "V.PS", status: "unavailable" }),
+      plan(21, { status: "unavailable" }),
+      plan(22, { status: "unknown" }),
+      plan(23, { providerId: "dmit", provider: "DMIT", status: "unavailable" }),
+      plan(24, { providerId: "dmit", provider: "DMIT", status: "blocked", diagnostic: true })
+    ];
+    generateSeoAndGeoAssets(join(work, "incomplete"), {
+      siteUrl: "https://vpsld.com/",
+      inventory: { schemaVersion: 1, generatedAt: at, publishedAt: at, products: incomplete, events: [], exchangeRates: { base: "CNY", date: "2026-12-01", rates: { CNY: 1 } } }
+    });
+    const partial = page("incomplete/vs/dmit-vs-bwh");
+    const mixedRoutes = products.map((p) => ({
+      ...p, route: p.id === "p:r0" ? "CN2 GIA" : p.id === "p:r1" ? "线路以所选机房为准" : "BGP"
+    }));
+    generateSeoAndGeoAssets(join(work, "mixed"), {
+      siteUrl: "https://vpsld.com/",
+      inventory: { schemaVersion: 1, generatedAt: at, publishedAt: at, products: mixedRoutes, events: [], exchangeRates: { base: "CNY", date: "2026-12-01", rates: { CNY: 1 } } }
+    });
+    const mixed = page("mixed/vs/racknerd-vs-bwh");
+    const items = extractJsonLdObjects(page("topic/recent-restock-vps")).find((item) => item["@type"] === "ItemList");
+    assert.deepEqual({
+      count: items.numberOfItems, entries: items.itemListElement.length,
+      rankedWithGaps: mixed.includes("回国优化的占比更高"),
+      claimsCompleteStock: partial.includes("当前没有在售套餐")
+    }, { count: 8, entries: 8, rankedWithGaps: false, claimsCompleteStock: false });
+    assert.match(mixed, /另有 1 款未标明线路/);
+    assert.match(partial, /在售套餐数（暂无法核验 vs 暂无法核验）/);
+    assert.match(page("incomplete/vs/vps-vs-dmit"), /V\.PS\(小秘书\) 当前没有在售套餐/);
+    assert.doesNotMatch(partial, /当前没有在售套餐|当前售罄|当前在售 0 款|全部库存 \(0 款\)|<strong>0 款<\/strong>/);
+    assert.match(partial, /不代表售罄/);
+
+    // Every figure covers the whole shop, so no title may promise less.
+    for (const { title } of SEO_COMPARISONS) assert.match(title, /全店库存与价格对比$/);
+    const sitemap = readFileSync(join(work, "sitemap.xml"), "utf8");
+    assert.doesNotMatch(sitemap, /vs\/vps-vs-dmit/);
+    assert.doesNotMatch(readFileSync(join(work, "llms-full.txt"), "utf8"), /vs\/vps-vs-dmit/);
+    assert.doesNotMatch(readFileSync(join(work, "llms.txt"), "utf8"), /vs\/vps-vs-dmit/);
+    // One merchant's bulk restock is limited to eight rows.
+    assert.equal((page("topic/recent-restock-vps").match(/Plan r\d+/g) || []).length >= 8, true);
+    const restockRows = page("topic/recent-restock-vps").split("<tbody>")[1].split("</tbody>")[0].match(/<tr/g);
+    assert.equal(restockRows.length, 8);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("every topic link in the app opens a generated page", async () => {
+  const { TOPIC_LINKS } = await import("../apps/web/src/utils/topic-links.js");
+  const slugs = new Set(SEO_TOPICS.map((topic) => topic.slug));
+  assert.ok(TOPIC_LINKS.length > 0);
+  for (const { slug } of TOPIC_LINKS) assert.ok(slugs.has(slug), slug);
 });

@@ -67,6 +67,8 @@ function yearBillingPeriod(n) {
   return [n * 12, `${n}年`];
 }
 
+const AMOUNT_PREFIX_RE = new RegExp(`(?:[$€£¥￥₫]|(?<![\\d.,]\\s*)\\b(?:${SUPPORTED_CURRENCIES.join("|")}|RMB))\\s*$`, "i");
+
 function billingPeriod(value, billingDays) {
   const rawDays = dayBillingPeriod(billingDays);
   const found = rawDays ? [rawDays] : [];
@@ -93,7 +95,9 @@ function billingPeriod(value, billingDays) {
     if (period) found.push(period);
     return "";
   });
-  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:years?\b|yrs?\b|年)/gi, (match, years) => {
+  remaining = remaining.replace(/(?:^|[^\w.,+−-])(\d+)\s*(?:years?\b|yrs?\b|年)/gi, (match, years, offset, whole) => {
+    // In "$36 年付" or "USD 36 年付" the number is the amount; leave "年付" for the cycle patterns below.
+    if (AMOUNT_PREFIX_RE.test(whole.slice(0, offset + match.indexOf(years)))) return match;
     const period = yearBillingPeriod(Number(years));
     if (period) found.push(period);
     return "";

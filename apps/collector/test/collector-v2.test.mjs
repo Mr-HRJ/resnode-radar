@@ -9915,11 +9915,40 @@ test("Final Go Re-Audit v10 (5): alternate-output daemon run with Telegram enabl
   assert.equal(existsSync(cardStampPath), false);
   assert.equal(existsSync(tgStatePath), false);
 
-  // 3) Following canonical production run MUST deliver its daily photo and record stamps!
+  // 3) A private alert's retry_after must pause the channel and admin photo on the same bot.
   const fullEnv = { ...baseEnv };
   delete fullEnv.MONITOR_ONLY;
   delete fullEnv.MONITOR_OUTPUT;
 
+  let alertRounds = 0;
+  const paused = await startMonitorDaemon(
+    { once: true, serve: false, gitPush: false },
+    {
+      cwd: dir,
+      env: fullEnv,
+      logger: silent,
+      reconcilePublished: async () => ({ action: "clean" }),
+      refreshGeo: () => {},
+      runScript: async (scriptPath, _cwd, _timeout, _onChild, opts) => {
+        if (scriptPath.endsWith("monitor.mjs")) {
+          writeFileSync(opts.env.MONITOR_OUTPUT, JSON.stringify(makePayloadWithRestock(new Date().toISOString())));
+        }
+        return { stdout: "", stderr: "" };
+      },
+      sendWatchAlerts: async () => {
+        alertRounds += 1;
+        return { pausedUntil: Date.now() + 60_000 };
+      }
+    }
+  );
+  handles.push(paused);
+  assert.equal(paused.state.lastError, null);
+  assert.equal(alertRounds, 1);
+  assert.deepEqual(tgCalls.map((call) => call.method), [], "No Telegram sends during retry_after");
+  assert.equal(existsSync(cardStampPath), false);
+  assert.equal(existsSync(tgStatePath), false);
+
+  // 4) Following canonical production run MUST deliver its daily photo and record stamps!
   const fullHandle = await startMonitorDaemon(
     { once: true, serve: false, gitPush: false },
     {

@@ -6,6 +6,7 @@ export * from "./route-profiles.js";
 export * from "./network.js";
 export * from "./pricing.js";
 export * from "./identity.js";
+export * from "./watch-code.js";
 export * from "./dictionaries.js";
 export * from "./schemas.js";
 export * from "./format.js";

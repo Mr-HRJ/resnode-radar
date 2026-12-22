@@ -33,6 +33,7 @@ import {
   buildGoUrl,
   comparePrices,
   escapeHtml,
+  MACRO_REGIONS,
   evaluateProviderTags,
   formatCny,
   fxFreshness,
@@ -884,17 +885,18 @@ export const SEO_TOPICS = Object.freeze([
   },
   {
     slug: "recent-restock-vps",
-    title: "近7天最新补货与降价VPS实时榜",
-    shortTitle: "近7天补货降价",
-    headline: "近 7 天最新补货（Restock）与变价 VPS 实时动态榜",
+    title: "最新补货与变价VPS实时榜",
+    shortTitle: "最新补货变价",
+    headline: "最新补货（Restock）与变价 VPS 实时动态榜",
     summary:
-      "基于 7 天滚动事件追踪引擎，实时捕获刚从售罄恢复有货或发生价格下调/调整的在售 VPS，第一时间锁定稀缺神机放货窗口。",
+      "对比每 20 分钟一轮的官方公开页巡检结果，列出刚从售罄恢复有货或价格发生变化、且目前仍在售的 VPS。",
     workbenchQuery: "?view=radar&radarWin=7d&radarType=restock",
     secondaryCta: {
       query: "?view=radar&radarWin=7d&radarType=price",
       label: "查看近 7 天变价动态"
     },
     sortMode: "recent",
+    maxRowsPerProvider: 8,
     predicate: (p, ctx) =>
       Boolean(
         p._latestEvent &&
@@ -905,7 +907,7 @@ export const SEO_TOPICS = Object.freeze([
     pitfalls: [
       "刚补货的热门款可能只是老用户到期释放的 1–2 台孤品（退订回流机），开出后第一时间检测 IP 是否正常可用。",
       "看到价格变动事件时，注意核对商家是否同步调整了月流量或端口配置。",
-      "若想在手机端秒级收到重点商家补货提醒，建议直接关注 Telegram 播报频道 @vpsld_radar。"
+      "采集每 20 分钟一轮。想在手机上收到提醒，可关注 Telegram 播报频道 @vpsld_radar。"
     ],
     faqs: [
       {
@@ -914,7 +916,7 @@ export const SEO_TOPICS = Object.freeze([
       },
       {
         q: "历史事件保留多久？",
-        a: "在线大盘默认滚动保留最近 7 天内的最新 300 条状态跃迁与价格变动记录。"
+        a: "全网大盘最长保留 7 天，并标出记录的实际起点。本页取最新 300 条，补货密集时可能不足 7 天。"
       },
       {
         q: "如何按地区只看美西或香港的补货？",
@@ -929,123 +931,157 @@ export const SEO_COMPARISONS = Object.freeze([
     slug: "dmit-vs-bwh",
     leftId: "dmit",
     rightId: "bwh",
-    title: "DMIT vs 搬瓦工 (BandwagonHost) 深度对比",
-    shortTitle: "DMIT vs 搬瓦工",
-    verdictLeft: "偏爱原生高防、美西/港日 Pro (CN2 GIA) 与 EB (CMIN2+9929) 精细线路划分、追求极致路由透明度与 IP 付费更换政策清晰的硬核玩家。",
-    verdictRight: "偏爱传家宝限量年付盒（The Plan / BiggerBox）与 KiwiVM 极简一键快照迁移机房的稳健用户。",
-    buildVerdictRight: (affMeta) =>
-      affMeta?.hasPromo && affMeta.promoCode
-        ? `偏爱传家宝限量年付盒（The Plan / BiggerBox）、KiwiVM 极简一键快照迁移机房，以及可叠加官方优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}的稳健用户。`
-        : "偏爱传家宝限量年付盒（The Plan / BiggerBox）与 KiwiVM 极简一键快照迁移机房的稳健用户。"
+    title: "DMIT vs 搬瓦工 (BandwagonHost) 全店库存与价格对比",
+    shortTitle: "DMIT vs 搬瓦工"
   },
   {
     slug: "lisahost-vs-aaitr",
     leftId: "lisahost",
     rightId: "aaitr",
-    title: "LisaHost 丽萨主机 vs AaITR 家宽对比",
-    shortTitle: "LisaHost vs AaITR",
-    verdictLeft: "需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转、按月灵活试错的跨境卖家。",
-    buildVerdictLeft: (affMeta) =>
-      affMeta?.hasPromo && affMeta.promoCode
-        ? `需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转，且支持叠加优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}按月灵活试错的跨境卖家。`
-        : "需要美/英/台/日/新多国双ISP住宅 IP 选择面广、自带 9929/4837 大陆直连优化免中转、按月灵活试错的跨境卖家。",
-    verdictRight: "专注纯粹美区 AT&T 真住宅家宽本土出口、已有成熟前置中转链路，看重美区单一本土宽带商纯净属性的垂直业务。"
+    title: "LisaHost 丽萨主机 vs AaITR 全店库存与价格对比",
+    shortTitle: "LisaHost vs AaITR"
   },
   {
     slug: "greencloud-vs-racknerd",
     leftId: "greencloud",
     rightId: "racknerd",
-    title: "绿云 (GreenCloud) vs RackNerd 性价比对比",
-    shortTitle: "绿云 vs RackNerd",
-    verdictLeft: "追求日本东京/大阪软银与 IIJ 直连、新加坡大带宽，或需要 AMD Ryzen / EPYC 大内存高算力年付建站的用户。",
-    verdictRight: "预算极致敏感（$10–$20/年）、主要跑北美多机房轻量探针/博客/Docker 容器，看重全天候工单秒回的老牌白菜价年付用户。"
+    title: "绿云 (GreenCloud) vs RackNerd 全店库存与价格对比",
+    shortTitle: "绿云 vs RackNerd"
   },
   {
     slug: "vps-vs-dmit",
     leftId: "vps",
     rightId: "dmit",
-    title: "V.PS vs DMIT 精品回国优化线路对比",
-    shortTitle: "V.PS vs DMIT",
-    verdictLeft: "需要德国法兰克福/阿姆斯特丹欧洲 9929/CN2 精品回国，以及东京/圣何塞软银与三网优化多洲覆盖的欧洲与亚太建站业务。",
-    verdictRight: "聚焦美西洛杉矶、中国香港与东京顶级 CN2 GIA / CMIN2 旗舰专线级低抖动表现，预算充裕追求晚高峰零妥协的核心生产业务。"
+    title: "V.PS vs DMIT 全店库存与价格对比",
+    shortTitle: "V.PS vs DMIT"
   },
   {
     slug: "saltyfish-vs-rfc",
     leftId: "saltyfish",
     rightId: "rfc",
-    title: "咸鱼云 (SaltyFish) vs RFCHOST 精品线路对比",
-    shortTitle: "咸鱼云 vs RFCHOST",
-    verdictLeft: "主看美西圣何塞与德国法兰克福 9929 / CN2 GIA / CMIN2 季付年付常规补货，希望以中等预算拿下稳健三网优化的实用派。",
-    verdictRight: "追求港日美 CTC / Jinx 等高阶定制三网精品回程与亚太内网互联生态、热衷蹲守稀缺批次放货的进阶线路玩家。"
+    title: "咸鱼云 (SaltyFish) vs RFCHOST 全店库存与价格对比",
+    shortTitle: "咸鱼云 vs RFCHOST"
   },
   {
     slug: "zgovps-vs-greencloud",
     leftId: "zgovps",
     rightId: "greencloud",
-    title: "ZgoCloud vs 绿云 (GreenCloud) 硬件与线路对比",
-    shortTitle: "ZgoCloud vs 绿云",
-    verdictLeft: "看重全系最新一代 AMD Ryzen 7950X/9950X + EPYC Genoa 满血算力，兼顾洛杉矶 9929/CMIN2 回国优化与美区原生 IP 的高性能用户。",
-    verdictRight: "需要全球 20+ 机房广泛布局（尤其日本/新加坡/越南亚太节点）与多样化三年付/年付大内存促销方案的老牌多机房用户。"
+    title: "ZgoCloud vs 绿云 (GreenCloud) 全店库存与价格对比",
+    shortTitle: "ZgoCloud vs 绿云"
   },
   {
     slug: "bwh-vs-rfc",
     leftId: "bwh",
     rightId: "rfc",
-    title: "搬瓦工 (BandwagonHost) vs RFCHOST 对比",
-    shortTitle: "搬瓦工 vs RFCHOST",
-    verdictLeft: "看重近十年零跑路顶级信誉、DC6/DC9 美西 CN2 GIA 行业基准稳定性、30 天退款保障及多机房自由切换的省心主力选择。",
-    verdictRight: "侧重香港、日本与美西细分路由调优、灵活月付试水以及高口碑小而美精品线路的发烧友。"
+    title: "搬瓦工 (BandwagonHost) vs RFCHOST 全店库存与价格对比",
+    shortTitle: "搬瓦工 vs RFCHOST"
   },
   {
     slug: "lisahost-vs-usvps24",
     leftId: "lisahost",
     rightId: "usvps24",
-    title: "丽萨主机 (LisaHost) vs USVPS24 美国家宽对比",
-    shortTitle: "丽萨主机 vs USVPS24",
-    verdictLeft: "希望一站式拥有美西 9929/4837 回国优化直连 + 美/英/台/日双ISP住宅属性，无需自己折腾中转链路的跨境直播与运营团队。",
-    verdictRight: "专门针对美国本土 Verizon / AT&T / Frontier 多州住宅宽带细分运营商做多地域分散部署的美区垂直矩阵用户。"
+    title: "丽萨主机 (LisaHost) vs USVPS24 全店库存与价格对比",
+    shortTitle: "丽萨主机 vs USVPS24"
   },
   {
     slug: "spartan-vs-dmit",
     leftId: "spartan",
     rightId: "dmit",
-    title: "斯巴达 (SpartanHost) vs DMIT 美西建站对比",
-    shortTitle: "斯巴达 vs DMIT",
-    verdictLeft: "面向高并发建站或易受攻击业务，看重西雅图 Cera 高防 DDoS 清洗 + AMD Ryzen 高主频 + 联通 4837 均衡性价比。",
-    verdictRight: "对国内三网晚高峰延迟与零丢包要求严苛，首选洛杉矶 CN2 GIA / CMIN2 高优骨干网的企业与跨境核心节点。"
+    title: "斯巴达 (SpartanHost) vs DMIT 全店库存与价格对比",
+    shortTitle: "斯巴达 vs DMIT"
   },
   {
     slug: "zorocloud-vs-lisahost",
     leftId: "zorocloud",
     rightId: "lisahost",
-    title: "ZoroCloud vs 丽萨主机 (LisaHost) 跨境家宽对比",
-    shortTitle: "ZoroCloud vs 丽萨主机",
-    verdictLeft: "同时关注美英双ISP住宅款与港美深港/回国优化高带宽专线产品线，追求同品牌内中转+落地组合搭配。",
-    verdictRight: "专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款）的成熟家宽选择。",
-    buildVerdictRight: (affMeta) =>
-      affMeta?.hasPromo && affMeta.promoCode
-        ? `专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款），且支持官方优惠码 ${affMeta.promoCode}${affMeta.promoLabel ? `（${affMeta.promoLabel}）` : ""}的成熟家宽选择。`
-        : "专注各地区原生/双ISP住宅家宽多年、产品线粒度极细（含静态/动态与不限流量款）的成熟家宽选择。"
+    title: "ZoroCloud vs 丽萨主机 (LisaHost) 全店库存与价格对比",
+    shortTitle: "ZoroCloud vs 丽萨主机"
   },
   {
     slug: "racknerd-vs-bwh",
     leftId: "racknerd",
     rightId: "bwh",
-    title: "RackNerd vs 搬瓦工 (BandwagonHost) 入门与旗舰对比",
-    shortTitle: "RackNerd vs 搬瓦工",
-    verdictLeft: "年预算仅需百元人民币以内、用于学习 Linux 运维、跑海外轻量服务或搭配 CDN 建站的高性价比入门首选。",
-    verdictRight: "预算约 $46–$169/年，追求直连中国大陆三网晚高峰丝滑秒开、无需折腾 CDN 优选的旗舰 CN2 GIA 一步到位方案。"
+    title: "RackNerd vs 搬瓦工 (BandwagonHost) 全店库存与价格对比",
+    shortTitle: "RackNerd vs 搬瓦工"
   },
   {
     slug: "vps-vs-zgovps",
     leftId: "vps",
     rightId: "zgovps",
-    title: "V.PS vs ZgoCloud 欧亚与美西优化对比",
-    shortTitle: "V.PS vs ZgoCloud",
-    verdictLeft: "业务重心在欧洲（法兰克福/伦敦/阿姆斯特丹）与日本东京老牌 xTom 骨干网，追求长期稳健建站。",
-    verdictRight: "业务重心在美西洛杉矶 9929/CMIN2 优化及德日高主频 Ryzen 9950X 极致跑分性价比。"
+    title: "V.PS vs ZgoCloud 全店库存与价格对比",
+    shortTitle: "V.PS vs ZgoCloud"
   }
 ]);
+
+// Two merchants without a single verified plan leave nothing to compare.
+function indexableComparisons(providerBundles) {
+  const ready = new Set(providerBundles.filter((b) => b.indexable).map((b) => b.provider.id));
+  return SEO_COMPARISONS.filter((cmp) => ready.has(cmp.leftId) || ready.has(cmp.rightId));
+}
+
+// Zero verified offers on sale only means "sold out" when the whole catalogue was checked.
+function canReportStock({ health, verifiedPlans }) {
+  return verifiedPlans.length > 0 &&
+    (health.available > 0 || (verifiedPlans.length === health.total && !health.pageLimitReached));
+}
+
+const stockLabel = (bundle) => (canReportStock(bundle) ? `${bundle.health.available} 款` : "暂无法核验");
+const comparisonHealth = (bundle) =>
+  healthLabelZh(bundle.health.state === "soldout" && !canReportStock(bundle) ? "partial" : bundle.health.state);
+
+const percentOf = (part, whole) => Math.round((part / whole) * 100);
+
+/** Share of plans on sale whose merchant states an optimised route to mainland China. */
+function optimizedShareLabel({ health, optCount, routeUnknownCount }) {
+  const total = health.available;
+  if (total === 0) return "当前无在售样本";
+  if (routeUnknownCount === total) return `${total} 款均未标明线路`;
+  const unknown = routeUnknownCount > 0 ? `，另有 ${routeUnknownCount} 款未标明线路` : "";
+  return `${percentOf(optCount, total)}% (${optCount}/${total})${unknown}`;
+}
+
+// Comparison advice is computed from the plans on sale, so it can never outlive the data behind it.
+function describeSide(self, other, { regionLabel }) {
+  const name = plain(self.provider.name);
+  const stock = self.health.available;
+  if (stock === 0) {
+    return canReportStock(self)
+      ? `${name} 当前没有在售套餐，可收藏后等待补货。`
+      : `本站暂时无法核验 ${name} 的库存与价格，请到官网确认后再比较。`;
+  }
+  const rivalStock = other.health.available;
+  const points = [`在售 ${stock} 款`];
+  if (self.minCny) {
+    points.push(
+      other.minCny && self.minCny < other.minCny
+        ? `全店最低月均更低（${formatCny(self.minCny)}，对方 ${formatCny(other.minCny)}）`
+        : `全店最低月均 ${formatCny(self.minCny)}`
+    );
+  }
+  // Rank only when both samples are complete and the rounded shares differ.
+  const addShare = (key, label, rivalKnown) => {
+    if (!self[key]) return;
+    const own = percentOf(self[key], stock);
+    const rival = rivalStock > 0 && rivalKnown ? percentOf(other[key], rivalStock) : null;
+    points.push(
+      rival !== null && own > rival ? `${label}更高（${own}%，对方 ${rival}%）` : `${label} ${own}%`
+    );
+  };
+  addShare("optCount", "标注回国优化的占比", self.routeUnknownCount === 0 && other.routeUnknownCount === 0);
+  addShare("resCount", "标注住宅 / 双ISP 的占比", true);
+  if (self.health.exactCount > 0) points.push(`${self.health.exactCount} 款公布了具体余量`);
+  const regions = new Map();
+  for (const plan of self.currentPlans) {
+    if (plan.status !== "available") continue;
+    for (const code of plan._macroRegions || []) regions.set(code, (regions.get(code) || 0) + 1);
+  }
+  const top = [...regions].sort((x, y) => y[1] - x[1]).slice(0, 3).map(([code]) => regionLabel(code));
+  if (top.length) points.push(`在售较多的地区是${top.join("、")}`);
+  if (self.affMeta.hasPromo) {
+    points.push(`可用优惠码 ${self.affMeta.promoCode}${self.affMeta.promoLabel ? `（${self.affMeta.promoLabel}）` : ""}`);
+  }
+  return `${points.join("；")}。`;
+}
 
 const REGION_LABELS_ZH = Object.freeze({
   US: "美国",
@@ -2271,6 +2307,13 @@ ${jsonLdBlocks}
               : `监控快照同步：${escapeHtml(updatedLabel)} · 每 20 分钟自动核验官方公开页 · 保留原币种账单并附欧洲央行（ECB）7日内参考折算。`
           }
         </div>
+        <div data-affiliate-disclosure>
+          ${
+            isEn
+              ? "Some purchase links are affiliate links. They do not change the price you pay or any stock status shown here."
+              : "部分购买链接含推广返利，不影响你的成交价，也不影响本站展示的库存与标签。"
+          }
+        </div>
         <div>
           <a href="${escapeHtml(DEFAULT_COMMUNITY_CONFIG.telegramChannelUrl)}" rel="noopener noreferrer" target="_blank">${escapeHtml(DEFAULT_COMMUNITY_CONFIG.telegramChannelHandle)}</a>
           · <a href="${escapeHtml(`${siteHref}llms.txt`)}">llms.txt</a>
@@ -2302,6 +2345,17 @@ ${jsonLdBlocks}
   </body>
 </html>
 `;
+}
+
+// One provider restocking its whole catalogue must not push everyone else off the page.
+function limitPerProvider(plans, limit) {
+  if (!limit) return plans;
+  const used = new Map();
+  return plans.filter((plan) => {
+    const n = (used.get(plan._providerId) || 0) + 1;
+    used.set(plan._providerId, n);
+    return n <= limit;
+  });
 }
 
 function renderPlansTable(plans, { siteHref, showProvider = true, lang = "zh", maxRows = 40 } = {}) {
@@ -2412,14 +2466,14 @@ function buildFaqJsonLd(faqs) {
   };
 }
 
-function buildItemListJsonLd(name, url, plans, siteHref) {
+function buildItemListJsonLd(name, url, plans, siteHref, maxRows = 20) {
   return {
     "@context": "https://schema.org",
     "@type": "ItemList",
     name,
     url,
     numberOfItems: plans.length,
-    itemListElement: plans.slice(0, 20).map((p, idx) => {
+    itemListElement: plans.slice(0, maxRows).map((p, idx) => {
       const provId = p._providerId || p.providerId || "";
       const itemUrl = provId
         ? `${siteHref}vps/${encodeURIComponent(provId)}/`
@@ -2549,7 +2603,7 @@ function buildEnrichedHomepageHtml(outDir, { siteHref, stats, updatedLabel, upda
           <li><a href="${escapeHtml(`${siteHref}topic/us-isp-vps/`)}">美国原生家宽 / ISP VPS 现货监控</a> · <a href="${escapeHtml(`${siteHref}topic/tiktok-residential-vps/`)}">TikTok直播住宅IP VPS</a></li>
           <li><a href="${escapeHtml(`${siteHref}topic/cn2-gia-vps/`)}">电信CN2 GIA回国优化VPS</a> · <a href="${escapeHtml(`${siteHref}topic/cu-9929-vps/`)}">联通9929精品网VPS</a> · <a href="${escapeHtml(`${siteHref}topic/cmin2-vps/`)}">移动CMIN2专线优化VPS</a></li>
           <li><a href="${escapeHtml(`${siteHref}topic/hk-vps/`)}">中国香港低延迟VPS现货</a> · <a href="${escapeHtml(`${siteHref}topic/jp-vps/`)}">日本软银/IIJ/CN2 VPS</a> · <a href="${escapeHtml(`${siteHref}topic/budget-annual-vps/`)}">年付特惠便宜VPS推荐榜</a></li>
-          <li><a href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">DMIT vs 搬瓦工深度对比</a> · <a href="${escapeHtml(`${siteHref}vs/lisahost-vs-aaitr/`)}">LisaHost vs AaITR 家宽对比</a></li>
+          <li><a href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">DMIT vs 搬瓦工全店对比</a> · <a href="${escapeHtml(`${siteHref}vs/lisahost-vs-aaitr/`)}">LisaHost vs AaITR 全店对比</a></li>
           <li><a href="${escapeHtml(`${siteHref}en/`)}">English Global Hub</a> · <a href="${escapeHtml(`${siteHref}llms.txt`)}">llms.txt</a> · <a href="${escapeHtml(`${siteHref}llms-full.txt`)}">llms-full.txt</a></li>
         </ul>
       </div>
@@ -2564,6 +2618,7 @@ function buildLlmsTxt({
   stats,
   updatedLabel,
   indexableTopics,
+  comparisons,
   supportsPulseEndpoint = true
 }) {
   const topTopics = indexableTopics.slice(0, 12);
@@ -2590,7 +2645,7 @@ ${topTopics
   .join("\n")}
 
 ## Head-to-Head Vendor Comparisons
-${SEO_COMPARISONS.slice(0, 8)
+${comparisons.slice(0, 8)
   .map((c) => `- [${c.title}](${siteHref}vs/${c.slug}/): Objective stock, route, pricing, and promo comparison.`)
   .join("\n")}
 
@@ -2718,7 +2773,7 @@ ${topicResults
   .join("\n")}
 
 ## 8. Head-to-Head Provider Comparisons Index
-${SEO_COMPARISONS.map((c) => `- [${c.title}](${siteHref}vs/${c.slug}/)`).join("\n")}
+${indexableComparisons(providerBundles).map((c) => `- [${c.title}](${siteHref}vs/${c.slug}/)`).join("\n")}
 
 ## 9. English Global Pages
 - [Global Overview](${siteHref}en/)
@@ -2905,6 +2960,7 @@ export function generateSeoAndGeoAssets(
       (p) => p._classify?.isResidential || p._classify?.isDualIsp
     ).length;
     const optCount = availPlans.filter((p) => p._classify?.hasCnOpt).length;
+    const routeUnknownCount = availPlans.filter((p) => p._classify?.isRouteUnknown).length;
 
     return {
       provider,
@@ -2916,7 +2972,8 @@ export function generateSeoAndGeoAssets(
       affMeta,
       minCny,
       resCount,
-      optCount
+      optCount,
+      routeUnknownCount
     };
   });
 
@@ -3074,7 +3131,7 @@ export function generateSeoAndGeoAssets(
           ${fallbackComparisons
             .map(
               (c) =>
-                `<a class="hub-link" href="${escapeHtml(`${siteHref}vs/${c.slug}/`)}">${escapeHtml(c.title)}<small>实时现货 · 线路 · 价格硬核横评</small></a>`
+                `<a class="hub-link" href="${escapeHtml(`${siteHref}vs/${c.slug}/`)}">${escapeHtml(c.title)}<small>实时现货 · 线路 · 价格对比</small></a>`
             )
             .join("\n")}
           ${displayTopics
@@ -3145,8 +3202,9 @@ export function generateSeoAndGeoAssets(
       buildBreadcrumbJsonLd(breadcrumbs),
       buildFaqJsonLd(resolvedTopicFaqs)
     ];
-    if (plans.length > 0) {
-      jsonLd.push(buildItemListJsonLd(topic.title, canonicalUrl, plans, siteHref));
+    const shownPlans = limitPerProvider(plans, topic.maxRowsPerProvider).slice(0, 40);
+    if (shownPlans.length > 0) {
+      jsonLd.push(buildItemListJsonLd(topic.title, canonicalUrl, shownPlans, siteHref, shownPlans.length));
     }
 
     const otherTopics = topicResults.filter((t) => t.topic.slug !== topic.slug).slice(0, 8);
@@ -3188,13 +3246,13 @@ export function generateSeoAndGeoAssets(
               ? `<a class="btn-outline" href="${escapeHtml(`${siteHref}${topic.relatedEnUrl}`)}">Global English Residential Hub</a>`
               : ""
           }
-          <a class="btn-outline" href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">查看主流商家深度对比</a>
+          <a class="btn-outline" href="${escapeHtml(`${siteHref}vs/dmit-vs-bwh/`)}">查看主流商家对比</a>
         </div>
       </section>
 
       <section class="card">
-        <h2 class="sec-title">${escapeHtml(topic.title)} · 实时在售 Top 40 方案表</h2>
-        ${renderPlansTable(plans, { siteHref, showProvider: true, maxRows: 40 })}
+        <h2 class="sec-title">${escapeHtml(topic.title)} · ${topic.maxRowsPerProvider ? `每家最多列 ${topic.maxRowsPerProvider} 款` : "实时在售 Top 40 方案表"}</h2>
+        ${renderPlansTable(shownPlans, { siteHref, showProvider: true })}
       </section>
 
       <section class="card">
@@ -3252,18 +3310,21 @@ export function generateSeoAndGeoAssets(
   }
 
   // 3) Render 12 Head-to-Head Vendor Comparison Pages (/vs/<slug>/index.html)
+  const worthIndexing = new Set(indexableComparisons(providerBundles));
   for (const cmp of SEO_COMPARISONS) {
     const left = bundleById.get(cmp.leftId);
     const right = bundleById.get(cmp.rightId);
     if (!left || !right) continue;
 
     const canonicalUrl = `${siteHref}vs/${cmp.slug}/`;
-    sitemapUrls.push(canonicalUrl);
+    const indexable = worthIndexing.has(cmp);
+    if (indexable) sitemapUrls.push(canonicalUrl);
 
     const leftName = plain(left.provider.name);
     const rightName = plain(right.provider.name);
-    const pageTitle = `${cmp.title}：实时库存、线路、价格与优惠码选型指南 | VPS雷达`;
-    const pageDesc = `${leftName} 与 ${rightName} 客观实测数据对比：实时在售套餐数（${left.health.available} vs ${right.health.available}）、最低月均参考价、覆盖机房、双ISP住宅与回国优化占比及最新优惠码。`;
+    const hasPromo = left.affMeta.hasPromo || right.affMeta.hasPromo;
+    const pageTitle = `${cmp.title}：实时库存、线路与价格${hasPromo ? "及优惠码" : ""} | VPS雷达`;
+    const pageDesc = `${leftName} 与 ${rightName} 官方公开页巡检数据对比：实时在售套餐数（${stockLabel(left)} vs ${stockLabel(right)}）、最低月均参考价、覆盖机房、双ISP住宅与回国优化占比${hasPromo ? "及最新优惠码" : ""}。`;
 
     const formatShare = (num, denom) =>
       denom > 0 ? `${Math.round((num / denom) * 100)}% (${num}/${denom})` : "当前无在售样本";
@@ -3273,18 +3334,24 @@ export function generateSeoAndGeoAssets(
     const leftGo = buildGoUrl(left.provider.id, { targetUrl: left.provider.website, src: "seo" });
     const rightGo = buildGoUrl(right.provider.id, { targetUrl: right.provider.website, src: "seo" });
 
-    const resolvedVerdictLeft =
-      typeof cmp.buildVerdictLeft === "function" ? cmp.buildVerdictLeft(left.affMeta) : cmp.verdictLeft;
-    const resolvedVerdictRight =
-      typeof cmp.buildVerdictRight === "function" ? cmp.buildVerdictRight(right.affMeta) : cmp.verdictRight;
+    const regionLabel = (code) => MACRO_REGIONS.find((r) => r.value === code)?.label || code;
+    const adviceLeft = describeSide(left, right, { regionLabel });
+    const adviceRight = describeSide(right, left, { regionLabel });
+    const missing = [left, right].filter((side) => !canReportStock(side));
     const vsFaqs = [
       {
         q: `${leftName} 和 ${rightName} 哪家目前更容易买到现货？`,
-        a: `按最新 20 分钟巡检快照，${leftName} 当前在售 ${left.health.available} 款（精确余量 ${left.health.exactCount} 款，状态：${healthLabelZh(left.health.state)}）；${rightName} 当前在售 ${right.health.available} 款（精确余量 ${right.health.exactCount} 款，状态：${healthLabelZh(right.health.state)}）。`
+        a: `按 ${updatedCstLabel} 的巡检快照，${[left, right]
+          .map((side) =>
+            canReportStock(side)
+              ? `${plain(side.provider.name)} 当前在售 ${side.health.available} 款（精确余量 ${side.health.exactCount} 款，状态：${comparisonHealth(side)}）`
+              : `${plain(side.provider.name)} 的库存暂时无法核验（${comparisonHealth(side)}），这不代表售罄`
+          )
+          .join("；")}。`
       },
       {
-        q: `${leftName} 与 ${rightName} 各自适合什么核心场景？`,
-        a: `选 ${leftName}：${resolvedVerdictLeft} 选 ${rightName}：${resolvedVerdictRight}`
+        q: `按当前在售数据，${leftName} 与 ${rightName} 有什么差别？`,
+        a: `${leftName}：${adviceLeft} ${rightName}：${adviceRight}`
       },
       {
         q: `两家目前分别有什么可用折扣码？`,
@@ -3306,11 +3373,16 @@ export function generateSeoAndGeoAssets(
     const bodyHtml = `
       <section class="card">
         <h1 class="hero-title">${escapeHtml(cmp.title)}</h1>
-        <p class="hero-sub">基于官方购物车巡检快照，从在售库存、精确余量、折合人民币月均门槛、双ISP家宽与大陆优化线路占比维度客观拆解两家差异。</p>
+        <p class="hero-sub">基于官方购物车巡检快照，按全店在售套餐统计库存、余量、折合人民币月均，以及商家标注的住宅与回国线路占比。</p>
+        ${
+          missing.length
+            ? `<p class="snapshot-notice" data-missing-side>${escapeHtml(missing.map((side) => plain(side.provider.name)).join("、"))} 的库存尚未核验完整，表中“暂无法核验”不代表售罄。</p>`
+            : ""
+        }
         <p class="snapshot-notice">快照时间: ${escapeHtml(updatedCstLabel)}，点击进入实时终端查看最新库存 · <a href="${escapeHtml(siteHref)}">打开实时终端 →</a></p>
         <div class="cta-row">
-          <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${left.provider.id}/`)}">查看 ${escapeHtml(leftName)} 全部库存 (${left.health.available})</a>
-          <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${right.provider.id}/`)}">查看 ${escapeHtml(rightName)} 全部库存 (${right.health.available})</a>
+          <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${left.provider.id}/`)}">查看 ${escapeHtml(leftName)} 全部库存 (${stockLabel(left)})</a>
+          <a class="btn-primary" href="${escapeHtml(`${siteHref}vps/${right.provider.id}/`)}">查看 ${escapeHtml(rightName)} 全部库存 (${stockLabel(right)})</a>
           <a class="btn-outline" href="${escapeHtml(siteHref)}">打开多方案并排对比台</a>
         </div>
       </section>
@@ -3329,18 +3401,18 @@ export function generateSeoAndGeoAssets(
             <tbody>
               <tr>
                 <td><strong>监控健康度</strong></td>
-                <td>${escapeHtml(healthLabelZh(left.health.state))}</td>
-                <td>${escapeHtml(healthLabelZh(right.health.state))}</td>
+                <td>${escapeHtml(comparisonHealth(left))}</td>
+                <td>${escapeHtml(comparisonHealth(right))}</td>
               </tr>
               <tr>
                 <td><strong>当前在售现货数</strong></td>
-                <td class="mono"><strong>${left.health.available}</strong> 款</td>
-                <td class="mono"><strong>${right.health.available}</strong> 款</td>
+                <td class="mono"><strong>${escapeHtml(stockLabel(left))}</strong></td>
+                <td class="mono"><strong>${escapeHtml(stockLabel(right))}</strong></td>
               </tr>
               <tr>
                 <td><strong>精确余量明示款</strong></td>
-                <td class="mono">${left.health.exactCount} 款</td>
-                <td class="mono">${right.health.exactCount} 款</td>
+                <td class="mono">${canReportStock(left) ? `${left.health.exactCount} 款` : "暂无法核验"}</td>
+                <td class="mono">${canReportStock(right) ? `${right.health.exactCount} 款` : "暂无法核验"}</td>
               </tr>
               <tr>
                 <td><strong>在售最低月均参考</strong></td>
@@ -3353,19 +3425,19 @@ export function generateSeoAndGeoAssets(
                 <td>${escapeHtml(rightRegions || "-")}</td>
               </tr>
               <tr>
-                <td><strong>住宅 / 双ISP 现货占比</strong></td>
+                <td><strong>标注住宅 / 双ISP 的占比</strong></td>
                 <td>${escapeHtml(formatShare(left.resCount, left.health.available))}</td>
                 <td>${escapeHtml(formatShare(right.resCount, right.health.available))}</td>
               </tr>
               <tr>
-                <td><strong>大陆回国优化占比</strong></td>
-                <td>${escapeHtml(formatShare(left.optCount, left.health.available))}</td>
-                <td>${escapeHtml(formatShare(right.optCount, right.health.available))}</td>
+                <td><strong>标注回国优化的占比</strong></td>
+                <td>${escapeHtml(optimizedShareLabel(left))}</td>
+                <td>${escapeHtml(optimizedShareLabel(right))}</td>
               </tr>
               <tr>
                 <td><strong>核心店铺标签</strong></td>
-                <td>${escapeHtml(left.tags.map((t) => t.label).join(" · ") || (left.provider.features || []).join(" · "))}</td>
-                <td>${escapeHtml(right.tags.map((t) => t.label).join(" · ") || (right.provider.features || []).join(" · "))}</td>
+                <td>${escapeHtml(left.health.available ? left.tags.map((t) => t.label).join(" · ") || "-" : "当前无在售样本")}</td>
+                <td>${escapeHtml(right.health.available ? right.tags.map((t) => t.label).join(" · ") || "-" : "当前无在售样本")}</td>
               </tr>
               <tr>
                 <td><strong>官方折扣优惠码</strong></td>
@@ -3389,11 +3461,11 @@ export function generateSeoAndGeoAssets(
       </section>
 
       <section class="card">
-        <h2 class="sec-title">客观选型建议：什么时候选哪家？</h2>
+        <h2 class="sec-title">按当前在售数据，两家有什么差别？</h2>
         <ul class="guide-list">
-          <li><strong>优先选 ${escapeHtml(leftName)} 的场景：</strong>${escapeHtml(resolvedVerdictLeft)}</li>
-          <li><strong>优先选 ${escapeHtml(rightName)} 的场景：</strong>${escapeHtml(resolvedVerdictRight)}</li>
-          <li><strong>通用防坑建议：</strong>若某一方处于临时售罄或 WAF 防护期，切勿在非官方二手渠道无担保溢价收机，优先在下方代表性现货或同级别替代商家中按月试水。</li>
+          <li><strong>${escapeHtml(leftName)}：</strong>${escapeHtml(adviceLeft)}</li>
+          <li><strong>${escapeHtml(rightName)}：</strong>${escapeHtml(adviceRight)}</li>
+          <li>以上由本次快照自动计算，不含速度或稳定性评价。线路以商家标注为准，下单前请在官网核对。</li>
         </ul>
       </section>
 
@@ -3413,7 +3485,7 @@ export function generateSeoAndGeoAssets(
       </section>
 
       <section class="card">
-        <h2 class="sec-title">更多主流商家硬核横评</h2>
+        <h2 class="sec-title">更多商家对比</h2>
         <div class="hub-grid">
           ${SEO_COMPARISONS.filter((c) => c.slug !== cmp.slug)
             .map(
@@ -3432,7 +3504,7 @@ export function generateSeoAndGeoAssets(
         title: pageTitle,
         description: pageDesc,
         canonicalUrl,
-        robots: "index, follow",
+        robots: indexable ? "index, follow" : "noindex, follow",
         siteHref,
         jsonLd: [buildBreadcrumbJsonLd(breadcrumbs), buildFaqJsonLd(vsFaqs)],
         breadcrumbs,
@@ -3635,6 +3707,7 @@ export function generateSeoAndGeoAssets(
       stats,
       updatedLabel,
       indexableTopics,
+      comparisons: indexableComparisons(providerBundles),
       supportsPulseEndpoint: includePulseEndpoint
     })
   );
@@ -3678,6 +3751,7 @@ export function generateSeoAndGeoAssets(
     topicPages: topicResults.length,
     indexableTopics: topicResults.filter((t) => t.indexable).length,
     comparisonPages: SEO_COMPARISONS.length,
+    indexableComparisons: indexableComparisons(providerBundles).length,
     englishPages: englishPages.length,
     sitemapUrlCount: new Set(sitemapUrls).size
   };
@@ -3833,6 +3907,7 @@ export function refreshLiveGeoFiles(
     stats,
     updatedLabel,
     indexableTopics,
+    comparisons: indexableComparisons(providerBundles),
     supportsPulseEndpoint: includePulseEndpoint
   });
   const llmsFull = buildLlmsFullTxt({

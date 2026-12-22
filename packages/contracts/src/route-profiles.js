@@ -289,6 +289,37 @@ const SERIES_ROUTE_PROVIDERS = new Set([
   "boil"
 ]);
 
+// Words that name a carrier, an AS or an ordinary route anywhere in the merchant's text.
+const NAMED_NETWORK_RE =
+  /\bbgp\b|\btier[\s-]*1\b|\btransit\b|\bpeering\b|国际(?:线路|互联|带宽|出口|网络)|國際(?:線路|互聯|頻寬|出口|網路)|(?:常规|常規|普通)(?:线路|線路)|直连|直連|\bas\s*\d{3,6}\b|\b(?:ntt|gtt|cogent|telia|arelion|lumen|level\s*3|zayo|hurricane\s*electric|retn|cnix|hkix|pccw|hgc|hkt|hkbn|hinet|kddi|iij|softbank|cmi)\b/i;
+// Broader words count only in the route field itself; in a product name they are marketing.
+const ROUTE_FIELD_RE = /\binternational\b|\bintl\b|\bglobal\b|国际|國際/i;
+const VAGUE_OPTIMIZATION_RE =
+  /(?:\b(?:international|global|network|route|routing|latency|transit)\b|线路|線路|网络|網路|国际|國際)\s*(?:optimi[sz](?:ed|ation)|优化|優化)/i;
+
+/** Providers whose product series were reviewed one by one: an unmatched series really is ordinary. */
+export function hasReviewedRouteSeries(product) {
+  return SERIES_ROUTE_PROVIDERS.has(resolveProviderIdFast(product));
+}
+
+/** "Optimized" without saying for whom: neither a route to mainland China nor proof of none. */
+export function hasVagueOptimization(product, declared) {
+  if (hasExplicitUnoptimizedReturn(declared)) return false;
+  return (
+    VAGUE_OPTIMIZATION_RE.test(declared) ||
+    /\boptimi[sz]ed\b|优化|優化/i.test(sanitizeDeclaredRoute(product?.route, product))
+  );
+}
+
+/** Whether the merchant said anything about the network. Silence is not "unoptimized". */
+export function hasRouteStatement(product, declared) {
+  return (
+    NAMED_NETWORK_RE.test(declared) ||
+    ROUTE_FIELD_RE.test(sanitizeDeclaredRoute(product?.route, product)) ||
+    hasExplicitUnoptimizedReturn(declared)
+  );
+}
+
 /**
  * First-party verified product-series routing dictionary.
  * Strictly relies ONLY on CompactSnapshot-preserved fields and ALWAYS yields to explicit
@@ -556,9 +587,29 @@ function isPureMainlandDomesticRecord(product) {
  * - VMRack `bms.*` bare-metal server SKUs
  * - Root homepage marketing summary cards whose CTA points only to generic `/store` or `/cart` index
  */
+// Billing portals list fees, add-ons and services next to servers.
+const NON_HOSTING_ITEM_RE =
+  /\bcolocation\b|\bip(?:v[46])?\s*(?:address(?:es)?\s*)?(?:replacement|change|leas(?:e|ing)|transit)\b|\b(?:abusive|abuse)\s+fines?\b|\bpayment\s+dispute\b|\bsetup\s+fee\b|\baccount\s+top[- ]?up\b|\bcustomi[sz]ed\s+service\b|更换\s*ip|换\s*ip\s*(?:服务|费)|打赏|罚款|账户充值|域名注册|机柜托管|服务器托管/i;
+// These words also appear in the names of real plans ("Windows VPS + License").
+const AMBIGUOUS_ITEM_RE = /\b(?:licen[sc]es?|ssl\s+certificates?|tips?|donations?)\b/i;
+const SERVER_NAME_RE = /\b(?:vps|vds|vm|kvm|lxc|server|cloud)\b|云主机|云服务器|\d\s*c\s*\d+\s*g\b/i;
+// A bare amount such as "10 TB" may be traffic, so only named parts of a server count.
+const SERVER_SPEC_RE = /\d\s*v?(?:cpu|cores?)\b|\bv?cpu\b|\b(?:ram|memory|ssd|nvme|hdd)\b|\d\s*c\s*[/·,]?\s*\d+\s*g\b|核|内存|硬盘/i;
+
+function isNonHostingItemName(value) {
+  const name = cleanText(value);
+  return NON_HOSTING_ITEM_RE.test(name) || (AMBIGUOUS_ITEM_RE.test(name) && !SERVER_NAME_RE.test(name));
+}
+
+// A record that states CPU, memory or disk is still a plan, whatever its name.
+function hasServerSpecs(product) {
+  return SERVER_SPEC_RE.test(cleanText(product.hardware));
+}
+
 export function isExcludedNonVpsRecord(product) {
   if (!product || typeof product !== "object" || product.diagnostic) return false;
   if (isPureMainlandDomesticRecord(product)) return true;
+  if (isNonHostingItemName(product.name) && !hasServerSpecs(product)) return true;
   const pid = resolveProviderIdFast(product);
   if (pid !== "gomami" && pid !== "vmrack" && pid !== "yunyoo") return false;
   const name = cleanText(product.name);

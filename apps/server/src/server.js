@@ -18,6 +18,7 @@ import {
 } from "./visit-stats-store.js";
 import { StatsWorkerClient } from "./stats-client.js";
 import { createPulseReader } from "./pulse.js";
+import { TelegramWatchStore, resolveWatchDbPath } from "./tg-watch-store.js";
 import {
   clearTelegramInventoryCache,
   handleTelegramUpdate,
@@ -303,6 +304,21 @@ export function createRadarApiHandler(statsClient, options = {}) {
     options.affiliateFsOps || null
   );
 
+  // Opened by the first subscription command, so visitors' requests never touch this database.
+  let watchStore = options.watchStore || null;
+  const getWatchStore = () => {
+    if (!watchStore) {
+      const dbPath = resolveWatchDbPath(inferredDataDir || resolve("data"));
+      try {
+        // This runs on the HTTP thread: never block it for long, retry between other requests instead.
+        watchStore = new TelegramWatchStore(dbPath, { busyTimeoutMs: 50 });
+      } catch (err) {
+        console.error("Telegram watch store unavailable:", err?.message || "UNKNOWN");
+      }
+    }
+    return watchStore;
+  };
+
   return async (req, res) => {
     let parsedUrl;
     try {
@@ -509,6 +525,7 @@ export function createRadarApiHandler(statsClient, options = {}) {
           sendViaApi: Boolean(options.tgSendViaApi),
           welcomeNewMembers: options.welcomeNewMembers,
           allowedWelcomeChatIds: options.allowedWelcomeChatIds,
+          getWatchStore,
           webhookMode: true,
           fetchImpl: options.fetchImpl,
           cacheTtlMs: options.tgCacheTtlMs ?? 15_000,

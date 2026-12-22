@@ -95,6 +95,15 @@ const cycleSelectOptions = computed(() =>
   CYCLE_OPTIONS.map((c) => ({ value: c.value, label: c.label }))
 );
 
+const optChoices = [
+  ["all", "不限"],
+  ["3net", "三网"],
+  ["2net", "双网+"],
+  ["opt", "有优化"],
+  ["intl", "无优化"],
+  ["native", "原生/双ISP"]
+];
+
 const statusSelectOptions = [
   { value: "available", label: "状态: 在售现货" },
   { value: "all", label: "状态: 含缺货全部" },
@@ -216,16 +225,23 @@ const matchingShops = computed(() => {
 });
 
 const hasCustomBudget = computed(() => Boolean(f.value.minPrice || f.value.maxPrice));
-const hasSpecFilters = computed(
+// Filters that live inside the collapsed panel; the toggle shows how many are active.
+const PANEL_FILTER_KEYS = new Set([
+  "priceRange",
+  "traffic",
+  "bandwidth",
+  "cpu",
+  "memory",
+  "disk",
+  "opt",
+  "exactOnly",
+  "noNat",
+  "noSnapshot"
+]);
+const panelFilterCount = computed(
   () =>
-    f.value.cpu !== "all" ||
-    f.value.memory !== "all" ||
-    f.value.disk !== "all" ||
-    f.value.bandwidth !== "all" ||
-    f.value.traffic !== "all" ||
-    f.value.budget !== "all" ||
-    Boolean(f.value.minPrice) ||
-    Boolean(f.value.maxPrice)
+    activeBadges.value.filter(({ key }) => PANEL_FILTER_KEYS.has(key)).length +
+    (["available", "all"].includes(f.value.status) ? 0 : 1)
 );
 
 function fPillClass(isActive, isDefaultOption = false, extra = "") {
@@ -895,7 +911,7 @@ function handleMobileRailKeydownBubble(event) {
       </template>
     </section>
 
-    <!-- Row 2: 地区下拉 + 节点用途定位 + 原生/优化属性 -->
+    <!-- Row 2: 地区下拉 + 节点用途定位 -->
     <div class="facet-matrix-row is-centered">
       <div class="facet-row-label">区域定位</div>
       <div class="facet-row-options">
@@ -926,27 +942,6 @@ function handleMobileRailKeydownBubble(event) {
             <span>{{ label }}</span><span class="f-cnt num">{{ facets.tracks[value] }}</span>
           </button>
         </div>
-
-        <div class="facet-pill-cluster is-subtle-sep" role="group" aria-label="原生与优化细分">
-          <button
-            v-for="[val, lbl] in [
-              ['3net', '三网优化'],
-              ['2net', '双网+优化'],
-              ['native', '原生 / 双ISP'],
-              ['opt', '有回国优化'],
-              ['intl', '无优化直连']
-            ]"
-            :key="val"
-            type="button"
-            :class="fPillClass(f.opt === val, false)"
-            :aria-pressed="f.opt === val"
-            data-action="set-opt"
-            :data-opt="val"
-            @click="toggleValueFilter('opt', val)"
-          >
-            {{ lbl }}
-          </button>
-        </div>
       </div>
     </div>
 
@@ -968,21 +963,6 @@ function handleMobileRailKeydownBubble(event) {
           <span v-if="r.value !== 'all'" class="f-cnt num">
             {{ facets.routes.get(r.value) || 0 }}
           </span>
-        </button>
-      </div>
-      <div class="facet-row-extra">
-        <button
-          type="button"
-          class="expand-btn"
-          :class="{ 'has-active': hasSpecFilters }"
-          data-action="toggle-specs-expand"
-          :aria-expanded="String(store.state.specsExpanded)"
-          @click="store.toggleSpecsExpanded()"
-        >
-          <span>{{ store.state.specsExpanded ? "收起硬件预算" : "硬件与预算" }}</span>
-          <ElIcon class="expand-chevron" :class="{ 'is-open': store.state.specsExpanded }" aria-hidden="true">
-            <ArrowDown />
-          </ElIcon>
         </button>
       </div>
     </div>
@@ -1035,32 +1015,36 @@ function handleMobileRailKeydownBubble(event) {
         >
           {{ fx.label }}，亮点标签暂停核验
         </span>
-        <span v-else class="deal-row-hint">悬停看核验依据 · 点击行内标签可速筛</span>
+      </div>
+      <div class="facet-row-extra">
+        <button
+          type="button"
+          class="expand-btn"
+          :class="{ 'has-active': panelFilterCount > 0 }"
+          data-action="toggle-specs-expand"
+          :aria-expanded="String(store.state.specsExpanded)"
+          :aria-controls="store.state.specsExpanded ? 'more-filters' : undefined"
+          @click="store.toggleSpecsExpanded()"
+        >
+          <span>{{ store.state.specsExpanded ? "收起筛选" : "更多筛选" }}</span>
+          <span v-if="panelFilterCount" class="f-cnt num" data-panel-filter-count>{{ panelFilterCount }}</span>
+          <ElIcon class="expand-chevron" :class="{ 'is-open': store.state.specsExpanded }" aria-hidden="true">
+            <ArrowDown />
+          </ElIcon>
+        </button>
       </div>
     </div>
 
-    <!-- Collapsible hardware & budget panel -->
-    <div v-if="store.state.specsExpanded" class="spec-matrix-grid is-unfurling" data-specs-panel>
+    <!-- Collapsible panel: custom price, hardware, route quality and stock evidence -->
+    <div
+      v-if="store.state.specsExpanded"
+      id="more-filters"
+      class="spec-matrix-grid is-unfurling"
+      data-specs-panel
+    >
       <div class="spec-cell" role="group" aria-label="月均人民币预算区间">
-        <span class="spec-cell-label">月均预算</span>
-        <div class="spec-cell-opts budget-controls">
-          <RadarSelect
-            class="budget-select"
-            variant="budget"
-            data-filter-select="budget"
-            aria-label="月均预算档位"
-            placeholder="预算不限"
-            :filtered="f.budget !== 'all' || hasCustomBudget"
-            :model-value="hasCustomBudget ? 'custom' : f.budget"
-            :options="budgetSelectOptions"
-            @change="
-              store.updateFilters({
-                budget: $event,
-                minPrice: '',
-                maxPrice: ''
-              })
-            "
-          />
+        <span class="spec-cell-label">月均区间</span>
+        <div class="spec-cell-opts">
           <div
             class="price-range-box"
             :class="{ 'is-active': Boolean(f.minPrice || f.maxPrice) }"
@@ -1194,23 +1178,75 @@ function handleMobileRailKeydownBubble(event) {
           </button>
         </div>
       </div>
-    </div>
 
-    <div v-if="f.track === 'home'" class="dock-track-note">
-      <span>
-        <strong>家宽 / 双 ISP</strong>
-        按商家公开声明筛选，已排除仅标注“原生 IP”的机房套餐。
-      </span>
-      <button
-        type="button"
-        class="btn btn-xs btn-ghost"
-        style="color: inherit"
-        data-action="set-track"
-        data-track="all"
-        @click="store.updateFilters({ track: 'all' })"
-      >
-        切回全部定位
-      </button>
+      <div class="spec-cell" role="group" aria-label="线路优化与原生属性">
+        <span class="spec-cell-label">线路优化</span>
+        <div class="spec-cell-opts">
+          <button
+            v-for="[val, lbl] in optChoices"
+            :key="val"
+            type="button"
+            :class="fPillClass(f.opt === val, val === 'all')"
+            :aria-pressed="f.opt === val"
+            data-action="set-opt"
+            :data-opt="val"
+            @click="toggleValueFilter('opt', val)"
+          >
+            {{ lbl }}
+          </button>
+        </div>
+      </div>
+
+      <div class="spec-cell" role="group" aria-label="库存状态">
+        <span class="spec-cell-label">库存状态</span>
+        <div class="spec-cell-opts">
+          <RadarSelect
+            variant="mini"
+            data-filter-select="status"
+            aria-label="库存状态细项"
+            :filtered="f.status !== 'available'"
+            :model-value="f.status"
+            :options="statusSelectOptions"
+            @change="store.updateFilters({ status: $event })"
+          />
+          <button
+            type="button"
+            class="q-toggle"
+            :class="{ 'is-on-accent': f.exactOnly }"
+            data-action="toggle-quick-exact"
+            :aria-pressed="String(f.exactOnly)"
+            @click="store.updateFilters({ exactOnly: !f.exactOnly })"
+          >
+            精确库存
+          </button>
+        </div>
+      </div>
+
+      <div class="spec-cell" role="group" aria-label="排除项">
+        <span class="spec-cell-label">排除</span>
+        <div class="spec-cell-opts">
+          <button
+            type="button"
+            class="q-toggle"
+            :class="{ 'is-on-accent': f.noNat }"
+            data-action="toggle-quick-nonat"
+            :aria-pressed="String(f.noNat)"
+            @click="store.updateFilters({ noNat: !f.noNat })"
+          >
+            NAT 共享
+          </button>
+          <button
+            type="button"
+            class="q-toggle"
+            :class="{ 'is-on-accent': f.noSnapshot }"
+            data-action="toggle-quick-nosnap"
+            :aria-pressed="String(f.noSnapshot)"
+            @click="store.updateFilters({ noSnapshot: !f.noSnapshot })"
+          >
+            第三方快照
+          </button>
+        </div>
+      </div>
     </div>
 
     <FilterChips
@@ -1219,6 +1255,9 @@ function handleMobileRailKeydownBubble(event) {
       data-desktop-active-chips
       @remove="clearBadgeFilter"
     >
+      <span v-if="f.track === 'home'" class="chips-note">
+        家宽 / 双 ISP 按商家公开声明筛选，不含仅标注“原生 IP”的机房套餐
+      </span>
       <ElButton
         class="radar-el-btn"
         size="small"
@@ -1245,39 +1284,6 @@ function handleMobileRailKeydownBubble(event) {
         >
           <span class="q-dot" :class="{ 'is-live': f.status === 'available' }"></span>
           <span>仅看现货</span>
-        </button>
-
-        <button
-          type="button"
-          class="q-toggle"
-          :class="{ 'is-on-accent': f.exactOnly }"
-          data-action="toggle-quick-exact"
-          :aria-pressed="String(f.exactOnly)"
-          @click="store.updateFilters({ exactOnly: !f.exactOnly })"
-        >
-          <span>精确库存</span>
-        </button>
-
-        <button
-          type="button"
-          class="q-toggle"
-          :class="{ 'is-on-accent': f.noNat }"
-          data-action="toggle-quick-nonat"
-          :aria-pressed="String(f.noNat)"
-          @click="store.updateFilters({ noNat: !f.noNat })"
-        >
-          <span>排除 NAT</span>
-        </button>
-
-        <button
-          type="button"
-          class="q-toggle"
-          :class="{ 'is-on-accent': f.noSnapshot }"
-          data-action="toggle-quick-nosnap"
-          :aria-pressed="String(f.noSnapshot)"
-          @click="store.updateFilters({ noSnapshot: !f.noSnapshot })"
-        >
-          <span>排除快照</span>
         </button>
 
         <button
@@ -1314,15 +1320,22 @@ function handleMobileRailKeydownBubble(event) {
         />
 
         <RadarSelect
-          variant="mini"
-          data-filter-select="status"
-          aria-label="库存状态细项"
-          :filtered="f.status !== 'available'"
-          :model-value="f.status"
-          :options="statusSelectOptions"
-          @change="store.updateFilters({ status: $event })"
+          class="budget-select"
+          variant="budget"
+          data-filter-select="budget"
+          aria-label="月均预算档位"
+          placeholder="预算不限"
+          :filtered="f.budget !== 'all' || hasCustomBudget"
+          :model-value="hasCustomBudget ? 'custom' : f.budget"
+          :options="budgetSelectOptions"
+          @change="
+            store.updateFilters({
+              budget: $event,
+              minPrice: '',
+              maxPrice: ''
+            })
+          "
         />
-
       </div>
 
       <div class="toolbar-right">
@@ -1358,10 +1371,11 @@ function handleMobileRailKeydownBubble(event) {
           size="small"
           data-action="copy-share-url"
           title="复制带当前筛选与对比状态的 URL"
+          aria-label="分享当前筛选与对比链接"
           @click="store.copyShareUrl()"
         >
-          <ElIcon style="margin-right: 4px"><Share /></ElIcon>
-          分享
+          <ElIcon aria-hidden="true"><Share /></ElIcon>
+          <span class="share-label">分享</span>
         </ElButton>
       </div>
     </div>

@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { ElButton, ElEmpty, ElIcon, ElInput, ElSegmented, ElSkeleton, ElSwitch } from "element-plus";
 import { Refresh, RefreshLeft, Search, Share } from "@element-plus/icons-vue";
 import {
@@ -12,6 +12,7 @@ import {
   formatDayKey,
   formatEventDelta,
   formatPriceLabel,
+  formatShortTime,
   getAffiliateMeta,
   macroRegionsFor,
   matchesSearchTerms,
@@ -30,6 +31,7 @@ import {
   routeChipClass,
   shortProviderLabel
 } from "../../utils/plan-presenters.js";
+import { foldEventTape } from "../../utils/event-tape.js";
 
 const props = defineProps({
   store: {
@@ -112,16 +114,44 @@ const filteredEvents = computed(() => {
   const type = r.value.type;
   return type === "all" ? matchingEvents.value : matchingEvents.value.filter((ev) => ev.type === type);
 });
-const { paging, visible, goToPage } = props.store.useResultPage(filteredEvents, r);
+const expandedBatches = ref(new Set());
+const tapeRows = computed(() =>
+  foldEventTape(filteredEvents.value, {
+    allEvents: matchingEvents.value,
+    expanded: expandedBatches.value
+  })
+);
+const { paging, visible, goToPage } = props.store.useResultPage(
+  tapeRows,
+  r,
+  props.store.eventHistoryPending
+);
+
+function toggleBatch(key) {
+  const next = new Set(expandedBatches.value);
+  if (!next.delete(key)) next.add(key);
+  expandedBatches.value = next;
+}
+
+// Say when the chosen window reaches back further than the records do.
+const coverageNote = computed(() => {
+  const from = props.store.eventCoverageFrom.value;
+  if (from === null) return "记录起点未知";
+  const windowStart = props.store.nowMs.value - WINDOW_HOURS[r.value.window] * 3600_000;
+  // The label shows minutes, so smaller differences would only repeat the window's own edge.
+  if (from - windowStart < 60_000) return "";
+  if (props.store.eventHistoryPending.value) return "正在加载更早记录…";
+  return `${formatShortTime(new Date(from).toISOString())} 前的记录不完整`;
+});
 
 const groupedDays = computed(() => {
   const groups = new Map();
-  for (const ev of visible.value) {
+  for (const { ev, flips, batch } of visible.value) {
     const day = formatDayKey(ev.at);
     if (!groups.has(day)) groups.set(day, []);
     const plan = planById.value.get(ev.productId);
     groups.get(day).push({
-      ev, plan,
+      ev, plan, flips, batch,
       loc: getEventLoc(ev, plan),
       route: getEventRoute(ev, plan),
       bw: getEventBw(ev, plan),
@@ -134,7 +164,7 @@ const groupedDays = computed(() => {
 const trackingTitle = computed(() => {
   const tracking = props.store.rawPayload.value?.eventTracking;
   return tracking
-    ? `保守观测口径 · 起始 ${formatDateTime(tracking.startedAt)} · 保留 ${tracking.retentionDays} 天（上限 ${tracking.limit} 条）`
+    ? `保守观测口径 · 起始 ${formatDateTime(tracking.startedAt)} · 最长保留 ${tracking.retentionDays} 天`
     : "根据连续快照记录库存变化，仅比较同币种、同周期的价格。";
 });
 
@@ -169,7 +199,7 @@ function getEventLoc(ev, livePlan) {
 function getEventRoute(ev, livePlan) {
   if (livePlan) {
     const rp = livePlan._classify.routeProfile || {
-      headline: "国际标准互联",
+      headline: "线路未标明",
       headlineTone: "intl",
       chips: []
     };
@@ -617,6 +647,9 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             <span class="radar-hit-count num">
               命中 <strong>{{ filteredEvents.length }}</strong>
             </span>
+            <span v-if="coverageNote" class="radar-coverage-note" data-radar-coverage role="status">
+              {{ coverageNote }}
+            </span>
           </div>
         </div>
       </div>
@@ -625,7 +658,7 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
     <section v-if="filteredEvents.length === 0" class="empty-state-card">
       <ElEmpty v-if="store.recentEvents.value.length" description="没有符合这些条件的异动记录。" :image-size="76">
         <ElButton class="radar-el-btn" type="primary" data-action="reset-radar" @click="store.resetRadar()">
-          显示全部 7 天异动
+          显示全部异动
         </ElButton>
       </ElEmpty>
       <ElEmpty v-else-if="store.isStale.value" description="快照已过期，无法确认近 7 天的库存和价格变化。" :image-size="76">
@@ -668,9 +701,11 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="({ ev, plan, meta, loc, route, bw }, idx) in items"
+            <template
+              v-for="({ ev, plan, meta, loc, route, bw, flips, batch }, idx) in items"
               :key="ev.id || `${ev.productId}-${ev.at}-${idx}`"
+            >
+            <tr
               class="tape-row"
               :class="[
                 meta.rowTone,
@@ -750,6 +785,13 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                   <div class="tape-plan-title" :title="plain(ev.name)">
                     {{ plain(ev.name) }}
                   </div>
+                  <span
+                    v-if="flips"
+                    class="tape-flip-note num"
+                    title="所选时间内补货与售罄来回切换的次数，这里只显示最近一次"
+                  >
+                    反复上下架 {{ flips }} 次
+                  </span>
                 </div>
               </td>
 
@@ -985,6 +1027,24 @@ const radarRegionOptions = MACRO_REGIONS.map((m) => {
                 </div>
               </td>
             </tr>
+            <tr v-if="batch" class="tape-batch-row">
+              <td colspan="9">
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  data-action="toggle-event-batch"
+                  :aria-expanded="String(batch.open)"
+                  @click="toggleBatch(batch.key)"
+                >
+                  {{
+                    batch.open
+                      ? "收起同一轮的其余记录"
+                      : `${shortProviderLabel(plan?._providerName || ev.provider)} 同一轮还有 ${batch.hidden} 款 · 展开`
+                  }}
+                </button>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>

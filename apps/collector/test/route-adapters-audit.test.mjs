@@ -172,7 +172,8 @@ test("HaloCloud, FXTRANSIT, Neburst, ZgoCloud, V.PS, and JDIDC adapters extract 
     const n = normalizeProduct(rec, 0, null);
     assert.equal(n._classify.isResidential, false, negText);
     assert.equal(n._classify.hasCnOpt, false, negText);
-    assert.equal(n._classify.ipTier.label, "国际纯落地", negText);
+    // Only the last text describes the route; denying a residential IP does not.
+    assert.equal(n._classify.ipTier.label, negText === "无大陆优化" ? "国际纯落地" : "机房VPS", negText);
   }
   const [ret9929] = parseCatalogPage(demoSrc, htmlRes(cardWithDesc("三网回程9929"), demoSrc.url), { baseRecord });
   const normRet9929 = normalizeProduct(ret9929, 0, null);
@@ -334,9 +335,9 @@ test("Round 2 P1 end-to-end collector -> v1 & v2 CompactSnapshot parity: Zgo LA 
     assert.deepEqual(nCt9929._classify.routeProfile.chips.map((c) => c.label), ["电·9929"]);
 
     assert.equal(nNoHome1._classify.isResidential, false);
-    assert.equal(nNoHome1._classify.ipTier.label, "国际纯落地");
+    assert.equal(nNoHome1._classify.ipTier.label, "机房VPS");
     assert.equal(nNoHome2._classify.isResidential, false);
-    assert.equal(nNoHome2._classify.ipTier.label, "国际纯落地");
+    assert.equal(nNoHome2._classify.ipTier.label, "机房VPS");
 
     assert.deepEqual(nUk._regions, ["英国 · 伦敦"]);
     assert.equal(nUk._location.code, "GB");
@@ -442,7 +443,7 @@ test("Round 3 P1 end-to-end collector -> v1 & v2 parity: HaloCloud/FXTRANSIT per
     assert.equal(nNube._location.code, "GB");
     assert.equal(nNube._location.primary, "伦敦");
     assert.equal(nNonNative._classify.isNativeIp, false);
-    assert.equal(nNonNative._classify.ipTier.label, "国际纯落地");
+    assert.equal(nNonNative._classify.ipTier.label, "机房VPS");
   }
 });
 

@@ -39,8 +39,19 @@ compatible identities and timestamps. Stock events require both observations to
 have known states; missing products, unknown/blocked sources, newly discovered
 catalogs and Reader snapshots never create apparent restocks or sellouts. Price
 events require unchanged currency, billing period and variant specifications.
-The first run establishes an empty baseline. History retains seven days and at
-most 300 events.
+The first run establishes an empty baseline. Each snapshot carries the newest 300
+events, which a busy day can fill in hours, so every publish also rolls them into
+`data/v2/events.json` (`apps/collector/src/events/event-history.js`): seven days, at
+most 5,000 events (never cutting into the current run), taken from the uncut comparison of the two runs. Its `coverageFrom`
+promises that no recorded change at or after that instant is missing. It moves forward
+when the list is cut, when a stored copy is damaged, and when collection paused for more
+than two hours; older events stay in the list, and readers must say that the time before
+`coverageFrom` is incomplete. Snapshots carry the same promise for their own 300 rows as
+`eventTracking.completeSince`, omitted while nothing has ever been lost. `renames` lists
+plans that kept their identity under a new id, and `startedAt` names the timeline the file
+belongs to: readers ignore it when their snapshot has another one. The file is derived, so
+losing it never fails a publish; it shortens the coverage, and Telegram alerts fall back to
+the 300 events of the snapshot for that run.
 
 `apps/collector/src/fx/fx-rates.js` (re-exported by `scripts/fx-rates.mjs`) reads official ECB daily XML into `data/fx.json` before
 scheduled monitoring. `scripts/monitor.mjs` (`apps/collector/src/runner.js`) embeds a validated local snapshot without

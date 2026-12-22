@@ -1,6 +1,7 @@
 export * from "./lock.js";
 export * from "./pacing/origin-pacer.js";
 export * from "./events/radar-events.js";
+export * from "./events/event-history.js";
 export * from "./fx/fx-rates.js";
 export * from "./state/collection-db.js";
 export * from "./feeds/announcements.js";
@@ -8,5 +9,6 @@ export * from "./adapters/registry.js";
 export * from "./validate.js";
 export * from "./publisher/index.js";
 export * from "./notify/telegram-broadcaster.js";
+export * from "./notify/watch-alerts.js";
 export * from "./runner.js";
 export * from "./daemon.js";
