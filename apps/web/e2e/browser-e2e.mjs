@@ -4426,6 +4426,9 @@ async function runBrowserE2E() {
       assert.equal(afterLateMount.activeInPalette, true);
       assert.equal(afterLateMount.activeInSaved, false);
 
+      // Hydrating plan rows mid-Tab can land focus on a tag whose tooltip consumes the first Escape.
+      await orderPage.waitForSelector('[data-palette-backdrop] [data-action="palette-plan"]');
+
       // Verify Shift+Tab & Tab wrapping from dialog container itself (.el-dialog[tabindex="-1"]),
       // first focusable control, and last focusable control — even after late SavedDrawer mount paused ElFocusTrap
       const wrapCheck = await orderPage.evaluate(() => {
@@ -4520,6 +4523,7 @@ async function runBrowserE2E() {
       }
 
       // Escape closes only CommandPalette, leaving SavedDrawer open, non-inert, and focused
+      assert.equal(await orderPage.locator("[data-tag-hud]").getAttribute("aria-hidden"), "true");
       await orderPage.keyboard.press("Escape");
       await orderPage.waitForTimeout(180);
       const afterOrderEsc = await orderPage.evaluate(() => {
