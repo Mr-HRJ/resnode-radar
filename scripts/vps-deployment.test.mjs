@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -1817,15 +1817,35 @@ exit 0
       env: { ...baseEnv, SHARED_DATA: symTarget, CURRENT_LINK: join(retargetRoot, "curB"), SYSTEMCTL_BIN: rtHoldSys },
       stdio: "pipe"
     });
-    await new Promise((r) => setTimeout(r, 700));
-    // Retarget symlink from dirA to dirB while rtSecond is blocked waiting on dirA's lock!
-    rmSync(symTarget);
-    symlinkSync(dirB, symTarget);
-    writeFileSync(rtRelease, "go");
-    const [rtRc1, rtRc2] = await Promise.all([
-      new Promise((r) => rtFirst.once("exit", (c) => r(c))),
-      new Promise((r) => rtSecond.once("exit", (c) => r(c)))
-    ]);
+    // Asset validation can take over a second before the shared path is resolved. Wait for
+    // the second process to open A's lock while the first one still holds it.
+    const lock = join(realpathSync(join(retargetRoot, "dirA")), ".data.deploy.lock");
+    const waitingForA = () => {
+      if (process.platform !== "linux") {
+        return spawnSync("lsof", ["-nP", "-a", "-p", String(rtSecond.pid), lock]).status === 0;
+      }
+      const dir = `/proc/${rtSecond.pid}/fd`;
+      try {
+        return readdirSync(dir).some((fd) => readlinkSync(join(dir, fd)) === lock);
+      } catch (err) {
+        if (err.code === "ENOENT") return false; // A descriptor closed between the two reads.
+        throw err;
+      }
+    };
+    const rtDone = Promise.all([rtFirst, rtSecond].map((child) => new Promise((r) => child.once("exit", r))));
+    let rtRc1, rtRc2;
+    try {
+      const deadline = Date.now() + 10_000;
+      while (rtSecond.exitCode === null && Date.now() < deadline && !(existsSync(rtEntered) && waitingForA())) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(existsSync(rtEntered) && waitingForA(), "Second deployment must wait for A's lock");
+      rmSync(symTarget);
+      symlinkSync(dirB, symTarget);
+    } finally {
+      writeFileSync(rtRelease, "go");
+      [rtRc1, rtRc2] = await rtDone;
+    }
     assert.equal(rtRc1, 0);
     assert.notEqual(rtRc2, 0, "Deployment whose SHARED_DATA symlink was retargeted while waiting for lock must fail closed");
     assert.equal(existsSync(join(dirB, "v2/latest.json")), false, "Retargeted target dirB must remain completely untouched");
